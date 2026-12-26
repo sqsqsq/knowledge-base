@@ -1,0 +1,44 @@
+# 在本仓开发 Knowledge Base
+
+你在通用 KB 的研发仓。目标是让企业用已有 Agent 从多个来源建立有据、可修订的知识，帮助人查询和学习，让专业套件能独立读到适用条件并交接未决事项。任何一次实现都应能由只持有本仓的人接续。
+
+**v3.0 是设计基线。** 当前交接以[可复验范围](docs/next/acceptance.md#当前可复验的范围)和[发行检查](docs/development.md#4.4-发行、迁移和持续执行)为准。正式工作区与独立只读包从锁文件构建。判定参考程序、体验包和本地正式产品各自留证，真实宿主、企业数据和专业成果在相应授权范围内验收。
+
+## 新会话怎样开始
+
+[当前接续位置](docs/next/migration.md#开工判断) · [架构与保留设计](docs/next/README.md) · [验收与复算](docs/next/acceptance.md)
+
+1. **先看手上有什么。** 读 [README](README.md) 和[开发说明书的接手说明](docs/development.md#第一次接手)。检查已有改动与实际命令，保留他人工作。没有 Git 元数据的设计包也能阅读、核对和跑本地样例。不要在研发仓初始化生产工作区，不改用户级宿主配置。
+2. **找到没做完的那一步。** 对照[架构总图](docs/architecture.md#先看系统全貌)和[开发步骤](docs/development.md#开发步骤一览)定位本次要交付的结果。只有“继续开发”时，从[当前接续位置](docs/next/migration.md#开工判断)、已存在的入口和测试定位仍缺的证据或接线。
+3. **选一个场景和一个反例。** 选一个用户能观察的结果和一个能推翻错误实现的反例，对应到[场景](docs/architecture.md#场景与验收索引)、[验收和子项](docs/acceptance.md#子项和反例)及相关 [CQ 或 T](docs/competency-questions.md)。先写或定位能失败的对照，再补上从真实输入到实际使用处缺失的部分。绑卡例子做通以后，换一份[没有代码的材料](docs/architecture.md#换一个行业还能否成立)再走一遍。
+4. **分清三样东西。** 参考计算、已运行的本地产品路径、实际宿主和企业现场证据。没有 package.json 时不运行 npm 安装。没有真实权限、模型或平台时，推进可独立核对的通用部分，写明未验证边界。
+
+## 按改动找定义
+
+| 任务 | 必看内容 | 直接检查 |
+|---|---|---|
+| 工作根、命令、SQLite、并发与恢复 | [产品入口](docs/product.md) · [工程接口](docs/contracts/interfaces.md) · [任务提交](docs/workflows/production.md#提交中断与竞争) | 在仓外启动，核对写入范围。用新的进程恢复完整修订 |
+| 清点、写规则和三道检查 | [知识生产](docs/workflows/production.md#3-写规则和三道检查) · [检查返回什么](docs/contracts/interfaces.md#三道检查返回什么) · [参考函数的限制](docs/contracts/judgment-contract.md#现有函数还做不到什么) | 删掉一行规则，要指出缺的正是那一格。加一种状态，要多出空格。清单不能从已写的规则反推 |
+| 提取、对象、规则归属和合并 | [双向重建](docs/architecture.md#两条线如何汇合) · [建模](docs/semantics/modeling.md) · [差异](docs/semantics/knowledge.md#一次合并怎样形成差异) | [独立输入](examples/README.md#空库验收怎样准备输入)，错假设、另一入口、早退、缺失端与资料迟到 |
+| 90 题、计算与人工分流 | [判定体系](docs/semantics/judgment.md) · [运行契约](docs/contracts/judgment-contract.md) · [唯一登记](rules/catalog.json) | 按影响验证逐题、选题、错误建议和交接。保留原编号与独立反例 |
+| 用途、改动清单、逐条写明和交接 | [知识消费](docs/workflows/consumption.md) · [交接记录](docs/contracts/interfaces.md#交接记录怎样写) · [治理](docs/workflows/governance.md) | 只留直接命中、采用被改成排除、测试替业务作了决定，都要能发现 |
+| 知识学习、带练与续学 | [知识学习](docs/workflows/learning.md) · [学习验收](docs/acceptance.md#知识学习怎样验收) | 同题不同目标，换情形独立判断，换版或失权后重查 |
+| 读取、企业连接和交付 | [公开契约](docs/next/contracts.md#先区分现行与目标) · [定向读取](docs/next/reading-port.md) · [扩展与发布](docs/integration/extensions.md) | 两包独立调用、授权范围、错版、过滤及旧版回读。受理、读回和采用分开 |
+| 变更、迁移和发行 | [工作包 4](docs/development.md#工作包-4-更新发布和维护) · [治理](docs/workflows/governance.md) · [设计决策](docs/decisions.md) | 对照干净重建，企业安装、知识修订和索引恢复分别核对 |
+
+## 不得改变的边界
+
+- 研发仓维护一套通用实现，交付工作区与独立只读包。两包共享读取与判定。正式工作区由[产品模板](skills/workspace/AGENTS.md)生成自己的 `AGENTS.md` 和[共享指引](skills/workspace/guide.md)，体验包使用[体验模板](examples/workspace/agent-entry.md)。专业套件继续使用自己的指令。禁止把本文件复制给使用者。只读包不注册宿主入口、不装生产任务库、不含写命令。
+- W 保存本机配置、证据、候选和任务。S 是获准来源，默认只读，不执行其脚本。K 是独立共享知识仓，按登记的正式引用读，经原有评审合入。平台受理、读回和实际采用分别核实。专业套件拥有自己的决策与成果。
+- 不把查询、模型建议、资料内容或能访问目录等同于写入或批准。不能从待分析项目选择可执行插件。真实适配、内部资料、权限和凭证留在企业环境。外网只用公开或独立合成材料。未获授权不写外部目标、不提交、推送或发布。
+- `reports/`、`temp/` 和已有 `dist/` 不作为实现、构建、测试或验收的前置条件。不要把真实源码、内部配置、身份、日志、会话、原始提示、机器路径或可还原的内部细节带入仓库和制品。
+- 程序先登记可见事实、未解析区域和来源版本，AI 解释目的、寻找反例和提出候选。初始假设只影响调查顺序。保留提前返回、仍未匹配的集合、原始条件和覆盖限制。可使用完整上下文，不按固定小窗口删掉少见路径。
+- 对象与条款的身份独立于文件。一个维护位置，多处引用。地图按需生成。已知关系可反查，路径可达与当前适用分开。保留当前、假设、未知、冲突、拒绝和失效的区别。日常提取不自行创建本体类型、授予审批或把猜测写成制度。
+- 参考程序和手写样本用于对照。禁止固定行业词、样例对象、预期路径或按题号返回答案。开发者可看题解，被测会话只能看允许的输入。只证明了计算或演练时，不把它计入真实提取、平台或模型验收。
+
+## 怎样结束一次改动
+
+- 从 `node scripts/check-baseline.mjs` 和[实际可用的命令表](docs/development.md#今天可以执行)选检查。普通文档核对链接和相关差异，可执行示例实跑。一项约定只在一篇文档里写完整，其他地方用链接，改的时候改那一处。生产逻辑、类型和配置变更做类型检查与目标测试。首次跨面交付和正式发行执行相应完整回归。
+- 改动建模判断运行 `python -B scripts/check-modeling.py`。改动规则按影响运行 `check-judgment.mjs`、`check-routing.mjs`、`check-workflows.mjs`。改动套件契约运行 `python -B scripts/check-access.py`。改动共用读取还要运行 `node scripts/check-reader.mjs` 与 `python -B scripts/check-platform.py`。
+- 同时核对实际产品入口和失败反例。体验检查不替代正式产品测试。变更公开接口同步更新定义、样例、兼容与迁移方法。运行包排除 contrast、判分材料和用户工作数据。
+- 交接按[开发交付说明](docs/development.md#开发结果怎样交接)写清已完成到哪一步、实际命令和观察、用了哪些预置输入、尚缺哪段证据、下次在哪里继续。用[无历史接手验收](docs/development.md#怎样验证陌生开发者可以接手)核对交付边界。不要把未执行的检查写成通过。

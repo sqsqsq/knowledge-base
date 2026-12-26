@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "requestId": "design-02",
+  "target": "sample-k",
+  "op": "evidence",
+  "snapshot": "sample-1",
+  "ref": "sample-1/evidence/E3"
+}

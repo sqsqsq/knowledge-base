@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "types": ["node"],
+    "rootDir": "src",
+    "outDir": "dist/workspace/kit",
+    "noEmitOnError": true,
+    "declaration": true
+  },
+  "include": ["src/access/prepare.mts", "src/access/verify.mts", "src/access/handoff.mts"],
+  "files": [
+    "src/cli/kb.mts",
+    "src/api/workspace.mts",
+    "src/api/access.mts",
+    "src/access/reader.mts",
+    "src/access/consume-contract.mts",
+    "src/app/installation.mts",
+    "src/app/workspace.mts",
+    "src/app/processing.mts",
+    "src/app/migration.mts",
+    "src/app/inspection.mts",
+    "src/app/ports.mts",
+    "src/cli/arguments.mts",
+    "src/cli/kb-access.mts",
+    "src/publication/ledger.mts",
+    "src/cli/kb-index.mts",
+    "src/api/index.mts",
+    "src/app/review.mts",
+    "src/app/scan.mts",
+    "src/adapters/judgment.mts",
+    "src/knowledge/checks.mts",
+    "src/knowledge/flow.mts",
+    "src/knowledge/grid.mts",
+    "src/knowledge/markdown.mts",
+    "src/knowledge/order.mts",
+    "src/knowledge/revisions.mts",
+    "src/knowledge/rules.mts"
+  ]
+}

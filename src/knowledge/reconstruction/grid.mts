@@ -1,0 +1,161 @@
+import { calculations } from './calculations.mjs';
+import type { Condition, Row } from './inventory.mjs';
+import type { Answer, Branch, Cell, Frame, Point, Rule, Values } from './rules.mjs';
+
+export type Action = { name: string; on: string; axes: Record<string, Condition>; evidence: string[]; differences: string[] };
+export type BranchRef = { rule: Rule; branch: Branch; issue?: string };
+export const asList = (value: string | string[]) => Array.isArray(value) ? value : [value];
+export const domain = (definition: Condition) => [...new Set([...definition.named, ...(definition.rest ? [definition.rest] : [])])];
+
+export function actions(inventory: Row[]): Action[] {
+  const declared = inventory.filter(row => row.kind === 'event' && row.conditions && !Array.isArray(row.conditions));
+  const stored = new Map<string, Record<string, Condition>>();
+  const groups = new Map<string, Action>();
+  function include(axes: Record<string, Condition>, name: string, definition: Condition, group: Action) {
+    const old = axes[name];
+    if (!old) {
+      axes[name] = definition;
+      return;
+    }
+    const values = [...new Set([...domain(old), ...domain(definition)])].sort();
+    const same = JSON.stringify(domain(old).sort()) === JSON.stringify(domain(definition).sort()) &&
+      old.of === definition.of && old.rest === definition.rest;
+    if (!same) group.differences.push(name + ' 值域不一致，按并集列格');
+    axes[name] = {
+      named: values, of: old.of ?? definition.of,
+      unseen: [...new Set([...old.unseen ?? [], ...definition.unseen ?? []])].filter(value => !values.includes(value)),
+    };
+  }
+  for (const row of declared) {
+    const key = JSON.stringify([row.on, row.name]);
+    const group: Action = groups.get(key) ?? {
+      name: row.name!, on: row.on!, evidence: [], axes: Object.create(null), differences: [],
+    };
+    groups.set(key, group);
+    group.evidence.push(...row.evidence);
+    const axes = stored.get(row.on!) ?? Object.create(null);
+    for (const [name, definition] of Object.entries(row.conditions! as Record<string, Condition>)) {
+      if (definition.of) include(axes, name, definition, group);
+      else include(group.axes, name, definition, group);
+    }
+    stored.set(row.on!, axes);
+  }
+  return [...groups.values()].map(group => ({ ...group, axes: { ...stored.get(group.on), ...group.axes } }));
+}
+
+export function states(inventory: Row[], owner: string) {
+  const values = inventory.filter(row => row.kind === 'state' && row.owner === owner).flatMap(row => row.values ?? []);
+  return values.length ? [...new Set(['NONE', ...values])] : [];
+}
+
+export function matches(when: Values, point: Point) {
+  return Object.entries(when).every(([key, value]) => asList(value).includes(point.when[key]!));
+}
+
+function enumerate(action: Action, controls: string, values: string[]) {
+  const axes = Object.entries(action.axes);
+  const count = axes.reduce((size, [, axis]) => size * domain(axis).length, Math.max(values.length, 1));
+  if (!count || count > 4096) return undefined;
+  let points: Point[] = (values.length ? values : [undefined]).map(state => ({
+    controls, event: action.name, state, when: {},
+  }));
+  for (const [key, axis] of axes) {
+    points = points.flatMap(point => domain(axis).map(value => ({
+      ...point, when: { ...point.when, [key]: value },
+    })));
+  }
+  return points;
+}
+
+export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], frame: Frame) {
+  const counts = { answered: 0, unchecked: 0, unexplained: 0, unreachable: 0, conflict: 0 };
+  const holes: Point[] = [];
+  const conflicts: (Point & { branches: string[] })[] = [];
+  const unexplained: (Point & { why: string })[] = [];
+  const unreachable: (Point & { why: string; evidence: string[] })[] = [];
+  const limits: { owner: string; event: string; why: string }[] = [];
+  const answers: Answer[] = [];
+  const no_state = branches.filter(({ rule, branch }) => !branch.state && !rule.detail.stateless).map(ref => ref.branch.id);
+  const groups = new Map<string, { action: Action; controls: string; refs: BranchRef[] }>();
+  const declared = actions(inventory);
+  for (const action of declared) {
+    const owners = new Set(declared.filter(row => row.name === action.name).map(row => row.on));
+    const refs = branches.filter(ref => ref.branch.event === action.name &&
+      (owners.size === 1 || ref.rule.detail.controls === action.on));
+    const controls = new Set(refs.map(ref => ref.rule.detail.controls));
+    if (!controls.size || states(inventory, action.on).length) controls.add(action.on);
+    for (const target of controls) {
+      const key = JSON.stringify([action.on, action.name, target]);
+      if (!groups.has(key)) groups.set(key, { action, controls: target, refs: refs.filter(ref => ref.rule.detail.controls === target) });
+    }
+  }
+  const engine = calculations(frame);
+  const findings = [];
+  for (const { action, controls, refs } of groups.values()) {
+    for (const why of action.differences) limits.push({ owner: action.on, event: action.name, why });
+    for (const [key, axis] of Object.entries(action.axes)) {
+      if (axis.unseen?.length) limits.push({
+        owner: action.on, event: action.name, why: key + ' 未见取值 ' + axis.unseen.join('、'),
+      });
+    }
+    const original = states(inventory, action.on);
+    const stateful = original.length > 0 && controls === action.on;
+    const stateless = !stateful && refs.length && refs.every(ref => !!ref.rule.detail.stateless);
+    const values = stateless ? [] : original;
+    const raw = values.length || stateless ? enumerate(action, controls, values) : undefined;
+    const useDomain = [...new Set(refs.flatMap(ref => ref.branch.checkedUses ?? ref.rule.detail.checkedUses ?? []))].sort();
+    let useAxis = '$use';
+    while (Object.hasOwn(action.axes, useAxis)) useAxis += '$';
+    if (!raw || raw.length * Math.max(useDomain.length, 1) * Math.max(1, refs.length) > 500_000) {
+      limits.push({ owner: action.on, event: action.name, why: '缺少状态域或组合超过本地检查范围' });
+      continue;
+    }
+    const points = useDomain.length ? raw.flatMap(point => useDomain.map(use => ({ ...point, use }))) : raw;
+    for (const ref of refs) {
+      if (stateful && !ref.branch.state && !no_state.includes(ref.branch.id)) no_state.push(ref.branch.id);
+    }
+    const eligible = refs.filter(({ rule, branch }) => branch.state || !stateful && rule.detail.stateless);
+    const rows = eligible.map(({ rule, branch }, index) => {
+      const uses = branch.checkedUses ?? rule.detail.checkedUses;
+      return {
+        id: String(index), when: { ...branch.when, ...(branch.state ? { state: branch.state } : {}),
+          ...(uses?.length ? { [useAxis]: uses } : {}) },
+        effect: JSON.stringify([branch.effect.state, branch.effect.returns, branch.effect.sends]),
+      };
+    });
+    const finding = rows.length ? engine.matrix(controls, points.map(point => ({
+      ...point.when, ...(point.state !== undefined ? { state: point.state } : {}), ...(point.use ? { [useAxis]: point.use } : {}),
+    })), rows) : undefined;
+    if (finding) findings.push(engine.follow(finding));
+    for (const [index, point] of points.entries()) {
+      const test = finding?.detail.tests?.[index];
+      const choices = test?.detail.choices?.map(choice => eligible[Number(choice.id)]!.branch) ?? [];
+      const declared = cells.filter(cell => cell.event === action.name && (!cell.controls || cell.controls === controls) &&
+        (!cell.state || cell.state.includes(point.state!)) && matches(cell.when, point));
+      const proof = declared.find(cell => cell.answer === 'unreachable' && cell.evidence.length &&
+        !/本期不做|暂不整理|不在本次范围/.test(cell.why) &&
+        cell.evidence.every(id => frame.verified.has(id)));
+      if (test?.state === 'conflict' || proof && choices.length) {
+        counts.conflict++;
+        conflicts.push({ ...point, branches: choices.map(branch => branch.id) });
+      } else if (proof) {
+        counts.unreachable++;
+        unreachable.push({ ...point, why: proof.why, evidence: proof.evidence });
+      } else if (declared.length || choices.some(branch => !branch.evidence.every(id => frame.verified.has(id)) ||
+          eligible.some(ref => ref.branch === branch && ref.issue))) {
+        counts.unexplained++;
+        unexplained.push({ ...point, why: declared[0]?.why ??
+          eligible.find(ref => choices.includes(ref.branch) && ref.issue)?.issue ?? '证据未核实' });
+      } else if (test?.state === 'observed' && choices.length) {
+        counts.answered++;
+        const branch = choices[0]!;
+        answers.push({ ...point, effect: branch.effect, branch: branch.id, evidence: branch.evidence,
+          rule: eligible.find(ref => ref.branch === branch)!.rule.subject });
+      } else {
+        counts.unchecked++;
+        holes.push(point);
+      }
+    }
+  }
+  return { counts, holes, conflicts, unexplained, unreachable, no_state, limits, answers, findings };
+}

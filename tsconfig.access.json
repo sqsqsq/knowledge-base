@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "outDir": "dist/access/kit" },
+  "files": ["src/cli/kb-access.mts", "src/api/access.mts", "src/access/reader.mts", "src/access/consume-contract.mts"]
+}

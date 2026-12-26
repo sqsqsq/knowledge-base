@@ -1,0 +1,31 @@
+import type { EvidenceLocation, Program } from '../knowledge/reconstruction/model.mjs';
+import type { Send } from './legacy-reading.mjs';
+import type { SendV2 } from './reading.mjs';
+import type { Fact, Row } from '../knowledge/inventory.mjs';
+import type { Claim } from '../knowledge/revisions.mjs';
+import type { Publication } from '../publication/contracts.mjs';
+import type { Vocabulary } from '../knowledge/model/vocabulary.mjs';
+import type { FieldRoute } from '../knowledge/reconstruction/transfer.mjs';
+
+import type { LegacySource, SourceProvider } from './source.mjs';
+export type { SourceSelection, SourceProvider } from './source.mjs';
+
+export type Input = { source: string; snapshot: string; path: string; text: string; processing: string };
+export type Investigation = {
+  goal: string; item: string; facts: Fact[]; inventory: Row[]; evidence: EvidenceLocation[]; processing: string;
+};
+export type Advice = { text: string; evidence: string[] };
+export type Ports = {
+  version: string;
+  source?: LegacySource;
+  sourceProvider?: SourceProvider;
+  facts?: (input: Input) => Program | undefined;
+  mapping?: (input: Investigation) => Claim[];
+  guidance?: (input: Investigation) => Advice[];
+  semantics?: Vocabulary;
+  fieldRoutes?: FieldRoute[];
+  provider?: Send;
+  providerV2?: SendV2;
+  queryTarget?: string;
+  publication?: Publication;
+};

@@ -1,0 +1,304 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Problem } from '../../shared/values.mjs';
+import type { Observation, SourceVersion, Task } from '../../investigation/item.mjs';
+import type { Scan, Work } from '../../knowledge/inventory.mjs';
+import type { Member, SourceReceipt } from '../../ports/source.mjs';
+import type { Checkpoint, ScanPlan, Chunk, Links } from '../../app/production/io.mjs';
+export type { Checkpoint, ScanPlan, Chunk, Links } from '../../app/production/io.mjs';
+import { memberPath, sourceSnapshot } from '../sources/material.mjs';
+import { retired } from './registration.mjs';
+
+export const scanTables = ['scan_plans', 'scan_members', 'scan_chunks', 'scan_links', 'scan_work', 'scan_refs', 'scan_link_refs', 'scan_source_pages'];
+const schema = [
+  'CREATE TABLE IF NOT EXISTS scan_plans (task TEXT PRIMARY KEY REFERENCES tasks(id), phase TEXT NOT NULL, ' +
+    'source INTEGER NOT NULL, cursor INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS scan_members (task TEXT NOT NULL REFERENCES scan_plans(task), source INTEGER NOT NULL, ' +
+    'ordinal INTEGER NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, source, ordinal), UNIQUE(task, source, path))',
+  'CREATE TABLE IF NOT EXISTS scan_source_pages (task TEXT NOT NULL REFERENCES scan_plans(task), source INTEGER NOT NULL, ' +
+    'cursor INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, source, cursor))',
+  'CREATE TABLE IF NOT EXISTS scan_chunks (task TEXT NOT NULL REFERENCES scan_plans(task), source INTEGER NOT NULL, ' +
+    'ordinal INTEGER NOT NULL, members INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, source, ordinal))',
+  'CREATE TABLE IF NOT EXISTS scan_links (task TEXT NOT NULL REFERENCES scan_plans(task), ordinal INTEGER NOT NULL, ' +
+    'data TEXT NOT NULL, PRIMARY KEY(task, ordinal))',
+  'CREATE TABLE IF NOT EXISTS scan_work (task TEXT NOT NULL REFERENCES scan_plans(task), ordinal INTEGER NOT NULL, ' +
+    'item TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, ordinal), UNIQUE(task,item))',
+  'CREATE TABLE IF NOT EXISTS scan_refs (task TEXT NOT NULL REFERENCES scan_plans(task), ref TEXT NOT NULL, ' +
+    'source INTEGER NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY(task, ref, source, ordinal))',
+  'CREATE TABLE IF NOT EXISTS scan_link_refs (task TEXT NOT NULL REFERENCES scan_plans(task), ref TEXT NOT NULL, ' +
+    'ordinal INTEGER NOT NULL, PRIMARY KEY(task, ref, ordinal))',
+].join(';\n');
+
+export function startScan(db: DatabaseSync, task: Task, plan: ScanPlan) {
+  db.exec(schema);
+  db.prepare("INSERT INTO scan_plans (task, phase, source, cursor, data) VALUES (?, 'listing', 0, 0, ?)").run(task.task, JSON.stringify(plan));
+}
+
+export function scanCheckpoint(db: DatabaseSync, id: string) {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='scan_plans'").get()) return;
+  return db.prepare('SELECT phase, source, cursor, revision, data FROM scan_plans WHERE task=?').get(id) as
+    (Checkpoint & { data: string; revision: number }) | undefined;
+}
+
+function find(db: DatabaseSync, workspace: string, id: string) {
+  const raw = db.prepare('SELECT workspace, data FROM tasks WHERE id=?').get(id);
+  if (!raw || raw.workspace !== workspace) throw new Problem('out_of_scope', '任务不在当前工作区');
+  const task: Task = JSON.parse(raw.data as string);
+  if (task.workspace !== workspace || task.task !== id) throw new Problem('out_of_scope', '任务身份不一致');
+  return task;
+}
+
+
+function sourcePages(db: DatabaseSync, id: string, source: number) {
+  return db.prepare('SELECT data FROM scan_source_pages WHERE task=? AND source=? ORDER BY cursor')
+    .all(id, source).map(row => JSON.parse(row.data as string) as SourceReceipt);
+}
+
+function sourceLimits(db: DatabaseSync, id: string, index: number, fixed: SourceVersion) {
+  return fixed.managed ? [...new Set([...fixed.limits ?? [], ...sourcePages(db, id, index).flatMap(page => page.limits)])] :
+    [...fixed.limits ?? []];
+}
+
+function memberRows(db: DatabaseSync, id: string, source: number, fixed: SourceVersion) {
+  const result: SourceVersion = { ...fixed, files: Object.create(null), skipped: Object.create(null),
+    limits: sourceLimits(db, id, source, fixed) };
+  const sql = 'SELECT data FROM scan_members WHERE task=? AND source=? ORDER BY ordinal';
+  for (const row of db.prepare(sql).iterate(id, source)) addMember(result, JSON.parse(row.data as string));
+  return result;
+}
+
+function addMember(source: SourceVersion, member: Member) {
+  const files = source.files ??= Object.create(null);
+  files[member.path] = member.key;
+  if (member.remote) (source.members ??= Object.create(null))[member.path] = member.remote;
+  if (member.skipped) {
+    (source.skipped ??= Object.create(null))[member.path] = member.skipped;
+    (source.limits ??= []).push(source.id + ' ' + member.path + ' ' + member.skipped);
+  }
+}
+
+function scopedScan(db: DatabaseSync, task: Task, work: Work, observations: Observation[]) {
+  const evidence = new Set(work.evidence);
+  const rows = new Set(work.rows);
+  const refs = JSON.stringify([...evidence, ...rows]);
+  const scan: Scan = { inventory: [], facts: [], locations: [], ranges: [], items: [work] };
+  const inScope = (item: { evidence: string[] }) => item.evidence.some(ref => evidence.has(ref));
+  const sql = 'SELECT DISTINCT c.source, c.ordinal, c.data FROM scan_refs AS r ' +
+    'JOIN scan_chunks AS c ON c.task=r.task AND c.source=r.source AND c.ordinal=r.ordinal ' +
+    'WHERE r.task=? AND r.ref IN (SELECT value FROM json_each(?)) ORDER BY c.source,c.ordinal';
+  for (const row of db.prepare(sql).iterate(task.task, refs)) {
+    const chunk: Chunk = JSON.parse(row.data as string);
+    scan.inventory.push(...chunk.inventory.filter(value => rows.has(value.id) || value.kind === 'gap' && inScope(value)));
+    scan.locations.push(...chunk.locations.filter(value => evidence.has(value.id)));
+    scan.facts.push(...chunk.facts.filter(inScope));
+    scan.ranges.push(...chunk.ranges);
+  }
+  const visible = new Set([...scan.locations, ...scan.inventory].map(value => value.source + '/' + value.path));
+  scan.ranges = scan.ranges.filter(value => visible.has(value.source + '/' + value.path));
+  const byId = new Map(scan.inventory.map(row => [row.id, row]));
+  const related = 'SELECT DISTINCT l.ordinal, l.data FROM scan_link_refs AS r JOIN scan_links AS l ' +
+    'ON l.task=r.task AND l.ordinal=r.ordinal WHERE r.task=? AND r.ref IN (SELECT value FROM json_each(?)) ORDER BY l.ordinal';
+  for (const item of db.prepare(related).iterate(task.task, refs)) {
+    const links: Omit<Links, 'items'> = JSON.parse(item.data as string);
+    for (const link of links.matches) {
+      const row = byId.get(link.id);
+      if (row) row.matches = link.matches;
+    }
+    scan.inventory.push(...links.extra.filter(inScope));
+  }
+  const paths = new Map<string, Set<string>>();
+  for (const ref of [...scan.locations, ...observations]) {
+    if (!ref.path) continue;
+    const members = paths.get(ref.source) ?? new Set();
+    members.add(ref.path);
+    paths.set(ref.source, members);
+  }
+  const hasQuery = observations.some(item => item.query);
+  task.sources = task.sources.map((source, index) => {
+    if (hasQuery && source.kind === 'directory' && !source.selection) {
+      // This explicit lookup depends on the directory membership, even when its result was empty.
+      return memberRows(db, task.task, index, source);
+    }
+    const memberSql = 'SELECT data FROM scan_members WHERE task=? AND source=? AND path IN (SELECT value FROM json_each(?))';
+    const scoped = { ...source, files: Object.create(null), skipped: Object.create(null), limits: sourceLimits(db, task.task, index, source) };
+    for (const row of db.prepare(memberSql).iterate(task.task, index, JSON.stringify([...paths.get(source.id) ?? []]))) {
+      addMember(scoped, JSON.parse(row.data as string));
+    }
+    return scoped;
+  });
+  task.scan = scan;
+}
+
+export function scanWork(db: DatabaseSync, id: string, item: string) {
+  const row = db.prepare('SELECT data FROM scan_work WHERE task=? AND item=?').get(id, item);
+  return row ? JSON.parse(row.data as string) as Work : undefined;
+}
+
+function collected(db: DatabaseSync, id: string) {
+  const scan: Scan = { inventory: [], facts: [], locations: [], ranges: [], items: [] };
+  const reused: string[] = [];
+  for (const row of db.prepare('SELECT data FROM scan_chunks WHERE task=? ORDER BY source, ordinal').iterate(id)) {
+    const chunk: Chunk = JSON.parse(row.data as string);
+    for (const value of chunk.inventory) scan.inventory.push(value);
+    for (const value of chunk.facts) scan.facts.push(value);
+    for (const value of chunk.locations) scan.locations.push(value);
+    for (const value of chunk.ranges) scan.ranges.push(value);
+    for (const path of chunk.reused) reused.push(path);
+  }
+  return { scan, reused };
+}
+
+export function hydrateScan(db: DatabaseSync, task: Task, work?: Work, observations: Observation[] = []) {
+  if (work) return scopedScan(db, task, work, observations);
+  const { scan } = collected(db, task.task);
+  const members = new Map(scan.inventory.map(row => [row.id, row]));
+  for (const row of db.prepare('SELECT data FROM scan_links WHERE task=? ORDER BY ordinal').iterate(task.task)) {
+    const links: Omit<Links, 'items'> = JSON.parse(row.data as string);
+    for (const link of links.matches) {
+      const target = members.get(link.id);
+      if (!target) throw new Error('Missing linked scan row');
+      target.matches = link.matches;
+    }
+    scan.inventory.push(...links.extra);
+    if (links.transfers?.length) (scan.transfers ??= []).push(...links.transfers);
+  }
+  for (const row of db.prepare('SELECT data FROM scan_work WHERE task=? ORDER BY ordinal').iterate(task.task)) {
+    scan.items.push(JSON.parse(row.data as string));
+  }
+  task.sources = task.sources.map((source, index) => memberRows(db, task.task, index, source));
+  task.scan = scan;
+}
+
+export function openScan(root: string, workspace: string, id: string) {
+  const path = join(root, '.kb', 'tasks.sqlite');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) throw new Problem('out_of_scope', '未取得当前工作区的任务库');
+  function use<T>(write: boolean, read: (db: DatabaseSync) => T, recovery = false): T {
+    if (retired(root)) throw new Problem('stale_input', '原工作区已停用，请在新根接续清点');
+    const db = new DatabaseSync(path, { readOnly: !write && !recovery });
+    try {
+      db.exec('PRAGMA busy_timeout=5000');
+      db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      const result = read(db);
+      if (write && retired(root)) throw new Problem('stale_input', '原工作区已停用，请在新根接续清点');
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (write || recovery || (error as { errcode?: number }).errcode !== 776) throw error;
+    } finally {
+      db.close();
+    }
+    return use(false, read, true);
+  }
+  function step<T>(expected: Checkpoint, next: Checkpoint, write: (db: DatabaseSync, task: Task) => T) {
+    return use(true, db => {
+      const task = find(db, workspace, id);
+      const changed = db.prepare(
+        'UPDATE scan_plans SET phase=?, source=?, cursor=?, revision=revision+1 WHERE task=? AND phase=? AND source=? AND cursor=?',
+      ).run(next.phase, next.source, next.cursor, id, expected.phase, expected.source, expected.cursor);
+      if (!changed.changes) throw new Problem('stale_input', '清点检查点已被另一进程推进，请重新接续');
+      return write(db, task);
+    });
+  }
+  function writeMembers(db: DatabaseSync, state: Checkpoint, members: Member[], receipt?: SourceReceipt) {
+    if (receipt) db.prepare('INSERT INTO scan_source_pages VALUES (?,?,?,?)').run(id, state.source, state.cursor, JSON.stringify(receipt));
+    const insert = db.prepare('INSERT INTO scan_members VALUES (?,?,?,?,?)');
+    for (const [i, member] of members.entries()) {
+      insert.run(id, state.source, state.cursor + i + 1, member.path, JSON.stringify(member));
+    }
+  }
+  return {
+    pending() {
+      return use(false, db => {
+        const state = scanCheckpoint(db, id);
+        return state && state.phase !== 'ready' ? { task: find(db, workspace, id), state, plan: JSON.parse(state.data) as ScanPlan } : undefined;
+      });
+    },
+    state() {
+      return use(false, db => {
+        const task = find(db, workspace, id);
+        const state = scanCheckpoint(db, id);
+        if (!state) throw new Problem('invalid_arguments', '没有可恢复的清点计划');
+        return { task, state, plan: JSON.parse(state.data) as ScanPlan };
+      });
+    },
+    progress() {
+      return use(false, db => {
+        find(db, workspace, id);
+        const state = scanCheckpoint(db, id)!;
+        return { phase: state.phase, source: state.source, cursor: state.cursor, revision: state.revision,
+          listed: Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n),
+          scanned: Number(db.prepare('SELECT coalesce(sum(members), 0) AS n FROM scan_chunks WHERE task=?').get(id)!.n),
+          batches: Number(db.prepare('SELECT count(*) AS n FROM scan_chunks WHERE task=?').get(id)!.n),
+        };
+      });
+    },
+    manifest(source: number, fixed: SourceVersion) {
+      return use(false, db => memberRows(db, id, source, fixed));
+    },
+    members({ source, cursor }: Checkpoint, limit: number) {
+      return use(false, db => db.prepare(
+        'SELECT data FROM scan_members WHERE task=? AND source=? AND ordinal>? ORDER BY ordinal LIMIT ?',
+      ).all(id, source, cursor, limit).map(row => JSON.parse(row.data as string) as Member));
+    },
+    last({ source, cursor }: Checkpoint) {
+      return use(false, db => db.prepare('SELECT path FROM scan_members WHERE task=? AND source=? AND ordinal=?')
+        .get(id, source, cursor)?.path as string | undefined);
+    },
+    sourcePage(state: Checkpoint) {
+      return use(false, db => sourcePages(db, id, state.source).at(-1));
+    },
+    append(state: Checkpoint, members: Member[], receipt?: SourceReceipt) {
+      const next = { ...state, cursor: state.cursor + members.length };
+      step(state, next, db => writeMembers(db, state, members, receipt));
+      return next;
+    },
+    seal(state: Checkpoint, next: Checkpoint, missing: Member[], receipt?: SourceReceipt) {
+      step(state, next, db => writeMembers(db, state, missing, receipt));
+    },
+    advance(state: Checkpoint, next: Checkpoint) {
+      step(state, next, () => {});
+    },
+    include(source: SourceVersion, path: string) {
+      use(false, db => {
+        const task = find(db, workspace, id);
+        const ordinal = task.sources.findIndex(row => row.id === source.id);
+        const row = db.prepare('SELECT data FROM scan_members WHERE task=? AND source=? AND path=?')
+          .get(id, ordinal, memberPath(source, path));
+        if (row) addMember(source, JSON.parse(row.data as string));
+      });
+    },
+    save(state: Checkpoint, count: number, chunk: Chunk) {
+      step(state, { ...state, cursor: state.cursor + count }, db => {
+        db.prepare('INSERT INTO scan_chunks VALUES (?,?,?,?,?)').run(id, state.source, state.cursor, count, JSON.stringify(chunk));
+        const insert = db.prepare('INSERT OR IGNORE INTO scan_refs VALUES (?,?,?,?)');
+        for (const point of [...chunk.inventory, ...chunk.locations]) insert.run(id, point.id, state.source, state.cursor);
+      });
+    },
+    collect() {
+      return use(false, db => collected(db, id));
+    },
+    link(state: Checkpoint, links: Links) {
+      const next = { ...state, cursor: state.cursor + 1 };
+      step(state, next, db => {
+        const { items, ...data } = links;
+        db.prepare('INSERT INTO scan_links VALUES (?,?,?)').run(id, state.cursor, JSON.stringify(data));
+        const byRef = db.prepare('INSERT OR IGNORE INTO scan_link_refs VALUES (?,?,?)');
+        for (const match of links.matches) byRef.run(id, match.id, state.cursor);
+        for (const gap of links.extra) for (const proof of gap.evidence) byRef.run(id, proof, state.cursor);
+        const work = db.prepare('INSERT INTO scan_work VALUES (?,?,?,?)');
+        for (const [index, item] of items.entries()) work.run(id, state.cursor * 64 + index, item.item, JSON.stringify(item));
+      });
+      return next;
+    },
+    finish(state: Checkpoint, task: Task) {
+      const { scan: _, sources, ...metadata } = task;
+      step(state, { ...state, phase: 'ready' }, (db, original) => {
+        const headers = sources.map(({ files, skipped, limits, members, ...base }, index) =>
+          ({ ...base, snapshot: sourceSnapshot({ ...base, files }), limits: original.sources[index]?.limits ?? [] }));
+        const data = JSON.stringify({ ...metadata, sources: headers });
+        db.prepare('UPDATE tasks SET data=? WHERE id=? AND workspace=?').run(data, id, workspace);
+      });
+    },
+  };
+}

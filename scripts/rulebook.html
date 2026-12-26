@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>知识建模判定手册 · KB v2.0</title>
+<style>
+:root{--paper:#fafbf7;--ink:#193337;--sub:#4e676a;--line:#d3ded8;--deep:#103a37;--green:#006b5f;--tint:#e9f3ed;--ochre:#905219;--slab:#eaf0f6;--blue:#315b83;--font:system-ui,"Microsoft YaHei","PingFang SC",sans-serif;--mono:Consolas,"Microsoft YaHei",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15.5px/1.72 var(--font)}
+button,select,input{font:inherit}button,select,summary,a{cursor:pointer}
+button{border:0;background:none;color:inherit}button:hover{color:var(--green)}:focus-visible{outline:3px solid #d17a30;outline-offset:2px}
+h1,h2,h3,p{margin:0}h1,h2,h3{line-height:1.42;text-wrap:pretty}
+h1{font-size:clamp(24px,2.45vw,35px);letter-spacing:-.018em;font-weight:650;max-width:35em}
+h2{font-size:21px;font-weight:650}h3{font-size:17px;font-weight:600}
+a{color:var(--green);text-underline-offset:4px}
+:root{--side:322px}
+aside{position:fixed;inset:0 auto 0 0;width:var(--side);background:#f0f3ee;display:flex;flex-direction:column;border-right:1px solid var(--line)}
+#brand{background:var(--deep);color:#fff;padding:22px 21px 17px}
+#brand b{font-size:19px;font-weight:600}
+#brand .k{font:600 13px/1.4 var(--mono);color:#b0dcd2;letter-spacing:.05em;display:flex;justify-content:space-between;margin-bottom:5px}
+.k span:last-child{font-weight:400}
+#switcher{display:flex;gap:18px;margin-top:16px}
+#switcher button{font-size:14px;color:#c4dcd5;padding:4px 0;border-bottom:2px solid transparent}
+#switcher button[aria-pressed=true]{color:#fff;border-bottom-color:#7ddabb;font-weight:600}
+#filters{padding:16px 16px 0;display:grid;gap:9px}
+input,select{padding:8px 10px;border-radius:6px;border:1px solid #b8cac3;color:var(--ink);background:#fff;min-width:0;width:100%;font-size:14px;min-height:38px}
+#counter{display:flex;justify-content:space-between;padding:8px 18px;color:var(--sub);align-items:center;font-size:13px}
+#counter button{font-size:13px;padding:3px;color:var(--green)}
+#menu{overflow-y:auto;padding:0 9px 12px;scrollbar-width:thin;flex:1;min-height:0}
+#menu button{display:flex;gap:9px;align-items:baseline;text-align:left;padding:10px 9px;border-radius:6px;line-height:1.52;width:100%;font-size:14.5px}
+#menu button:hover{background:#e4ece5}
+#menu button[aria-current=true]{background:#d6e9df;color:#084941;font-weight:650}
+#menu button i{font:13px var(--mono);color:#346e63;flex:0 0 54px}
+main{margin-left:var(--side);padding:26px clamp(26px,5vw,76px) 56px;max-width:1460px;overflow-wrap:anywhere}
+#crumb{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 22px;color:var(--green);font-size:14px;font-weight:550}
+#step{display:flex;gap:6px}
+#step button{display:grid;place-items:center;border:1px solid var(--line);border-radius:50%;width:34px;height:34px;background:#fff;font-size:20px;line-height:1}
+#step button:disabled{opacity:.35;cursor:default}
+#criterion{margin:13px 0 22px;color:var(--sub);max-width:64em;font-size:16px}
+.layer{padding:23px 0;border-top:1px solid var(--line)}
+.pair{display:grid;grid-template-columns:110px 1fr;align-items:baseline;gap:12px;margin:12px 0}
+.pair>div:first-child{font-size:14px;color:var(--sub)}
+.compact{display:flex;flex-wrap:wrap;gap:6px}
+.chip{padding:3px 9px;border-radius:4px;font-size:14px;background:#e7efe7;color:#235348}
+.compact .chip:nth-child(n+2){background:#e7eee8}
+#roles{display:grid;grid-template-columns:1fr 1fr 1fr;border-bottom:1px solid var(--line);margin:5px 0 18px}
+.role{padding:15px 20px 17px;background:var(--tint);border-top:3px solid #20766a}
+.role:nth-child(2){background:var(--slab);border-color:#557da3}
+.role:nth-child(3){background:#fbf1df;border-color:#b57b3d}
+.role b{display:block;color:var(--green);font-weight:630;margin-bottom:6px}
+.role:nth-child(2) b{color:var(--blue)}
+.role:nth-child(3) b{color:var(--ochre)}
+.role p{font-size:15px;line-height:1.73}
+.titleRow{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin:0 0 12px}
+.note{font-size:14px;color:var(--sub)}
+#controls{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+#controls button{padding:6px 15px;border:1px solid var(--line);background:#fff;border-radius:6px;font-size:14px}
+#controls button[aria-pressed=true]{background:var(--deep);border-color:var(--deep);color:white}
+.output{padding:18px 19px;background:#fff;border:1px solid var(--line);border-left:4px solid #318578;border-radius:5px}
+.output.caution{border-left-color:#bb7637}
+.resultname{font-weight:650;font-size:18px}
+.resultname small{display:block;color:var(--sub);font:13px/1.5 var(--mono);margin:2px 0 10px}
+.resulttext{white-space:pre-line;font-size:15px;line-height:1.8}
+pre,code,.mono{font:13px/1.6 var(--mono);overflow-wrap:anywhere}
+code{background:#e9efe9;padding:2px 5px;color:#1d564c}
+pre{background:#f0f3f0;white-space:pre-wrap;max-inline-size:100%;padding:12px}
+details{border-top:1px solid var(--line);margin-top:12px;padding:6px 0}
+summary{color:var(--green);font-size:14px;padding:6px 0}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+footer{color:var(--sub);border-top:1px solid var(--line);padding-top:20px;font-size:13px}
+.workflow{margin:16px 0;padding:16px 20px;background:#fff;border-left:3px solid #388272}
+.workflow a{font-weight:550}.workflow details{margin-top:6px}
+[hidden]{display:none!important}
+@media(max-width:1050px){:root{--side:272px}main{padding-left:26px;padding-right:26px}.role{padding:14px}}
+@media(max-width:850px){aside{position:static;width:auto;border-right:0}#brand{padding:14px 18px 9px}#brand b{font-size:18px}#switcher{margin-top:10px}#filters{padding:13px 16px 0;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}#search{grid-column:1/-1}#menu{max-height:165px;flex-basis:auto}main{margin:0;padding:20px}#crumb{margin-bottom:12px}#roles{grid-template-columns:1fr}.role{border-top-width:0;border-left:3px solid #20766a;padding:12px 15px}.role b{margin-bottom:2px}.pair{grid-template-columns:86px minmax(0,1fr)}#menu.collapsed{display:none!important}#counter button{min-height:32px}#mobile{display:block!important}}
+@media(min-width:851px){#mobile{display:none}}
+@media(max-width:540px){.cols{grid-template-columns:1fr}main{padding:16px}.pair{display:block}.pair>div:first-child{margin-bottom:4px}#crumb span{max-width:65%}#step button{width:40px;height:40px}#controls button{font-size:14px;padding:8px 10px}#criterion{font-size:15px}select,input{font-size:16px;min-height:42px}#counter{font-size:13px}.layer{padding:17px 0}.output{padding:13px}}
+@media print{aside,#step,#controls{display:none}main{margin:0;padding:0}.role,.output,.workflow{break-inside:avoid}body{font-size:11pt}}
+</style>
+</head>
+<body>
+<aside aria-label="选择问题">
+  <div id="brand">
+    <div class="k"><span>KNOWLEDGE BASE</span><span>v2.0</span></div>
+    <b>知识建模判定手册</b>
+    <div id="switcher"><button id="questions" aria-pressed="true">90 条判定</button><button id="workflows" aria-pressed="false">12 个跨行业案例</button></div>
+  </div>
+  <div id="filters">
+    <input type="search" id="search" placeholder="搜题号、术语、证据或操作" aria-label="搜索">
+    <select id="group" aria-label="能力组"><option value="">全部能力组</option></select>
+    <select id="human" aria-label="人工触发条件">
+      <option value="">全部介入条件</option><option value="none">无专门人工步骤</option>
+      <option value="clarify">需澄清目标</option><option value="conflict">需裁决冲突</option>
+      <option value="mandate">需正式授权</option>
+    </select>
+  </div>
+  <div id="counter"><span id="count" aria-live="polite"></span><button id="mobile">切换问题</button><button id="reset">清除筛选</button></div>
+  <div id="menu" aria-label="问题目录"></div>
+</aside>
+<main>
+  <div id="crumb"><span id="groupTitle"></span><div id="step"><button id="prev" aria-label="上一项">←</button><button id="next" aria-label="下一项">→</button></div></div>
+  <div id="entry"></div>
+  <footer>本页供研发与验收使用。输入和结果来自合成对照，未连接企业平台。每题自动运行一项主要计算。结论需要结合版本、覆盖范围、权限和业务依据使用。</footer>
+</main>
+<script type="application/json" id="dataset"><!--local-judgment-records--></script>
+<script>
+const $=id=>document.getElementById(id)
+const {rows,groups,forms,tasks}=JSON.parse($('dataset').textContent)
+const people={none:'无专门人工步骤',clarify:'澄清目标',conflict:'裁决冲突',mandate:'正式授权'}
+const opNames={identify:'核对身份',choose:'限定候选',path:'按方向追踪',match:'逐条筛选',resolve:'条件求值',stages:'逐段检查',delta:'比较增删改',cite:'定位依据',timeline:'区分时点',collide:'计算交集',coverage:'核对覆盖',adopt:'核实采纳',compare:'逐维比对',impact:'反查影响',rank:'按影响排序',verify:'核对实测',threshold:'阈值检查',experiment:'对照实验',lineage:'回溯来源',matrix:'遍历可达输入',rate:'口径复算',permit:'核对授权记录',patch:'重建条款',handoff:'核对交接',overlay:'隔离方案'}
+const signals={
+  same_source_key:'同一范围内的键一致',separate_keys:'不同登记键，保持分开',one_meaning:'得到一个候选',alternatives:'存在多个候选',not_found:'未在本次范围中找到',
+  witnessed_paths:'已找到有依据的路径',no_path_observed:'本次未证实路径',applicable:'得到匹配项',conditions_missing:'条件不全，保留未知',determined:'此输入有明确结果',uncovered:'缺少覆盖本组合的规则',
+  observed_end_to_end:'所查环节均可对应',unobserved_stage:'缺中间观察，无法精确定位',excluded:'本次条件与所列要求不匹配',changed:'记录有变化',incompatible_effects:'同时命中相反要求',
+  located:'可定位到相应材料',no_verified_excerpt:'未取得可核实片段',no_effective_rule:'该时点未见有效规定',effective:'可区分已生效和其他版本',no_collision_in_sample:'所列范围内没有冲突见证',
+  overlap:'发现相反要求的交集',listed_scope_covered:'给定清单逐项有对应',coverage_gap:'存在范围差异',adoption_recorded:'有适用的采纳记录',reference_only:'目前仅可作为参考',
+  aligned_dimensions:'已核维度相同',dimensions_differ:'存在可核实的差异',incomplete_dimensions:'个别维度尚不明',recheck:'有判断需要重评',no_known_dependent:'未找到已知依赖',
+  no_difference:'所列项目未变',ranked:'按独立决定数排序',verified_cases:'同一版本实测匹配',unverified_cases:'存在未证实的用例',within_target:'已测样本符合阈值',
+  no_comparable_measurement:'缺少同口径测量',contrast_observed:'有变化样本和未变对照',need_contrast:'缺少一类对照',confounded:'多个因素同时变化',
+  one_origin:'归并为一个独立来源',multiple_origins:'可追到多个来源',inventory_missing:'缺少独立参照',listed_points_covered:'所列输入均能求值',matrix_hole:'存在决策空白',
+  first_difference:'找到首个有据差异',computed_sample:'已按样本去重复算',no_current_data:'当前时点资料不足',within_recorded_scope:'落在记录的许可范围内',no_authority_evidence:'缺相应的许可依据',
+  rebuilt:'按明确变更完成重建',baseline_mismatch:'变更指向另一基线',origin_unknown:'来源未追到根',handoff_preserved:'关键事项已交接',handoff_gap:'交接缺失或被错误关闭',
+  some_excerpts:'只有部分依据可核实',isolated_views:'方案互相隔离，原基线保留',unknown_plan:'无法取得指定方案',restricted:'受限，停止对应操作',
+  unchecked:'本次未检查',denied:'受众无权取得材料',same_canonical:'有同一权威身份映射',incomplete_input:'范围不全，暂缓判定'
+}
+const scenarioMode=id=>id.startsWith('example-')
+const rowMap=new Map(rows.map(r=>[r.id,r]))
+const cases=tasks.map((x,i)=>({...x,id:'example-'+(i+1),title:x.question}))
+let showing=false, visible=[], selected='', runIndex=0
+function el(tag,cls='',text){
+ const n=document.createElement(tag)
+ if(cls)n.className=cls
+ if(text!==undefined)n.textContent=text
+ return n
+}
+const clean=x=>JSON.stringify(x,null,2)
+function addPair(parent,label,content){
+ const box=el('div','pair')
+ box.append(el('div','',label),typeof content==='string'?el('div','',content):content)
+ parent.append(box)
+}
+function addDetails(parent,name,data){
+ const d=el('details')
+ d.append(el('summary','',name),el('pre','',clean(data)));parent.append(d)
+}
+function summary(result){
+ const d=result.detail, parts=[]
+ const line=(name,values)=>{if(values?.length)parts.push(name+'　'+values.join('、'))}
+ if(d.paths)line('证据路径',d.paths.map(p=>p.via.join(' → ')))
+ if(d.breaks)line('未见后继',d.breaks.map(x=>x.from))
+ if(d.hit)line('匹配',d.hit.map(x=>x.id+' · '+x.effect))
+ if(d.excluded)line('明确排除',d.excluded.map(x=>Array.isArray(x)?x.join(' · '):x.id+'（'+x.because.join('、')+'）'))
+ if(d.open)line('待查',d.open.map(x=>x.id+'（缺 '+x.need.join('、')+'）'))
+ if(d.orders)line('覆盖关系',d.orders.map(x=>x.join(' 优先于 ')))
+ if(d.effect)parts.push('结果　'+d.effect)
+ if(d.different)line('差异',d.different.map(x=>x.key+' · '+x.values.map(row=>row[1]).join(' / ')))
+ if(d.unknown)line('未知',d.unknown.map(x=>x.key||x))
+ if(d.stage)parts.push('观察环节　'+d.stage+(d.actual?'（'+d.actual+'）':''))
+ if(d.candidates)line('候选',d.candidates.map(x=>x.value))
+ if(d.witnesses)line('判断依据',d.witnesses.map(x=>x.ids?x.ids.join(' / ')+' · '+x.from:x.from+' → '+x.to))
+ if(d.chosen)line('优先核实',d.chosen.map(x=>x.issue+' · 阻断 '+x.blocked+' 项'))
+ if(d.tests)line('按输入求值',d.tests.map(x=>Object.values(x.values).join(' / ')+' · '+(x.detail.effect||signals[x.signal]||x.signal)))
+ if(d.ratio!==undefined)parts.push('计算　'+d.numerator+' / '+d.denominator+' = '+(100*d.ratio).toFixed(1)+'%　截至 '+d.cutoff)
+ if(d.current)line('仍有效',Object.entries(d.current).map(([k,v])=>k+' · '+v.value))
+ if(d.visits)line('切换结果',d.visits.map(x=>x.plan+' · '+Object.values(x.values).join(' / ')))
+ for(const [field,title] of Object.entries({unreached:'本次未到达',equal:'一致',absent:'缺项',extra:'清单外',retained:'保留',added:'新增',removed:'移除',changed:'变化',future:'尚未生效',active:'当前有效',observations:'实际观察',events:'独立事件',invalid:'无效处置',missingItems:'遗漏',preserved:'已继承',unresolved:'未定位',failed:'未通过',steady:'保持不变',untested:'未执行',otherVersion:'未取得同版结果',passed:'通过',uncontrolled:'存在干扰'}))line(title,d[field])
+ if(result.state==='denied')return '保持访问边界，不切到更宽的来源。'
+ if(result.signal==='unchecked')return '没有观察记录，不能推出不存在或不适用。'
+ return parts.join('\n')||('本次核对 '+result.basis.length+' 条观察。展开下方记录可查输入和定位。')
+}
+function resultBlock(parent,test){
+ const r=test.result
+ const box=el('div','output'+(r.state==='observed'?'':' caution'))
+ const title=el('div','resultname',signals[r.signal]||r.signal)
+ title.append(el('small','',r.state+'  /  '+r.signal))
+ box.append(title,el('div','resulttext',summary(r)))
+ parent.append(box)
+ const route=el('details')
+ route.append(el('summary','','同一个结果，何时需要人介入？'))
+ const labels={use_observation:'保留有界观察',retain:'继续保留限制',restrict:'维持权限限制',refresh:'先核实版本',investigate:'先查新来源',clarify:'向发起人澄清',refer:'交给原责任方'}
+ for(const [label,action] of test.routing){
+   addPair(route,labels[action.kind],label+(action.owner?' · '+action.owner:''))
+ }
+ route.append(el('p','note','这里改变的是示例任务的交付依赖和可查来源。实际使用时，依赖来自原任务，授权来自企业原流程。'))
+ parent.append(route)
+ const d=el('details'),cols=el('div','cols')
+ d.append(el('summary','','展开归一化输入与程序返回'))
+ for(const [name,obj] of [['输入',test.input],['返回',{...r,follow:test.follow}]]){
+   const c=el('div');c.append(el('h3','',name),el('pre','',clean(obj)));cols.append(c)
+ }
+ d.append(cols);parent.append(d)
+}
+function showQuestion(r){
+ const article=$('entry')
+ article.append(el('h1','',r.question),el('p','',r.criterion))
+ article.children[1].id='criterion'
+ const first=el('div','layer'),hr=el('div','titleRow')
+ hr.append(el('h2','','需要留下什么'),el('span','note',r.record))
+ first.append(hr)
+ const wrap=el('div','compact')
+ for(const f of [...new Set([...r.forms,'evidence'])])wrap.append(el('span','chip',forms[f].label))
+ addPair(first,'记录形态',wrap)
+ addPair(first,'证据要求',r.inputs.join('　·　'))
+ const roles=el('div');roles.id='roles'
+ for(const [title,desc] of [['程序核对',r.compute],['AI 补查',r.assist],
+   [r.review.trigger==='none'?'人工介入':people[r.review.trigger],r.review.trigger==='none'?'无专门人工步骤。原有权限和发布流程仍然有效。':r.review.when+'时，由'+r.review.owner+'处理。']]){
+    const cell=el('div','role');cell.append(el('b','',title),el('p','',desc));roles.append(cell)
+ }
+ first.append(roles)
+ addPair(first,'证据不足',r.missing)
+ addPair(first,'容易误判',r.contrast)
+ article.append(first)
+ const test=el('div','layer')
+ const h=el('div','titleRow')
+ h.append(el('h2','','对照演练'),el('code','',opNames[r.check.op]+' · '+r.check.op))
+ const tabs=el('div');tabs.id='controls'
+ const panel=el('div');panel.setAttribute('aria-live','polite')
+ const update=i=>{
+    runIndex=i;[...tabs.children].forEach((button,n)=>button.setAttribute('aria-pressed',String(i===n)))
+    panel.replaceChildren();resultBlock(panel,r.runs[i])
+ }
+ for(const [i,title] of ['原条件','改变输入','未检查','无权限'].entries()){
+    const button=el('button','',title);button.onclick=()=>update(i);tabs.append(button)
+ }
+ test.append(h,el('p','note','对照变化　'+r.change),tabs,panel)
+ addDetails(test,'查看本题的程序参数和建模依据',{check:r.check,forms:r.forms.map(k=>forms[k]),intervention:r.review})
+ article.append(test)
+ update(runIndex)
+}
+function showCase(r){
+ const parent=$('entry')
+ parent.append(el('h1','',r.question),el('p','',r.summary)); parent.children[1].id='criterion'
+ addPair(parent,'仍有边界',r.limit)
+ for(const result of r.decisions){
+    const section=el('div','workflow'),h=el('div','titleRow'),a=el('a','',result.question+'　'+rowMap.get(result.question).title)
+    a.href='#'+result.question
+    h.append(a,el('span','note',signals[result.signal]||result.signal))
+    section.append(h,el('div','resulttext',summary(result)))
+    addDetails(section,'查看此步的程序结果',result)
+    parent.append(section)
+ }
+}
+function refreshEntry(){
+ const r=visible.find(x=>x.id===selected)
+ $('entry').replaceChildren()
+ $('prev').disabled=!r||r===visible[0]
+ $('next').disabled=!r||r===visible.at(-1)
+ if(!r){
+   $('groupTitle').textContent='当前筛选没有匹配项'
+   $('entry').append(el('h2','','调整关键词或清除筛选'))
+   return
+ }
+ $('groupTitle').textContent=showing?'跨行业案例　/　'+r.id.split('-')[1]+' · 12':r.id+'　/　'+groups[r.group]
+ if(showing)showCase(r);else showQuestion(r)
+ for(const b of $('menu').children)b.setAttribute('aria-current',String(b.dataset.id===selected))
+ const active=$('menu').querySelector('[aria-current=true]')
+ if(active){
+   const m=$('menu'), a=active.getBoundingClientRect(), box=m.getBoundingClientRect()
+   if(a.top<box.top||a.bottom>box.bottom)m.scrollTop+=a.top-box.top-m.clientHeight/2
+ }
+}
+function select(id,scroll=true){
+ selected=id
+ runIndex=0
+ if(id)history.replaceState(null,'','#'+id)
+ if(scroll&&matchMedia('(max-width:850px)').matches){
+    $('menu').classList.add('collapsed')
+    $('mobile').textContent='切换问题'
+ }
+ refreshEntry()
+ if(scroll)window.scrollTo(0,0)
+}
+function filter(preferred=selected){
+ const text=$('search').value.trim().toLowerCase()
+ visible=(showing?cases:rows).filter(r=>{
+   if(!showing && (($('human').value && r.review.trigger!==$('human').value)||($('group').value && r.group!==$('group').value)))return false
+   const hay=showing?[r.title,r.summary,r.limit,...r.decisions.map(x=>x.question)]:
+      [r.id,r.title,r.question,r.criterion,r.inputs,r.compute,r.record,r.assist,r.contrast,r.check.op,opNames[r.check.op],r.review.owner]
+   return hay.join(' ').toLowerCase().includes(text)
+ })
+ $('count').textContent=visible.length+' / '+(showing?cases:rows).length+' 项'
+ $('menu').replaceChildren()
+ for(const r of visible){
+    const b=el('button')
+    b.dataset.id=r.id;b.append(el('i','',showing?r.id.split('-')[1].padStart(2,'0'):r.id),el('span','',r.title))
+    b.onclick=()=>select(r.id);$('menu').append(b)
+ }
+ select(visible.find(r=>r.id===preferred)?.id||visible[0]?.id||'',false)
+}
+function switchTo(c,preferred){
+ showing=c;$('questions').setAttribute('aria-pressed',String(!c));$('workflows').setAttribute('aria-pressed',String(c))
+ $('group').hidden=c;$('human').hidden=c
+ for(const id of ['group','human','search'])$(id).value=''
+ filter(preferred)
+ window.scrollTo(0,0)
+}
+for(const [k,label] of Object.entries(groups))$('group').add(new Option(k+' · '+label,k))
+$('questions').onclick=()=>switchTo(false,'CQ-D2')
+$('workflows').onclick=()=>switchTo(true,'example-5')
+$('reset').onclick=()=>switchTo(showing,showing?'example-5':'CQ-D2')
+$('prev').onclick=()=>select(visible[visible.findIndex(x=>x.id===selected)-1].id)
+$('next').onclick=()=>select(visible[visible.findIndex(x=>x.id===selected)+1].id)
+for(const id of ['group','human','search'])$(id).addEventListener('input',()=>{
+   $('menu').classList.remove('collapsed');$('mobile').textContent='收起目录';filter();window.scrollTo(0,0)
+})
+$('mobile').onclick=()=>{
+  const closed=$('menu').classList.toggle('collapsed');$('mobile').textContent=closed?'切换问题':'收起目录';refreshEntry()
+}
+if(matchMedia('(max-width:850px)').matches)$('menu').classList.add('collapsed')
+function byHash(){
+ const id=location.hash.slice(1)||'CQ-D2'
+ switchTo(scenarioMode(id),id)
+}
+addEventListener('hashchange',byHash)
+byHash()
+</script>
+</body>
+</html>

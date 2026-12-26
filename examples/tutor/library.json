@@ -1,0 +1,100 @@
+[
+  {
+    "id": "visit",
+    "type": "BusinessCapability",
+    "name": "跨馆借书",
+    "aliases": ["借书", "预约一本书", "预约取书", "借阅", "取书"],
+    "scope": "青溪图书馆的虚构服务。一本可外借的纸书在另一家分馆，读者想在离自己近的分馆拿到它。",
+    "claims": [
+      {
+        "id": "journey", "kind": "implementation", "label": "从选书到拿书",
+        "scope": "开放跨馆服务、读者具备借阅资格、书可调出",
+        "text": "读者在目录中找到书，选方便的取书馆，提交预约。系统记下要送哪本书、送去哪里。原馆找书装车，取书馆收到后核对并放到取书架，读者再到柜台凭读者证办理借出，带走这本书。",
+        "evidence": ["guide"]
+      },
+      {
+        "id": "when", "kind": "implementation", "label": "何时值得出门",
+        "scope": "跨馆预约尚有效",
+        "text": "预约显示“已登记”只表示记下了请求。车已到馆但书还没核对上架时也不能取。预约详情显示“可取书”后，读者才可以在开放时间到所选分馆取书。",
+        "evidence": ["guide"]
+      }
+    ],
+    "evidence": ["guide"]
+  },
+  {
+    "id": "shelf",
+    "type": "BusinessCapability",
+    "name": "到馆与上架",
+    "aliases": ["交接", "上架", "系统设计", "到馆", "错馆"],
+    "scope": "青溪图书馆的合成系统观察。调运单记录一车书的去向，一张预约只对应其中一本。",
+    "claims": [
+      {
+        "id": "truck", "label": "到车", "kind": "implementation", "scope": "馆员登记车辆抵达",
+        "text": "到车登记只更新调运单，不逐本改变读者的预约。仅据调运单不能确定某本书是否已在取书架。",
+        "depends_on": ["visit"], "evidence": ["desk"]
+      },
+      {
+        "id": "scan", "label": "逐本上架", "kind": "implementation", "scope": "仍在运送中的有效预约",
+        "text": "馆员把书放到取书架并扫描书的条码。书与预约相符且当前分馆就是所选取书馆，系统才把相应预约改为“可取书”。任一不符，预约保持原状，馆员收到核对提示。",
+        "depends_on": ["visit"], "evidence": ["desk"]
+      }
+    ],
+    "unknown": ["错馆后如何改送及需要多久，当前记录没有说明。"],
+    "evidence": ["desk"]
+  },
+  {
+    "id": "reminder",
+    "type": "BusinessCapability",
+    "name": "取书提醒",
+    "aliases": ["短信", "通知", "没收到提醒", "重复提醒"],
+    "claims": [
+      {
+        "id": "notice", "kind": "implementation", "label": "提醒与预约详情", "scope": "预约改为可取书之后",
+        "text": "系统先更新预约详情，再尝试发短信。短信发送失败不会撤销“可取书”。读者也能直接查预约详情。发出不代表读者已经读到。",
+        "depends_on": ["shelf"], "evidence": ["noticeLog"]
+      },
+      {
+        "id": "repeat", "kind": "implementation", "label": "再次扫码", "scope": "同一预约仍为可取书",
+        "text": "馆员再次扫描同一本书时，预约状态不变，也不因此再次发送取书短信。",
+        "depends_on": ["shelf"], "evidence": ["noticeLog"]
+      }
+    ],
+    "unknown": ["其他渠道会不会再次提醒，未核实。"],
+    "evidence": ["noticeLog"]
+  },
+  {
+    "id": "change",
+    "type": "Decision",
+    "name": "服务调整讨论",
+    "status": "proposal",
+    "scope": "虚构的讨论稿，未批准。",
+    "claims": [
+      {
+        "id": "advance", "kind": "proposal", "label": "提前告诉读者", "scope": "下次会议议题", "status": "proposal",
+        "text": "有人提议在车到馆时提前给读者一条进度提醒，希望方便安排行程。是否采纳、显示什么文字、何时启用均未决定。",
+        "depends_on": ["reminder"], "evidence": ["minutes"]
+      }
+    ],
+    "evidence": ["minutes"]
+  },
+  {
+    "id": "guide", "type": "Evidence", "name": "青溪图书馆读者指南", "version": "合成版 1", "location": "跨馆取书篇",
+    "scope": "有借阅资格的读者可以为可调出的外借纸书选择参加服务的取书馆。登记预约后由原馆找书送往所选馆。请等取书馆核对并上架，预约详情显示“可取书”，再在开放时间带上读者证到该馆柜台办理借出。“已登记”和车辆到达都不能据以取书。",
+    "evidence": []
+  },
+  {
+    "id": "desk", "type": "Evidence", "name": "分馆交接演练记录", "version": "合成版 1", "location": "收车和扫码",
+    "scope": "登记一辆车到馆后只有调运单发生变化。针对车上不同的书，分别在上架时扫描条码。有效预约在运送中，实际书和预约书相同、所到馆和预约馆相同的一笔变为可取书。书不对或馆不对的两笔均提示核对，原预约未变。",
+    "evidence": []
+  },
+  {
+    "id": "noticeLog", "type": "Evidence", "name": "消息服务联调记录", "version": "合成版 1", "location": "更新详情和通知",
+    "scope": "预约详情先更新为可取书，随后调用短信服务。模拟短信失败，读者查询仍为可取书。对可取书的同一预约再次扫描该书，没有发生第二次发送，预约状态没变。演练未观测手机端的阅读情况。",
+    "evidence": []
+  },
+  {
+    "id": "minutes", "type": "Evidence", "name": "读者服务会议备忘", "version": "合成讨论稿 1", "location": "待议事项",
+    "scope": "提议车辆抵达时先告知进度，方便读者安排时间。文案和上线时间留待讨论，会议没有通过这项提议。",
+    "evidence": []
+  }
+]

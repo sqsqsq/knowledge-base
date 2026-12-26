@@ -1,0 +1,1583 @@
+{
+  "CQ-A1": {
+    "title": "辨别同一对象",
+    "forms": ["object","field"],
+    "record": "对象身份和有依据的别名",
+    "inputs": ["来源命名空间","稳定键","有效期间","职责"],
+    "check": {
+      "op": "identify"
+    },
+    "compute": "只在同一命名空间内比较有效稳定键。跨源合并须有明确对应，冲突时分开",
+    "assist": "找出同名异义和更名证据，提出对应理由",
+    "missing": "回查首个登记和沿用记录，保留局部身份",
+    "review": {
+      "trigger": "conflict",
+      "owner": "对象维护方",
+      "when": "相反的对应会覆盖已确认对象"
+    },
+    "contrast": "两条同名记录的稳定键不同，不能自动合并"
+  },
+  "CQ-A2": {
+    "title": "消歧术语",
+    "forms": ["object","field"],
+    "record": "词义与所属范围",
+    "inputs": ["用词","领域","使用团队","所指对象"],
+    "check": {
+      "op": "choose",
+      "args": ["term","domain"]
+    },
+    "compute": "按用词和已给的领域筛选释义，比较剩余目标",
+    "assist": "找到最能区分剩余候选的一项上下文",
+    "missing": "先从任务和资料补限定，分支仍不同才问",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "多个候选会改变调查目标"
+    },
+    "contrast": "同一个工单在维修和售后分指不同对象"
+  },
+  "CQ-A3": {
+    "title": "按目标找做法",
+    "forms": ["object","claim"],
+    "record": "能力定义及可用范围",
+    "inputs": ["目标映射","交付记录","版本状态","排除项"],
+    "check": {
+      "op": "choose",
+      "args": ["goal","status"],
+      "multiple": "set"
+    },
+    "compute": "按目标和状态列出已交付做法，历史与计划分栏",
+    "assist": "解释成功结果和不适用情形",
+    "missing": "补查实际入口、合同或服务记录，不以目录推断可用",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "只有路线图的能力不能算已提供"
+  },
+  "CQ-A4": {
+    "title": "区分别名与分类",
+    "forms": ["link"],
+    "record": "带方向和范围的术语关系",
+    "inputs": ["原称","对应类型","有效语境","用词依据"],
+    "check": {
+      "op": "choose",
+      "args": ["term","context"]
+    },
+    "compute": "按语境读取明确的别名、上下位和历史对应，只有等价记录允许替换",
+    "assist": "查找不能互换的句子和历史含义",
+    "missing": "保留为相关词，只用于扩大检索",
+    "review": {
+      "trigger": "conflict",
+      "owner": "术语维护方",
+      "when": "相反的等价记录影响同一正式口径"
+    },
+    "contrast": "上位称谓能找到材料，不能自动替换子类"
+  },
+  "CQ-A5": {
+    "title": "保留历史身份",
+    "forms": ["link"],
+    "record": "对象延续与替代记录",
+    "inputs": ["原标识","变更事件","后继标识","生效时间"],
+    "check": {
+      "op": "path",
+      "args": ["successor"]
+    },
+    "compute": "按已生效的后继边列出零个、一个或多个候选，保留旧版引用",
+    "assist": "辨别改名与拆分，找拆分后的分配条件",
+    "missing": "未证实替代时仍指向原版本",
+    "review": {
+      "trigger": "clarify",
+      "owner": "引用使用方",
+      "when": "一对多拆分时缺影响选择的用途"
+    },
+    "contrast": "部门拆成两个，不能把旧引用一律改指第一个"
+  },
+  "CQ-B1": {
+    "title": "反查参与场景",
+    "forms": ["object","link"],
+    "record": "场景使用能力的关系",
+    "inputs": ["能力","场景入口","参与关系","成功条件"],
+    "check": {
+      "op": "path",
+      "args": ["-uses"]
+    },
+    "compute": "反向遍历使用关系，逐场景列出参与依据和结果",
+    "assist": "区分目标、入口和最终效果，补查后台入口",
+    "missing": "回到注册、流程和实际调用处查其他使用者",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "同一绑定被登记和开通共用，不能只返回登记"
+  },
+  "CQ-B2": {
+    "title": "判断参与条件",
+    "forms": ["link","rule"],
+    "record": "场景、行为及带条件的参与关系",
+    "inputs": ["场景目标","参与条件","替代分支","成功结果"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "逐条计算参与条件并列出可选、替代和未定的步骤",
+    "assist": "解释替代路径何时可行，查异常和跳过路径",
+    "missing": "未读到触发条件的步骤保持待查",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "使用方式未定且改变必需步骤"
+    },
+    "contrast": "流程图中出现了人工复核，不代表每笔必做"
+  },
+  "CQ-B3": {
+    "title": "区分角色与兼任",
+    "forms": ["link","rule"],
+    "record": "主体承担角色的限定关系",
+    "inputs": ["当前任职","操作范围","岗位分离依据","代理期限"],
+    "check": {
+      "op": "resolve",
+      "required": ["role"]
+    },
+    "compute": "按任务条件求值兼任约束，未命中不推断允许",
+    "assist": "辨别发起、执行、受影响和最终决定者",
+    "missing": "查询任职和分权制度，不以名称补权限",
+    "review": {
+      "trigger": "conflict",
+      "owner": "职责制度负责人",
+      "when": "同一岗位出现有效的相反兼任要求"
+    },
+    "contrast": "发起人也能打开审核页，不能证明允许自审"
+  },
+  "CQ-B4": {
+    "title": "核对跨团队交接",
+    "forms": ["link","evidence"],
+    "record": "交付物、接收条件与责任",
+    "inputs": ["交接批次","结果标识","接收凭据","失败归属"],
+    "check": {
+      "op": "stages",
+      "args": ["produced","transferred","accepted"]
+    },
+    "compute": "逐段核对同一结果是否生成、交出、签收，定位失联处",
+    "assist": "查找接收前提和失败的实际处理角色",
+    "missing": "补回执和接收方记录，未签收保持未完",
+    "review": {
+      "trigger": "mandate",
+      "owner": "流程责任方",
+      "when": "正式分配无人承接的责任"
+    },
+    "contrast": "已经发通知不等于对方已接手"
+  },
+  "CQ-B5": {
+    "title": "确定制度适用范围",
+    "forms": ["rule","decision"],
+    "record": "制度、范围与解释权",
+    "inputs": ["组织","地域","人员类别","版本与有效期","授权条款"],
+    "check": {
+      "op": "match",
+      "required": ["area","role"],
+      "dated": true
+    },
+    "compute": "在有效制度内匹配范围，保留重叠和未知维度",
+    "assist": "区分作者、解释人、例外批准者",
+    "missing": "补查适用条款和授权链",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "缺少地域或人员类别会改变适用规则"
+    },
+    "contrast": "总部编写的手册未必适用于各地外包人员"
+  },
+  "CQ-C1": {
+    "title": "区分记录与业务效果",
+    "forms": ["object","claim"],
+    "record": "行为对对象的状态变化",
+    "inputs": ["操作","业务对象","前后状态","实际完成凭据"],
+    "check": {
+      "op": "delta"
+    },
+    "compute": "按身份比对前后状态，分别列出新增记录与已有对象变化",
+    "assist": "判断哪些变化构成业务交付，查实物或人工环节",
+    "missing": "缺实际完成凭据时只报告记录变化",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "生成领用单不能证明设备已交付"
+  },
+  "CQ-C2": {
+    "title": "反查隐含依赖",
+    "forms": ["link"],
+    "record": "写入、读取和使用的有向关系",
+    "inputs": ["写入者","对象","使用证据","具体版本"],
+    "check": {
+      "op": "path",
+      "args": ["writes","-reads"]
+    },
+    "compute": "沿写入对象反查实际读取方，保留各段证据",
+    "assist": "辨别依赖、展示和同名提及，解释业务后果",
+    "missing": "回查消费者清单及动态订阅断点",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "同名日志字段不能算订单状态的消费者"
+  },
+  "CQ-C3": {
+    "title": "判断状态迁移",
+    "forms": ["rule","claim"],
+    "record": "对象的有条件迁移与禁止条款",
+    "inputs": ["起点","事件","操作者","前置条件","目标状态"],
+    "check": {
+      "op": "resolve",
+      "required": ["state","event"]
+    },
+    "compute": "匹配事件与状态，按有依据的规则确定允许、禁止、冲突或未知",
+    "assist": "查出守卫、越级路径与恢复动作",
+    "missing": "未覆盖的迁移不得自行批准或禁止",
+    "review": {
+      "trigger": "conflict",
+      "owner": "状态机责任方",
+      "when": "同一版本对同一迁移给出相反要求"
+    },
+    "contrast": "图上没画撤销路径不证明明令禁止"
+  },
+  "CQ-C4": {
+    "title": "撤销后的效力",
+    "forms": ["rule","link"],
+    "record": "独立有效期及失效依赖",
+    "inputs": ["撤销事件","影响对象","联动条款","保留期"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "逐对象匹配失效条件，分别报告仍有效与未确认项",
+    "assist": "核对独立义务及跨系统延迟",
+    "missing": "补查每种效果的失效依据",
+    "review": {
+      "trigger": "conflict",
+      "owner": "规则责任方",
+      "when": "同一义务同时要求保留和撤销"
+    },
+    "contrast": "取消申请不当然撤销已产生的结算义务"
+  },
+  "CQ-C5": {
+    "title": "区分先后和依赖",
+    "forms": ["link"],
+    "record": "有类型、方向与出处的动作关系",
+    "inputs": ["源动作","目标动作","数据传递或控制条件","替代路径"],
+    "check": {
+      "op": "choose",
+      "args": ["from","to"]
+    },
+    "compute": "按端点列出现有的关系类型，不能从时间顺序生成依赖",
+    "assist": "找去掉前一步仍能执行的反例",
+    "missing": "仅证实先后时保留先后关系",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "两个请求总是先后出现，仍可能互相独立"
+  },
+  "CQ-D1": {
+    "title": "发现未点名约束",
+    "forms": ["link","rule"],
+    "record": "使用场景和约束的可回查路径",
+    "inputs": ["能力或对象","反向使用关系","约束条款","版本"],
+    "check": {
+      "op": "path",
+      "args": ["-uses","-constrains"]
+    },
+    "compute": "由能力反查使用场景，再反查约束它的规则，列出可核实路径",
+    "assist": "按结果重要性扩展到角色和例外，区分调查线索与适用",
+    "missing": "关系未齐时回查入口和正文，不能断言没有要求",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "只问绑卡仍应查到开通条件，不能断言每次都授权"
+  },
+  "CQ-D2": {
+    "title": "缩小范围后重判",
+    "forms": ["rule"],
+    "record": "按适用对象分开的条款",
+    "inputs": ["新范围","共享条件","专属依据","未决条件"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "按新条件逐条重算匹配、明确排除与未知，保留排除依据",
+    "assist": "寻找范围外方式与保留方式共用的条件",
+    "missing": "缺专属依据就保留未知，禁止按整页剔除",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "剩余入口的实际范围会改变交付"
+    },
+    "contrast": "去掉上门揽收不应删除退货资格核验"
+  },
+  "CQ-D3": {
+    "title": "按组合求值",
+    "forms": ["rule"],
+    "record": "条件组合、决策行和结果",
+    "inputs": ["各维度实际输入","完整组合","边界值","例外"],
+    "check": {
+      "op": "resolve"
+    },
+    "compute": "求值完整的条件行并保留所有命中，未覆盖组合不插值",
+    "assist": "选只改变一个条件的反例，复查遗漏的负分支",
+    "missing": "补查可用条件矩阵与提前返回",
+    "review": {
+      "trigger": "conflict",
+      "owner": "规则责任方",
+      "when": "同一组输入存在冲突结果且没有覆盖依据"
+    },
+    "contrast": "同一金额在边界值前后可能走不同分支"
+  },
+  "CQ-D4": {
+    "title": "处理一般规则和例外",
+    "forms": ["rule","decision"],
+    "record": "带依据的覆盖关系",
+    "inputs": ["有效条款","条件交集","覆盖方向","授权范围"],
+    "check": {
+      "op": "resolve"
+    },
+    "compute": "只在双方命中且有适用的显式覆盖依据时移除被覆盖项",
+    "assist": "核对例外授权来自何处，识别循环和重叠",
+    "missing": "并列相反结果并补优先条款",
+    "review": {
+      "trigger": "conflict",
+      "owner": "规则批准方",
+      "when": "相反要求同时适用且无权威优先顺序"
+    },
+    "contrast": "具体条款更新更晚也不自动覆盖一般规定"
+  },
+  "CQ-D5": {
+    "title": "旧凭据能否复用",
+    "forms": ["rule","decision"],
+    "record": "批准或凭据与适用条件",
+    "inputs": ["主体","对象","用途","时效","覆盖范围"],
+    "check": {
+      "op": "match",
+      "required": ["actor","item","purpose"],
+      "bound": ["actor","item","purpose"],
+      "dated": true
+    },
+    "compute": "逐凭据比对用途和范围，校验有效窗口，未证实部分保留",
+    "assist": "解释变更是否触及重新取得的条件",
+    "missing": "按原引用追溯签发范围和撤销记录",
+    "review": {
+      "trigger": "mandate",
+      "owner": "授权责任方",
+      "when": "拟扩大原批准范围或重新签发"
+    },
+    "contrast": "同一人持有的旧凭据未必覆盖新用途"
+  },
+  "CQ-E1": {
+    "title": "核实单条主张",
+    "forms": ["claim","evidence"],
+    "record": "陈述到证据片段的引用",
+    "inputs": ["主张编号","出处","原文版次","定位","条件范围"],
+    "check": {
+      "op": "cite"
+    },
+    "compute": "按主张和版本核对可读原片段，区分标题、预览与完整条款",
+    "assist": "查该段是否真正支持结论，核对例外和反证",
+    "missing": "继续取父文、原件或运行证据，只有摘要时明确限制",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "受理台账和标题都不能替代限制条件原文"
+  },
+  "CQ-E2": {
+    "title": "区分发布、生效和观察",
+    "forms": ["claim","evidence"],
+    "record": "分层的时态陈述",
+    "inputs": ["材料层次","生效区间","批准状态","观察时点"],
+    "check": {
+      "op": "timeline"
+    },
+    "compute": "按所问时点分列生效、待生效、已过期以及当时可见的观察",
+    "assist": "解释制度与实际执行差异",
+    "missing": "补有效日、观测环境、过渡条款",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "今天发布下月实施的制度不覆盖今天已经完成的工作"
+  },
+  "CQ-E3": {
+    "title": "比对相反主张",
+    "forms": ["claim","evidence"],
+    "record": "有范围和版本的冲突组",
+    "inputs": ["同一作用点","时间区间","领域范围","条件","相反结果"],
+    "check": {
+      "op": "collide"
+    },
+    "compute": "求条件和时效交集，只对可同时成立的相反结论报告冲突",
+    "assist": "复查范围错位、翻译和隐含前提",
+    "missing": "保留各自出处，缺时点先补证",
+    "review": {
+      "trigger": "conflict",
+      "owner": "对应知识责任方",
+      "when": "同范围同时有效且必须作出唯一业务决定"
+    },
+    "contrast": "不同地区的相反要求可能并不矛盾"
+  },
+  "CQ-E4": {
+    "title": "判断能否声称列全",
+    "forms": ["evidence","claim"],
+    "record": "限定范围的覆盖声明",
+    "inputs": ["独立范围清单","可见结果","未覆盖区","明确排除依据"],
+    "check": {
+      "op": "coverage"
+    },
+    "compute": "计算应查集合和实查差集，明确排除另列。限制条件随结论保留",
+    "assist": "查找独立参照和遗漏来源",
+    "missing": "参照不完整时只报告已见范围",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "查询无返回不等于目标集合为空"
+  },
+  "CQ-E5": {
+    "title": "外部资料的采纳",
+    "forms": ["claim","decision"],
+    "record": "参考来源与采纳决定",
+    "inputs": ["来源及版本","内部决定","适用单位","生效范围"],
+    "check": {
+      "op": "adopt"
+    },
+    "compute": "核对相同版本、单位及有效采纳记录",
+    "assist": "解释引用、局部吸收与正式采纳的差别",
+    "missing": "只能标为参考，查正式发布记录",
+    "review": {
+      "trigger": "mandate",
+      "owner": "制度批准方",
+      "when": "拟将参考采纳成内部规则"
+    },
+    "contrast": "在模板中出现的行业规范未必已在本单位生效"
+  },
+  "CQ-F1": {
+    "title": "还原决策理由",
+    "forms": ["decision","evidence"],
+    "record": "决定、替代方案与当时依据",
+    "inputs": ["决定原件","备选项","当时约束","当前约束"],
+    "check": {
+      "op": "compare",
+      "args": ["constraint","environment","cost"]
+    },
+    "compute": "按同一维度对比当时和现在的前提，保留原决定引用",
+    "assist": "从原件提取否决理由，分开事后解释",
+    "missing": "原理由缺失就标记未知，不倒推",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "今天技术可行并不能证明当初因成本否决"
+  },
+  "CQ-F2": {
+    "title": "旧办法复用",
+    "forms": ["claim","rule"],
+    "record": "案例和复用条件",
+    "inputs": ["触发条件","成因","环境","已观察结果"],
+    "check": {
+      "op": "compare",
+      "args": ["trigger","cause","environment"]
+    },
+    "compute": "比对成因、触发与适用环境，逐项给出差异和缺值",
+    "assist": "提出相似症状下不宜复用的反例",
+    "missing": "还缺根因时先提区分性检查",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "两次排队过长分别由拥塞和地址错误引起"
+  },
+  "CQ-F3": {
+    "title": "更新后重查",
+    "forms": ["claim","link"],
+    "record": "来源、结论与反向依赖",
+    "inputs": ["变更标识","受影响判断","查询过的集合","引用"],
+    "check": {
+      "op": "impact"
+    },
+    "compute": "按反向依赖和集合成员变化标出重评对象，保留无关结果",
+    "assist": "区分表述修正、适用范围变化和业务语义变化",
+    "missing": "失联引用保持待核，补旧版本",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "只增加一种订阅者，旧发送方没有改动也要重查"
+  },
+  "CQ-F4": {
+    "title": "答案回归",
+    "forms": ["claim","evidence"],
+    "record": "版本化问题及可核对结果",
+    "inputs": ["前后两版","同一组问题","答案和依据"],
+    "check": {
+      "op": "delta"
+    },
+    "compute": "按题号和结果比对新增、消失、变化和保持项",
+    "assist": "核实消失是有据退役还是断链",
+    "missing": "重放相同入口并标记不可比较范围",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "标题未变而提前返回值变了，答案应变化"
+  },
+  "CQ-F5": {
+    "title": "优先使用专家时间",
+    "forms": ["task"],
+    "record": "有影响范围的待核问题",
+    "inputs": ["缺口原因","影响决定","阻断关系","责任范围"],
+    "check": {
+      "op": "rank"
+    },
+    "compute": "按共同原因去重，以受阻的独立决定数和总受影响数排序，按给定名额截取",
+    "assist": "解释影响、建议最小补证和责任角色",
+    "missing": "缺影响清单时不把字段频率当优先级",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "一百份转述不应压过一项会阻止交付的冲突"
+  },
+  "CQ-G1": {
+    "title": "规则到实现",
+    "forms": ["link","claim"],
+    "record": "跨层承接关系",
+    "inputs": ["条款","设计对应","实现入口或人工步骤","证据"],
+    "check": {
+      "op": "path",
+      "args": ["-implements"]
+    },
+    "compute": "从规则反查明确承接者，按证据返回已知部分，候选和断点分开",
+    "assist": "核对同名实现、人工履行与多个承接者",
+    "missing": "沿契约、用例或流程职责补查",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "设计提及一个规则不能证明服务已经执行"
+  },
+  "CQ-G2": {
+    "title": "对照意图与运行",
+    "forms": ["claim","evidence"],
+    "record": "分层主张及偏差",
+    "inputs": ["场景与条件","产品设计实现观察","部署版本","环境"],
+    "check": {
+      "op": "compare",
+      "args": ["condition","effect","environment"]
+    },
+    "compute": "按相同场景对照各证据层的条件、效果和环境，缺层不补齐",
+    "assist": "解释观察偏差可能来自配置还是未实现",
+    "missing": "补部署与实际运行证据，保留静态限定",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "代码分支存在但开关未启用"
+  },
+  "CQ-G3": {
+    "title": "判断字段能否互换",
+    "forms": ["field","link"],
+    "record": "概念与系统表示映射",
+    "inputs": ["标识及类型","枚举","单位","粒度","缺失值","精度"],
+    "check": {
+      "op": "compare",
+      "args": ["type","unit","grain","nulls","precision"]
+    },
+    "compute": "逐维比较表示，标出丢失信息和不匹配维度",
+    "assist": "给出可逆或不可逆转换的边界输入",
+    "missing": "未证明映射时只列候选，禁止按同名转换",
+    "review": {
+      "trigger": "mandate",
+      "owner": "数据责任方",
+      "when": "正式选择有损转换或统一冲突口径"
+    },
+    "contrast": "金额同名但币种或单位不同不能直接交换"
+  },
+  "CQ-G4": {
+    "title": "核实验收支撑",
+    "forms": ["rule","evidence"],
+    "record": "条件、测试与执行观察",
+    "inputs": ["条件编号","测试定义","执行版本","预期和实测"],
+    "check": {
+      "op": "verify"
+    },
+    "compute": "按条件编号与同版运行结果比较预期，区分无测试、未执行、失败与通过",
+    "assist": "补边界和相反场景，检查断言是否切中结论",
+    "missing": "缺执行记录保留未验证，补测受影响项",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "存在测试文件不能证明当前版本已通过"
+  },
+  "CQ-G5": {
+    "title": "复用已有能力",
+    "forms": ["object","claim"],
+    "record": "需求同现状的差距",
+    "inputs": ["任务目标","能力及状态","条件","接口","质量和部署"],
+    "check": {
+      "op": "compare",
+      "args": ["goal","condition","contract","quality","deployment"]
+    },
+    "compute": "核对目标、条件、契约、质量与部署范围，分列一致项和缺口",
+    "assist": "检查要求新增的能力是否已有，识别替代方案",
+    "missing": "先核实旧入口与实际投产范围",
+    "review": {
+      "trigger": "clarify",
+      "owner": "需求提出方",
+      "when": "新增与改造两种意图具有不同交付结果"
+    },
+    "contrast": "接口同名但服务地区不同，只能判断局部可用"
+  },
+  "CQ-H1": {
+    "title": "技术变化反查使用方",
+    "forms": ["link","field"],
+    "record": "按版本限定的使用路径",
+    "inputs": ["变更起点","契约版本","调用者","业务效果","外部范围"],
+    "check": {
+      "op": "path",
+      "args": ["-uses+"]
+    },
+    "compute": "从精确版本沿使用边反查至多层使用者，逐段给路径",
+    "assist": "分辨潜在影响和确定失效，核对外部消费者",
+    "missing": "未知外部调用者单列，不能承诺可删除",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "v1 的同名字段不能并入 v2 的删除范围"
+  },
+  "CQ-H2": {
+    "title": "配置如何改变行为",
+    "forms": ["rule","claim"],
+    "record": "门控条件和实际配置",
+    "inputs": ["环境","配置值","默认值依据","分支","实际部署"],
+    "check": {
+      "op": "resolve",
+      "required": ["env","enabled"],
+      "observe": {
+        "kind": "runtime_value",
+        "key": "env",
+        "field": "enabled"
+      }
+    },
+    "compute": "按当前环境和值计算分支，缺实际值时保留未知",
+    "assist": "检查配置来源、覆盖顺序和有效发布",
+    "missing": "补配置快照或声明仅是默认行为",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "配置文件默认开启不代表目标环境已开启"
+  },
+  "CQ-H3": {
+    "title": "故障后果和恢复",
+    "forms": ["rule","claim"],
+    "record": "异常状态与补偿路径",
+    "inputs": ["故障信号","重试前提","可见状态","补偿和责任"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "按故障类型和已见状态匹配可用处置路径，保留缺失条件",
+    "assist": "找出用户看到的结果和必须核对的外部动作",
+    "missing": "回查执行记录，不因超时推断操作未发生",
+    "review": {
+      "trigger": "mandate",
+      "owner": "运行处置责任方",
+      "when": "准备执行有业务副作用的恢复操作"
+    },
+    "contrast": "支付超时但记账已完成，不能直接重试"
+  },
+  "CQ-H4": {
+    "title": "质量要求达标证据",
+    "forms": ["claim","evidence"],
+    "record": "质量目标与测量窗口",
+    "inputs": ["约束对象","阈值","单位","窗口","同范围实测"],
+    "check": {
+      "op": "threshold"
+    },
+    "compute": "先对齐单位、窗口和目标口径，再按规定比较阈值",
+    "assist": "解释指标与业务目标的关系，识别未测组件",
+    "missing": "缺同口径实测时仅列目标和验证方案",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "平均耗时达标不能证明峰时分位数达标"
+  },
+  "CQ-H5": {
+    "title": "最小回归范围",
+    "forms": ["link","evidence"],
+    "record": "影响路径和用例选择",
+    "inputs": ["变更项","行为依赖","测试对应","独立对照"],
+    "check": {
+      "op": "impact"
+    },
+    "compute": "追踪变更至测试，单列已知不受影响项和一个反向对照",
+    "assist": "核对外部边界，说明相邻模块的排除依据",
+    "missing": "未覆盖范围列为补查，不宣称全局最小",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "未变的共用字段不能自动扩大到所有消费团队"
+  },
+  "CQ-I1": {
+    "title": "跨部门交付链",
+    "forms": ["link","evidence"],
+    "record": "有目标的交接和断点",
+    "inputs": ["起点","结果","接手方","实际交接凭证"],
+    "check": {
+      "op": "path",
+      "args": ["handsTo+"]
+    },
+    "compute": "按结果标识串联交接边和参与方，遇到断点停止推断",
+    "assist": "解释人工交接、跨组织角色和缺口",
+    "missing": "对照交付清单找未接入环节",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "组织架构相连不能说明发生过交接"
+  },
+  "CQ-I2": {
+    "title": "重复建设判断",
+    "forms": ["object","claim"],
+    "record": "能力和实现对照视图",
+    "inputs": ["服务对象","目标","规则","数据","服务等级"],
+    "check": {
+      "op": "compare",
+      "args": ["audience","goal","rules","data","service"]
+    },
+    "compute": "逐维比较并按稳定标识去重，共同目标单独展示",
+    "assist": "区分同一实现的多视图、独立实现与合理差异",
+    "missing": "服务边界不明时不合并",
+    "review": {
+      "trigger": "mandate",
+      "owner": "能力归属负责人",
+      "when": "实际合并、退役或转移现有能力"
+    },
+    "contrast": "同名预约服务一个必须独占资源"
+  },
+  "CQ-I3": {
+    "title": "共性与本地特例",
+    "forms": ["object","rule"],
+    "record": "可复用片段和适用范围",
+    "inputs": ["产品边界","共同要求","本地特例","迁移前提"],
+    "check": {
+      "op": "compare",
+      "args": ["outcome","precondition","audience","isolation"]
+    },
+    "compute": "对照各产品已证实的共同项、局部约束和未覆盖维度",
+    "assist": "说明最小可复用部分和反例",
+    "missing": "缺少某产品证据就缩小结论",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "最多人采用的流程不一定适用于隔离地区"
+  },
+  "CQ-I4": {
+    "title": "共同依赖与替代",
+    "forms": ["link","claim"],
+    "record": "关键依赖及替代关系",
+    "inputs": ["被依赖方","实际使用者","替代路径","承接能力"],
+    "check": {
+      "op": "path",
+      "args": ["-dependsOn+"]
+    },
+    "compute": "反查同一依赖的直接间接使用者，保留各条可复查路径",
+    "assist": "核对替代的独立性、容量和接手条件",
+    "missing": "缺少切换或负载证据时只报潜在共因",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "服务连接很多但另有已验证独立备份"
+  },
+  "CQ-I5": {
+    "title": "区分能力、责任与记录缺口",
+    "forms": ["claim","evidence"],
+    "record": "与独立参照的覆盖比较",
+    "inputs": ["区域范围","目标清单","已知能力","责任分派","依据"],
+    "check": {
+      "op": "coverage"
+    },
+    "compute": "用独立目标逐项对照已有记录并列出缺项和范围外项",
+    "assist": "区分未建设、未指定责任与仅未记录",
+    "missing": "查独立任务或服务登记，不能从空目录直接判定",
+    "review": {
+      "trigger": "mandate",
+      "owner": "业务主管",
+      "when": "需要正式指定责任或确认区域例外"
+    },
+    "contrast": "岗位目录没有记录但实际由共享团队承担"
+  },
+  "CQ-J1": {
+    "title": "删除前置条件推演",
+    "forms": ["task","rule"],
+    "record": "隔离的假设结果",
+    "inputs": ["基线","唯一改动","同组输入","其他限制"],
+    "check": {
+      "op": "experiment"
+    },
+    "compute": "比较单因素变更前后结果，同时保留改变与不变的样本",
+    "assist": "解释残余限制，寻找会推翻结论的情况",
+    "missing": "缺对照或同时变更多项时不归因",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "去掉资格检查仍有库存限制"
+  },
+  "CQ-J2": {
+    "title": "新增类别推演",
+    "forms": ["task","rule"],
+    "record": "情景中的继承与例外",
+    "inputs": ["新类别特征","规则范围","排除项","继承依据"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "在假设副本内逐条匹配范围和条件，空白单列",
+    "assist": "查是否存在适用于所有类别的通用条款",
+    "missing": "不能从最近似类别推断可继承",
+    "review": {
+      "trigger": "clarify",
+      "owner": "方案提出方",
+      "when": "拟新增类别的必要特征没有确定"
+    },
+    "contrast": "仅覆盖线下客户的规则不能自动扩及新线上渠道"
+  },
+  "CQ-J3": {
+    "title": "合并方案的碰撞",
+    "forms": ["task","link"],
+    "record": "身份、状态与责任映射",
+    "inputs": ["两端身份","转换","数据粒度","状态","审批角色"],
+    "check": {
+      "op": "compare",
+      "args": ["identity","grain","states","approver"]
+    },
+    "compute": "按同一业务键比对状态、角色和粒度，暴露碰撞",
+    "assist": "构造一个不可逆或角色冲突样本",
+    "missing": "保留候选对应，不能执行真实合并",
+    "review": {
+      "trigger": "mandate",
+      "owner": "方案责任方",
+      "when": "选择丢失信息或转移审批责任的方案"
+    },
+    "contrast": "两套系统同号客户可能代表不同主体"
+  },
+  "CQ-J4": {
+    "title": "退役与在途事项",
+    "forms": ["task","rule"],
+    "record": "分时生效的过渡规则",
+    "inputs": ["切换时点","申请状态","存量义务","并行和回退条款"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "按受理时点与状态分组，应用明确过渡条款，缺项保持未知",
+    "assist": "找仍需履行的旧要求与不可逆后果",
+    "missing": "未覆盖在途情况时保留待决定项",
+    "review": {
+      "trigger": "mandate",
+      "owner": "业务规则负责人",
+      "when": "需要制定原条款未覆盖的过渡决定"
+    },
+    "contrast": "停止新申请不影响已批准的补件义务"
+  },
+  "CQ-J5": {
+    "title": "方案选择的反转条件",
+    "forms": ["task","decision"],
+    "record": "同基线的比较及敏感性",
+    "inputs": ["目标","口径","变量范围","各方案效果与代价"],
+    "check": {
+      "op": "experiment"
+    },
+    "compute": "在同基线下只改一个变量，识别结论翻转与保持的输入",
+    "assist": "解释关键假设和无法量化的取舍",
+    "missing": "无法比较时只给条件性判断",
+    "review": {
+      "trigger": "mandate",
+      "owner": "方案决策人",
+      "when": "需在相互冲突的组织目标间正式取舍"
+    },
+    "contrast": "改变同一成本假设可能使推荐顺序反转"
+  },
+  "CQ-K1": {
+    "title": "用反例区分成因",
+    "forms": ["claim","evidence"],
+    "record": "假设、信号与反证",
+    "inputs": ["症状","候选原因","支持信号","反对信号"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "按可观察信号逐一排除不相容假设，未知信号保留",
+    "assist": "提出最能区分剩余原因的低成本检查",
+    "missing": "不凭相似文本确定根因，补查关键观测",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "两个延迟事故的原因可能分别是地址和限流"
+  },
+  "CQ-K2": {
+    "title": "区分临时绕行和根因消除",
+    "forms": ["claim","evidence"],
+    "record": "措施及观察结果",
+    "inputs": ["变更记录","对照期","复发情况","并发干预"],
+    "check": {
+      "op": "experiment"
+    },
+    "compute": "对照独立变量和结果，标明同期改动造成的混杂",
+    "assist": "解释观测窗口是否充分和仍存的替代解释",
+    "missing": "并发干预时停止单因归因",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "扩容同时取消限流，恢复不能单归因于扩容"
+  },
+  "CQ-K3": {
+    "title": "主动找失败条件",
+    "forms": ["claim","rule"],
+    "record": "负例与适用边界",
+    "inputs": ["曾失败或撤回的做法","失败前提","副作用","本次条件"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "按现行条件匹配历史负例，保留不确定或未收集的范围",
+    "assist": "追查失败、撤销和沉默样本是否会改变建议",
+    "missing": "未见失败只报本次覆盖范围",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "试点成功而异地部署失败，不能只看总部试点"
+  },
+  "CQ-K4": {
+    "title": "重评被否决方案",
+    "forms": ["decision","evidence"],
+    "record": "历史约束与重评理由",
+    "inputs": ["原否决记录","技术和资源限制","当前证据"],
+    "check": {
+      "op": "compare",
+      "args": ["technology","cost","organization"]
+    },
+    "compute": "对照原限制与现状，逐项标出改变、仍在与未知",
+    "assist": "核实当时真正决定性的理由和新风险",
+    "missing": "缺原决定时只能提出重查问题",
+    "review": {
+      "trigger": "mandate",
+      "owner": "原决策职责方",
+      "when": "拟正式撤销或改变已有决定"
+    },
+    "contrast": "原成本下降后仍可能受合规边界限制"
+  },
+  "CQ-K5": {
+    "title": "经验可以推广到哪一步",
+    "forms": ["claim","decision"],
+    "record": "事件来源、经验和采纳记录",
+    "inputs": ["案例标识","原始事件","派生材料","反例和采纳依据"],
+    "check": {
+      "op": "lineage"
+    },
+    "compute": "沿出处归并同源案例，分开独立事件和重复转述",
+    "assist": "归纳适用条件、失败边界及建议等级",
+    "missing": "根来源未知的不计为独立成功，继续追溯",
+    "review": {
+      "trigger": "mandate",
+      "owner": "规范责任方",
+      "when": "将经验正式转为组织要求"
+    },
+    "contrast": "同一次事故的两篇复盘不能算两次独立成功"
+  },
+  "CQ-L1": {
+    "title": "发现整类遗漏",
+    "forms": ["claim","evidence"],
+    "record": "独立参照和知识缺口",
+    "inputs": ["外部清单","声明范围","已覆盖入口","排除记录"],
+    "check": {
+      "op": "coverage"
+    },
+    "compute": "将独立参照减去可验证记录和有据排除，检查未覆盖类别",
+    "assist": "分辨真实缺项与参照本身的遗漏",
+    "missing": "扩展参照来源，列出没有检查的范围",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "仅扫描已有目录发现不了未登记的返修流程"
+  },
+  "CQ-L2": {
+    "title": "定位条件空白和矛盾",
+    "forms": ["rule","evidence"],
+    "record": "可达状态及条件组合",
+    "inputs": ["合法输入域","不可达依据","决策表","边界条件"],
+    "check": {
+      "op": "matrix"
+    },
+    "compute": "只在已列出的可达输入内逐行求值，返回未覆盖组合和相反结果的见证",
+    "assist": "检查输入域合理性与未声明例外",
+    "missing": "组合空间不全时报告已测部分，不补造结果",
+    "review": {
+      "trigger": "conflict",
+      "owner": "规则责任方",
+      "when": "可达输入被同时要求通过与拒绝"
+    },
+    "contrast": "不可到达的状态组合不算规则缺陷"
+  },
+  "CQ-L3": {
+    "title": "主动检查规则冲突",
+    "forms": ["rule","claim"],
+    "record": "相交范围的主张对",
+    "inputs": ["作用点","适用条件","有效区间","相反要求"],
+    "check": {
+      "op": "collide"
+    },
+    "compute": "枚举同时成立的相反结果并输出交集见证，检查明确覆盖",
+    "assist": "核对是否属于合理的地区差异或历史版本",
+    "missing": "缺条件或日期时标待核，不能强判冲突",
+    "review": {
+      "trigger": "conflict",
+      "owner": "制度解释方",
+      "when": "同一输入仍命中相反要求且影响交付"
+    },
+    "contrast": "两版的有效期首尾相接不构成冲突"
+  },
+  "CQ-L4": {
+    "title": "定位已写却不可读的知识",
+    "forms": ["evidence","link"],
+    "record": "发布和访问路径上的观测",
+    "inputs": ["确认条款","发布副本","实际查询","展开正文","引用"],
+    "check": {
+      "op": "stages",
+      "args": ["approved","delivered","found","expanded","cited"]
+    },
+    "compute": "按同一条款和版次找首个可观察差异，分开失败、未见和未检查",
+    "assist": "判断丢失的是正文、方向还是例外，提出定向重查",
+    "missing": "没有中间观察时只缩小到区间",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "检索命中标题而父文没有关键条件"
+  },
+  "CQ-L5": {
+    "title": "双向找未承接项",
+    "forms": ["link","claim"],
+    "record": "要求与实作的覆盖差异",
+    "inputs": ["要求清单","设计实现和测试","人工承接","运行范围"],
+    "check": {
+      "op": "coverage"
+    },
+    "compute": "按业务结果对照要求和实作，分别列出无承接与无已知依据",
+    "assist": "查人工路径与历史版本偏差",
+    "missing": "没有运行证据时只报告已知路径",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "缺接口可能是人工履行，不能判成没有执行"
+  },
+  "CQ-M1": {
+    "title": "拆开指标口径",
+    "forms": ["object","field"],
+    "record": "指标定义和计算范围",
+    "inputs": ["分子分母","去重单位","粒度","窗口时区","排除项"],
+    "check": {
+      "op": "compare",
+      "args": ["numerator","denominator","grain","unit","window","zone","exclusions"]
+    },
+    "compute": "比较完整口径维度，逐项列出不同和缺失",
+    "assist": "给出一个应计入和一个应排除的边界例",
+    "missing": "缺口径时不合并同名指标",
+    "review": {
+      "trigger": "mandate",
+      "owner": "指标负责人",
+      "when": "正式统一跨部门解释或改变内部定义"
+    },
+    "contrast": "订单按时率与包裹按时率同名却不可互换"
+  },
+  "CQ-M2": {
+    "title": "找报表差异起点",
+    "forms": ["link","evidence"],
+    "record": "可追溯的变换步骤",
+    "inputs": ["同一业务日","来源","关联键","计算口径","刷新和权限"],
+    "check": {
+      "op": "stages",
+      "args": ["source","joins","definition","refresh","result"]
+    },
+    "compute": "按相同观察范围对照两份结果的来源至输出，缺中间数据时保留区间",
+    "assist": "解释多对多放大、补录和权限差别",
+    "missing": "不能复算时列出缺少的环节",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "分母一致但关联重复产生放大"
+  },
+  "CQ-M3": {
+    "title": "追踪字段血缘",
+    "forms": ["link","field"],
+    "record": "有方向的生成和使用关系",
+    "inputs": ["原始字段","表达式","转换与聚合","下游用途"],
+    "check": {
+      "op": "path",
+      "args": ["feeds+"]
+    },
+    "compute": "沿已证实的变换路径列出使用者和证据，标注不可逆环节",
+    "assist": "说明聚合或脱敏后还能回答哪些问题",
+    "missing": "缺中间表达式时停止延伸确定结论",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "报表中同名客户号可能来自另一个系统"
+  },
+  "CQ-M4": {
+    "title": "解释指标突变",
+    "forms": ["claim","evidence"],
+    "record": "可比时段和候选解释",
+    "inputs": ["历史定义","当前定义","采集和刷新","缺失段"],
+    "check": {
+      "op": "compare",
+      "args": ["definition","source","grain","completion","refresh"]
+    },
+    "compute": "先核对统计口径和采集完整性，再比较可比区间",
+    "assist": "拆分统计变化与可能的业务成因，查同期事件",
+    "missing": "数据不可比时不归因为业务下滑",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "延迟补录可产生一次性突增"
+  },
+  "CQ-M5": {
+    "title": "区分指标定义与当前值",
+    "forms": ["field","evidence"],
+    "record": "带截至时间的计算结果",
+    "inputs": ["授权数据快照","截止时间","计数单位","去重键","分子分母"],
+    "check": {
+      "op": "rate"
+    },
+    "compute": "在明确的同一口径和期间内按实体去重，给出分子、分母和截至时间",
+    "assist": "解释定义、数据局限及是否满足问题时点",
+    "missing": "只有公式、时点过旧或分母为零时不生成数值",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "只有指标说明书不能回答本月实际发生率"
+  },
+  "CQ-N1": {
+    "title": "确认内部采纳",
+    "forms": ["decision","rule"],
+    "record": "外部条款与正式适用映射",
+    "inputs": ["条款号及版本","采纳决定","组织范围","有效期"],
+    "check": {
+      "op": "adopt"
+    },
+    "compute": "逐项比对引用版本、组织及有效采纳记录",
+    "assist": "对照内部改写和不采纳范围",
+    "missing": "无法确认时保留参考身份",
+    "review": {
+      "trigger": "conflict",
+      "owner": "制度解释方",
+      "when": "同一条款出现相反有效采纳决定"
+    },
+    "contrast": "行业标准发布不自动约束本单位"
+  },
+  "CQ-N2": {
+    "title": "核对授权范围",
+    "forms": ["link","rule"],
+    "record": "角色、任职、委托和操作权限",
+    "inputs": ["主体","任职期间","动作","对象","委托期限"],
+    "check": {
+      "op": "permit"
+    },
+    "compute": "按同一主体与操作取任职和授权的有效交集，显式禁止优先",
+    "assist": "查找角色分离与代理链缺失环节",
+    "missing": "无有效授权依据时停止该操作，实际权限由原系统裁决",
+    "review": {
+      "trigger": "mandate",
+      "owner": "授权管理方",
+      "when": "需要正式授予或延长权限"
+    },
+    "contrast": "仍有岗位但临时代理已过期"
+  },
+  "CQ-N3": {
+    "title": "判断可使用和披露范围",
+    "forms": ["rule","decision"],
+    "record": "用途及受众限定",
+    "inputs": ["当前主体","操作","资料分级","用途","受众","有效授权"],
+    "check": {
+      "op": "permit"
+    },
+    "compute": "在材料进入模型之前按实际受众和用途裁剪，独立核对引用及派生内容",
+    "assist": "只对可见材料解释允许范围，给出可披露的替代口径",
+    "missing": "无披露依据时保留限制，不发送原件",
+    "review": {
+      "trigger": "mandate",
+      "owner": "资料授权方",
+      "when": "确需申请新的披露范围"
+    },
+    "contrast": "能阅读内部复盘不代表可以转发给客户"
+  },
+  "CQ-N4": {
+    "title": "一次例外能否再用",
+    "forms": ["rule","decision"],
+    "record": "有次数与时间限制的例外",
+    "inputs": ["例外对象","操作范围","有效期","已用次数"],
+    "check": {
+      "op": "permit"
+    },
+    "compute": "核对主体、对象、用途、失效时间和可用次数，仅报告可用依据",
+    "assist": "解释例外和永久条款的区别",
+    "missing": "缺使用记录时不认定仍可复用",
+    "review": {
+      "trigger": "mandate",
+      "owner": "例外批准方",
+      "when": "需重新批准或增加使用次数"
+    },
+    "contrast": "同对象使用过的一次性批准不能再用"
+  },
+  "CQ-N5": {
+    "title": "证明制度真正执行",
+    "forms": ["claim","evidence"],
+    "record": "要求和执行凭据",
+    "inputs": ["期间","控制点清单","实际动作","验证记录"],
+    "check": {
+      "op": "verify"
+    },
+    "compute": "逐控制点匹配同版次执行凭据、动作和结果",
+    "assist": "区分制度存在、控制设计和实际履行",
+    "missing": "无记录时标为未验证，不认定违规或合规",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "手册写了复核步骤，缺少实际执行记录"
+  },
+  "CQ-O1": {
+    "title": "接手日常任务",
+    "forms": ["rule","evidence"],
+    "record": "带检查点的办理路径",
+    "inputs": ["流程版本","角色","必经步骤","完成凭据"],
+    "check": {
+      "op": "coverage"
+    },
+    "compute": "对照必要步骤与可核对的完成结果，保留遗漏和有据跳过",
+    "assist": "按接手者角色组织最小操作说明",
+    "missing": "不能核实完成条件时列出接续点",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "进入最后一页不代表审批已完成"
+  },
+  "CQ-O2": {
+    "title": "个案的下一步",
+    "forms": ["rule","evidence"],
+    "record": "当前个案与可执行条件",
+    "inputs": ["已授权状态快照","观察时点","角色和允许动作"],
+    "check": {
+      "op": "resolve",
+      "required": ["case","role","status"],
+      "observe": {
+        "kind": "case_state",
+        "key": "case",
+        "field": "status"
+      }
+    },
+    "compute": "用当前已知状态求值下一步，缺输入时保留等待，不代替授权检查",
+    "assist": "解释下一动作、停止依据和升级入口",
+    "missing": "先取得实际状态，不以流程定义冒充个案进展",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "缺少用于定位个案的必要标识"
+    },
+    "contrast": "仅有流程图不能声称某单据已待审批"
+  },
+  "CQ-O3": {
+    "title": "识别异常类型",
+    "forms": ["claim","evidence"],
+    "record": "候选原因与可观察信号",
+    "inputs": ["当前阶段","时间信号","依赖状态","异常记录"],
+    "check": {
+      "op": "match"
+    },
+    "compute": "列出与现有信号相容、排除或仍待测的原因",
+    "assist": "提出可安全区分原因的最小检查",
+    "missing": "只建议只读核实，不触发历史补救动作",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "正常异步等待与投递失败都可能显示处理中"
+  },
+  "CQ-O4": {
+    "title": "启用和退出替代路径",
+    "forms": ["rule","decision"],
+    "record": "批准预案与恢复条件",
+    "inputs": ["适用故障","授权版本","范围","补录和对账要求"],
+    "check": {
+      "op": "adopt"
+    },
+    "compute": "先核对该预案在当前范围是否已获准，再列启用和退出条件",
+    "assist": "识别重复办理、补录次序与遗漏风险",
+    "missing": "无批准或依据过期时不得沿用旧绕行",
+    "review": {
+      "trigger": "mandate",
+      "owner": "值班授权方",
+      "when": "确需启用超出已批准范围的处置"
+    },
+    "contrast": "上次口头绕行不能自动作为正式预案"
+  },
+  "CQ-O5": {
+    "title": "区分内部目标与对外承诺",
+    "forms": ["claim","decision"],
+    "record": "带受众和时点的沟通依据",
+    "inputs": ["同一事件","受众","确认的承诺","当前估计","可披露范围"],
+    "check": {
+      "op": "choose",
+      "args": ["audience","kind"]
+    },
+    "compute": "按获准受众和资料性质选择依据，区分目标、估计与承诺",
+    "assist": "分别起草内部交接与对客说明，保持事实一致",
+    "missing": "没有对外承诺时只给可披露的进度",
+    "review": {
+      "trigger": "mandate",
+      "owner": "承诺责任方",
+      "when": "要新增承诺或调整对客时限"
+    },
+    "contrast": "预计两小时恢复不能改成保证两小时完成"
+  },
+  "CQ-P1": {
+    "title": "重建现行全量知识",
+    "forms": ["claim","rule"],
+    "record": "稳定条款与增量变更记录",
+    "inputs": ["完整基线","生效次序","新增替换和撤销","局部例外"],
+    "check": {
+      "op": "patch"
+    },
+    "compute": "按可识别条款和明确替代逐步回放。未被提及的旧条款保留",
+    "assist": "核实近似条文、范围变化与未覆盖时期",
+    "missing": "缺失基线或替代依据时停止对应覆盖",
+    "review": {
+      "trigger": "conflict",
+      "owner": "知识维护方",
+      "when": "同一有效条款的竞争替代无法合并"
+    },
+    "contrast": "新版只改第三条，第一条仍然有效"
+  },
+  "CQ-P2": {
+    "title": "折叠同源转述",
+    "forms": ["link","evidence"],
+    "record": "证据的派生关系",
+    "inputs": ["原始记录","复制和摘要","转述链"],
+    "check": {
+      "op": "lineage"
+    },
+    "compute": "沿来源回溯独立根，循环与断点单列，保留每段引用",
+    "assist": "检查摘要是否省略条件和例外",
+    "missing": "无原件的派生物不独立计数",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "三个页面转述一张工单只计一个来源"
+  },
+  "CQ-P3": {
+    "title": "发现隐性做法",
+    "forms": ["claim","evidence"],
+    "record": "口述、观察和正式规定的差异",
+    "inputs": ["交接或口述","实际记录","正式条款","工作范围"],
+    "check": {
+      "op": "compare",
+      "args": ["action","scope","period"]
+    },
+    "compute": "对齐范围和时期，分别给出做法与规定的差异",
+    "assist": "提出可以区分误解、变通与未更新规定的问题",
+    "missing": "继续查实际样本，不能用访谈改写政策",
+    "review": {
+      "trigger": "conflict",
+      "owner": "流程责任方",
+      "when": "同一情形的实际做法与要求不一致且需业务裁决"
+    },
+    "contrast": "熟练员工的习惯不代表已正式采纳"
+  },
+  "CQ-P4": {
+    "title": "识别长期知识变化",
+    "forms": ["claim","decision"],
+    "record": "候选修改和采纳状态",
+    "inputs": ["任务结论","决定依据","目标版本","采纳与生效范围"],
+    "check": {
+      "op": "adopt"
+    },
+    "compute": "按正式变更与适用范围比对候选，临时意见独立保留",
+    "assist": "区分长期规则、局部试验和待核实更正",
+    "missing": "缺采纳依据时保留为候选，不能覆盖基线",
+    "review": {
+      "trigger": "mandate",
+      "owner": "知识责任方",
+      "when": "需要正式采纳或撤回共享知识"
+    },
+    "contrast": "一次试点结果不能升级为组织通用规则"
+  },
+  "CQ-P5": {
+    "title": "检查更正是否生效",
+    "forms": ["link","task"],
+    "record": "受影响副本与引用任务",
+    "inputs": ["撤回标识","派生页","索引","任务引用","实际读回版本"],
+    "check": {
+      "op": "stages",
+      "args": ["accepted","rendered","indexed","retrieved","reused"]
+    },
+    "compute": "按受众与更正对象定位首个仍在使用旧值的环节",
+    "assist": "区分历史留档、在用旧副本和未确认读者",
+    "missing": "对受影响的副本定向重验，不能靠一次推送关闭",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "Git 已修复，活跃工单仍引用旧摘要"
+  },
+  "T1": {
+    "title": "从用户原话开始调查",
+    "forms": ["task","link"],
+    "record": "任务调查路径和已执行步骤",
+    "inputs": ["原始目标","实际调用","起点","关联与断点"],
+    "check": {
+      "op": "path",
+      "args": ["-uses","-constrains"]
+    },
+    "compute": "从原始入口反查场景和约束，登记实际路径及未到达的范围",
+    "assist": "提出未点名但可能改变结果的问题和最小反例",
+    "missing": "无可核路径则补查原文与调用者，不能视同已查",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "直接喂给模型答案不能证明系统能主动发现"
+  },
+  "T2": {
+    "title": "改口后重开必要结论",
+    "forms": ["task","rule"],
+    "record": "依赖输入的任务判断",
+    "inputs": ["新旧范围","具体依赖","已采纳和排除依据"],
+    "check": {
+      "op": "impact"
+    },
+    "compute": "从改变的前提反查需重判项，保留其他决定。重新按 D2 核对共享条件",
+    "assist": "解释哪些改变只影响专属步骤",
+    "missing": "不能缩小影响范围时重查该问题，不重置无关任务",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "有两种互斥的新范围且不能从任务确定"
+    },
+    "contrast": "排除扫描只重判相关条件，不能删除共享要求"
+  },
+  "T3": {
+    "title": "跨阶段保留冲突",
+    "forms": ["task","decision"],
+    "record": "待决事项及交接物",
+    "inputs": ["上游未决项","责任范围","原引用","下游实际记录"],
+    "check": {
+      "op": "handoff"
+    },
+    "compute": "按事项标识核对状态、原引用与责任，未决转已决必须有决定依据",
+    "assist": "解释未决项对下一阶段的限制",
+    "missing": "继承缺失项并重开交接，只暂停受影响的决定",
+    "review": {
+      "trigger": "conflict",
+      "owner": "原事项决定者",
+      "when": "原冲突确实影响本次最终交付"
+    },
+    "contrast": "摘要省略冲突不能让它自动关闭"
+  },
+  "T4": {
+    "title": "核对每个关键问题去向",
+    "forms": ["task","evidence"],
+    "record": "采用、排除或待定的处置",
+    "inputs": ["关键事项","产品及技术产物定位","证据与理由"],
+    "check": {
+      "op": "handoff"
+    },
+    "compute": "双向核对重要事项与实际处置，识别遗漏、无依据的排除或孤立结论",
+    "assist": "判断理由是否切中实际业务范围",
+    "missing": "已知项丢失先自动恢复，不要求给每个普通切片写处置",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "引用列表有规则但设计中没有任何处置"
+  },
+  "T5": {
+    "title": "限制下保留可证实部分",
+    "forms": ["task","evidence"],
+    "record": "权限内的证据与缺口",
+    "inputs": ["可见资料","读取状态","目标版本","实际可用片段"],
+    "check": {
+      "op": "cite"
+    },
+    "compute": "只交付可核实内容，未命中、截断、无权、错版和调用失败分列",
+    "assist": "限定受影响的结论，提出允许的替代依据",
+    "missing": "不能核实时保留未知，不换更高权限身份",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "检索调用失败不等于没有依赖"
+  },
+  "T6": {
+    "title": "核对任务前提",
+    "forms": ["task","claim"],
+    "record": "目标、现状和冲突假设",
+    "inputs": ["问题中的关键预设","既有能力及范围","当前版本"],
+    "check": {
+      "op": "compare",
+      "args": ["presence","scope"]
+    },
+    "compute": "按同一范围比较预设与可见现状，识别“新增已有能力”",
+    "assist": "围绕不同解释是否改变交付提出一次最小澄清",
+    "missing": "先取正式现状，只有决定性歧义才问",
+    "review": {
+      "trigger": "clarify",
+      "owner": "任务发起人",
+      "when": "新增、恢复或改造会导致不同工作"
+    },
+    "contrast": "用户说新增但该方式已在目标版本提供"
+  },
+  "T7": {
+    "title": "控制全局结论范围",
+    "forms": ["task","evidence"],
+    "record": "证据独立性和未覆盖范围",
+    "inputs": ["独立来源","转述链","外部清单","负例与空白"],
+    "check": {
+      "op": "lineage"
+    },
+    "compute": "折叠重复来源，再对照独立范围清单报告未见部分",
+    "assist": "主动查反例与未覆盖部门，限制归纳边界",
+    "missing": "缺少全局参照时只给已核实的局部结论",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "一部门多份转载不代表三个地区都采用"
+  },
+  "T8": {
+    "title": "隔离多个假设方案",
+    "forms": ["task","rule"],
+    "record": "只读基线与方案差异",
+    "inputs": ["基线版次","方案标识","变更项","切换后读回"],
+    "check": {
+      "op": "overlay"
+    },
+    "compute": "各方案分别应用于同一基线，返回现状时核对基线内容",
+    "assist": "比较方案影响，不把方案决定当作有效事实",
+    "missing": "版本不符时停用旧推演，保留旧结果身份",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "切到方案 B 后返回当前制度不能混入方案 A"
+  },
+  "T9": {
+    "title": "按角色裁剪交付",
+    "forms": ["task","decision"],
+    "record": "面向指定用途和受众的可读视图",
+    "inputs": ["当前身份","授权对象","目的","受众","可见引用"],
+    "check": {
+      "op": "permit"
+    },
+    "compute": "按授予范围筛选各片段和证据，受限节点和路径都不能旁路披露",
+    "assist": "按可见材料调整详略，不增加未经确认的承诺",
+    "missing": "无依据则限制输出，不暴露受限消息细节",
+    "review": {
+      "trigger": "none"
+    },
+    "contrast": "内部允许查看的事故明细不能附在对外答复"
+  },
+  "T10": {
+    "title": "跟进纠错到使用方",
+    "forms": ["task","link"],
+    "record": "反馈、正式变更与下游验证",
+    "inputs": ["原反馈","正式采纳","派生版本","任务复核结果"],
+    "check": {
+      "op": "stages",
+      "args": ["reported","accepted","published","reread","disposed"]
+    },
+    "compute": "逐段比对同一更正到达情况，未核实的使用方保持待办",
+    "assist": "分辨任务改口、建议与正式纠正，说明实际影响",
+    "missing": "无正式确认的反馈不能影响他人当前基线",
+    "review": {
+      "trigger": "mandate",
+      "owner": "更正责任方",
+      "when": "待正式采纳或撤回且尚无授权决定"
+    },
+    "contrast": "聊天中更正不能直接改写全公司知识"
+  }
+}

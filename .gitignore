@@ -1,0 +1,20 @@
+/temp/
+/reports/
+
+# Local workspaces and build output
+.kb/
+kb.workspace.json
+kb.targets.json
+kb.sources.json
+kb.reading.json
+node_modules/
+__pycache__/
+/dist/
+
+# Local environment and SQLite files
+.env
+.env.local
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal

@@ -1,0 +1,4 @@
+interface:
+  display_name: "企业学习导师"
+  short_description: "从获准的知识与材料出发，带你看懂业务、练习判断、接手新工作"
+  default_prompt: "用 $kb-tutor 带我入门，先让我明白这件事和我有什么关系。"
