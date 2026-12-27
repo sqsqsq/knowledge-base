@@ -24,7 +24,7 @@ function invoke(launcherRoot: string, args: string[]) {
       const bytes = readFileSync(request.file === '-' ? 0 : request.file);
       input = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (error) {
-      if (request.command === 'ask' && request.requestFile === '-' && error instanceof TypeError) {
+      if (['ask', 'try-read'].includes(request.command) && !request.useCheck && request.requestFile === '-' && error instanceof TypeError) {
         return request.run('');
       }
       const code = (error as NodeJS.ErrnoException).code;
@@ -52,10 +52,16 @@ const failures = new Map([
   ['out_of_scope', 3], ['unavailable', 5],
   ['stale_input', 4], ['revision_conflict', 4],
 ]);
-if ('status' in response) {
-  process.exitCode = exitCodes[response.status as keyof typeof exitCodes] ?? 5;
-  process.stdout.write(JSON.stringify(response) + '\n');
-} else {
-  process.exitCode = failures.get(response.result) ?? 0;
-  process.stdout.write(JSON.stringify({ workspace: null, ...response }) + '\n');
+try {
+  if ('status' in response) {
+    process.exitCode = exitCodes[response.status as keyof typeof exitCodes] ?? 5;
+    process.stdout.write(JSON.stringify(response) + '\n');
+  } else {
+    process.exitCode = failures.get(response.result) ?? 0;
+    process.stdout.write(JSON.stringify({ workspace: null, ...response }) + '\n');
+  }
+} catch {
+  process.exitCode = 5;
+  process.stdout.write(JSON.stringify({ workspace: null, result: 'unavailable',
+    gaps: ['命令回执未能编码'], next: '按任务编号用 status 或 review --summary 核对已保存结果' }) + '\n');
 }

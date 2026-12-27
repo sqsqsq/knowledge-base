@@ -3,13 +3,22 @@ import { installedReadingTargets } from '../adapters/providers/indexed.mjs';
 import { directory, load } from '../adapters/workspace/registration.mjs';
 import { question } from '../app/ask.mjs';
 import { parseSaved } from '../app/configuration.mjs';
-import { workspace as applyWorkspace, type WorkspaceAction } from '../app/production/workspace.mjs';
+import { workspace as applyWorkspace, workspaceWrite, type WorkspaceAction } from '../app/production/workspace.mjs';
 import { assemble as assembleAccess, installation, installationV2, provider } from './access.mjs';
 import { productionRuntime } from './production-runtime.mjs';
 import type { Ports } from '../ports/workspace.mjs';
 import { workspaceApiVersion, workspaceCompatibility, type WorkspaceVersions } from '../ports/workspace-version.mjs';
 import { Problem } from '../shared/values.mjs';
 import { parseCommand, workspaceCommands } from './workspace-request.mjs';
+import { fitsJson } from '../app/production/review-output.mjs';
+import { localTryRead, readTrialInput } from './try-read-workspace.mjs';
+import type { WriteRequest } from '../ports/authoring.mjs';
+import { parseUseCheck } from './use-check-request.mjs';
+import { authorCheckFrame } from './use-check-frame.mjs';
+import { automaticCheckResult, automaticUseCheck, computeAuthorCheck, displayCheckPage, limitCheck, readUseCheck,
+  saveAuthorCheck } from './use-check-workspace.mjs';
+import type { UseCheckCapture, UseCheckRequest, UseCheckSelection, UseCheckSummary } from '../ports/use-check.mjs';
+import type { WorkspaceRuntime } from '../app/production/workspace.mjs';
 
 export { parseCommand } from './workspace-request.mjs';
 export type { Advice, Input, Investigation, Ports, SourceSelection } from '../ports/workspace.mjs';
@@ -17,19 +26,23 @@ export type { SourceChange, SourceCoverage, SourceFailure, SourceMember, SourceP
 export { ledger as publicationLedger } from '../adapters/publication/ledger.mjs';
 export { activate, reading as publicationReader, reconcile, restore, resume, retry, withdraw } from '../publication/release.mjs';
 export type { Publication, PublicationChanges, Target as PublicationTarget } from '../publication/contracts.mjs';
-export type { PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
+export type { PublicationCoverageGap, PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
 export { applyProjectionDifference, bindPublished, projectAudience, projectPublished, projectionDifference } from '../adapters/publication/enterprise-projection.mjs';
 export type { WorkspaceVersions } from '../ports/workspace-version.mjs';
+export type { TrialAuthority, TrialDisclosure, TrialQuestion, TrialReaderGrant, TrialSession, TryReadRequest } from '../ports/try-read.mjs';
+export type { AuthoringIdentity, WriteDraft, WriteDraftQuery, WriteIntent, WriteItem, WriteReference, WriteRequest } from '../ports/authoring.mjs';
+export type { UseCheckRequest, UseCheckSummary, UseFeedbackPort } from '../ports/use-check.mjs';
 
 export const capabilities = Object.freeze({
   role: 'workspace', apiVersion: workspaceApiVersion, ...workspaceCompatibility, commands: workspaceCommands,
 });
 
 export function negotiate(versions: WorkspaceVersions = {}) {
-  const { apiVersion, workspaceFormat, migration } = versions;
+  const { apiVersion, workspaceFormat, migration, useCheckV } = versions;
   if (apiVersion !== undefined && apiVersion !== capabilities.apiVersion ||
       workspaceFormat !== undefined && workspaceFormat !== capabilities.workspaceFormat ||
-      migration !== undefined && migration !== capabilities.migration) {
+      migration !== undefined && migration !== capabilities.migration ||
+      useCheckV !== undefined && useCheckV !== capabilities.useCheckV) {
     return { status: 'unsupported' as const, capabilities };
   }
   return { status: 'ok' as const, capabilities };
@@ -38,7 +51,75 @@ export function negotiate(versions: WorkspaceVersions = {}) {
 type Request = ReturnType<typeof parseCommand>;
 
 export function workspace(root: string, action: WorkspaceAction, input?: string, ports?: Ports) {
-  return applyWorkspace(productionRuntime(root, ports, action.command === 'init'), action, input);
+  if (action.command === 'try-read' && action.task) {
+    if (action.useCheck) return workspaceUseCheck(root, productionRuntime(root, ports), action, input);
+    return localTryRead(root, productionRuntime(root, ports), action.task, readTrialInput(input ?? ''));
+  }
+  const runtime = productionRuntime(root, ports, action.command === 'init');
+  let capture: UseCheckCapture | undefined;
+  runtime.production.captureUseCheck = event => { capture = event; };
+  const result = workspaceResponse(applyWorkspace(runtime, action, input), action);
+  return withLocalUseCheck(root, runtime, action, result, capture);
+}
+
+const localAccess = { scope: 'author_check', original: true };
+
+function workspaceUseCheck(root: string, runtime: WorkspaceRuntime, action: WorkspaceAction, input: unknown) {
+  const call = parseUseCheck(input, action.requestFile, action.useCheckPage);
+  const selected = call.mode === 'page' ? call.selector?.subject : call.request?.subject;
+  const frame = authorCheckFrame(root, runtime, action.task!, localAccess, selected);
+  if (call.mode === 'page') return displayCheckPage(frame, call);
+  return { workspace: frame.binding.workspace, task: frame.binding.task, result: 'ok',
+    useCheck: saveAuthorCheck(frame, computeAuthorCheck(frame, call.request, true)) };
+}
+
+function withLocalUseCheck<T extends object>(root: string, runtime: WorkspaceRuntime, action: WorkspaceAction, result: T,
+    capture?: UseCheckCapture): T & { useCheck?: UseCheckSummary } {
+  const original: T & { useCheck?: UseCheckSummary } = { ...result };
+  const reading = readUseCheck(action, result);
+  if (reading) return { ...result, useCheck: reading };
+  const work = automaticUseCheck(action, result, capture);
+  if (!work) return original;
+  try {
+    const prepared = capture?.kind === 'prepared' ? capture : undefined;
+    const frame = authorCheckFrame(root, runtime, work.task, localAccess,
+      prepared && { kind: 'prepared', key: prepared.key }, prepared, capture?.kind === 'scan-ready',
+      capture?.kind === 'reviewed' ? capture : undefined);
+    const observed = automaticCheckResult(frame, work, result as Record<string, unknown>);
+    if (!observed) return original;
+    return { ...result, useCheck: 'entry' in observed ? saveAuthorCheck(frame, observed) : observed };
+  } catch (error) {
+    return { ...result, useCheck: limitCheck(error) };
+  }
+}
+
+export function workspaceResponse(response: ReturnType<typeof applyWorkspace>, action: WorkspaceAction) {
+  if (!['build', 'resume', 'status', 'submit'].includes(action.command) || !('task' in response) ||
+      typeof response.task !== 'string' || fitsJson(response)) return response;
+  const { task, workspace, result } = response;
+  const continuation = 'next' in response ? response.next : undefined;
+  const next = continuation && typeof continuation === 'object' && 'item' in continuation ? continuation : undefined;
+  const blocked = continuation === null;
+  const gaps = 'gaps' in response && Array.isArray(response.gaps) ? response.gaps : [];
+  // Status appends current input failures after historical investigation gaps.
+  const shownGaps = fitsJson(gaps, 256 * 1024) ? gaps :
+    [...new Set([...gaps.slice(0, 8), ...gaps.slice(-12)])].map(gap => gap.length <= 2048 ? gap : gap.slice(0, 2048) + '…');
+  const query = 'query' in response && fitsJson(response.query, 1024 * 1024) ? response.query : undefined;
+  const review = 'review' in response && fitsJson(response.review, 1024 * 1024) ? response.review : undefined;
+  return { task, workspace, result,
+    item: 'item' in response ? response.item : next?.item,
+    revision: 'revision' in response ? response.revision : undefined,
+    replay: 'replay' in response ? response.replay : undefined,
+    input: 'input' in response ? response.input : undefined,
+    next: blocked ? null : next && { item: next.item, input: 'input' in next ? next.input : undefined,
+      revision: 'revision' in next ? next.revision : undefined,
+      kind: 'kind' in next ? next.kind : undefined,
+      question: 'question' in next && fitsJson(next.question, 32 * 1024) ? next.question : undefined },
+    query, review, blocked: blocked || undefined, limited: true,
+    gaps: [...shownGaps, '任务明细超过响应预算'], gapCount: gaps.length,
+    recovery: blocked ? '核对阻塞原因后用 build 建立当前调查，可用 review --summary 检查原任务' :
+      action.uses ? '用相同反查和 --section /query/members 分段读取查询结果' :
+      '用 review --summary 或按工作项继续读取任务明细' };
 }
 
 function ask(root: string, request: Request, input: string, ports?: Ports) {
@@ -81,6 +162,7 @@ export function bindLauncher(launcherRoot: string, args: string[]) {
   if (request.workspace !== undefined && directory(request.workspace) !== root) return undefined;
   return {
     command: request.command,
+    useCheck: request.useCheck,
     file: request.file,
     requestFile: request.requestFile,
     run: (input?: string) => execute(root, request, input),
@@ -90,11 +172,18 @@ export function bindLauncher(launcherRoot: string, args: string[]) {
 export function assemble(root: string, ports: Ports) {
   const base = directory(root);
   if (typeof ports.version !== 'string' || !ports.version.trim()) throw new Error('Missing integration version');
-  return (args: string[], input = '') => {
+  return (args: string[], input: string | WriteRequest | UseCheckRequest | UseCheckSelection = '') => {
     const request = parseCommand(args);
     if (request.workspace && directory(request.workspace) !== base || request.knowledge) {
       throw new Problem('out_of_scope', '目标不在当前组合范围');
     }
+    if (request.command === 'write') {
+      const runtime = productionRuntime(base, ports);
+      const result = workspaceWrite(runtime, request.task!, input, request.recover, request.writeDraft, request.writeOutput);
+      return withLocalUseCheck(base, runtime, request, result);
+    }
+    if (request.useCheck) return workspaceUseCheck(base, productionRuntime(base, ports), request, input);
+    if (typeof input !== 'string') throw new Problem('invalid_arguments', '此命令需要文本输入');
     return execute(base, request, input, ports);
   };
 }

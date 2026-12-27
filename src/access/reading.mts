@@ -1,4 +1,5 @@
 import { canonical } from '../shared/values.mjs';
+import { eventDateFormat, knownAtFormat, validKnownAt } from '../shared/reading-time.mjs';
 import { readOps, type ItemsV2, type ReadOp, type ReadStatus, type ReadV2, type RequestV2,
   type ResponseV2, type SendV2 } from '../ports/reading.mjs';
 
@@ -36,7 +37,7 @@ export function validRead(value: unknown): value is RequestV2 {
   const op = value.op as ReadOp;
   if (Object.keys(value).some(key => !['providerV', 'requestId', 'target', 'op'].includes(key) && !fields[op].includes(key))) return false;
   if (op === 'open') return text(value.purpose) && optional(value.requestedSnapshot, text) &&
-    optional(value.knownAt, date) && optional(value.eventAt, date);
+    optional(value.knownAt, validKnownAt) && optional(value.eventAt, date);
   if (!text(value.snapshot) || !optional(value.cursor, text) || !optional(value.pageSize,
     size => typeof size === 'number' && Number.isInteger(size) && size >= 1 && size <= 100)) return false;
   switch (op) {
@@ -50,10 +51,10 @@ export function validRead(value: unknown): value is RequestV2 {
     case 'fetch': return list(value.refs) && ['record', 'clause', 'evidence', 'content', 'field', 'premise'].includes(value.projection as string);
     case 'history': return text(value.subject) && isObject(value.range) &&
       Object.keys(value.range).every(key => key === 'from' || key === 'until') &&
-      optional(value.range.from, date) && optional(value.range.until, date) && optional(value.releaseHint, text) &&
+      optional(value.range.from, validKnownAt) && optional(value.range.until, validKnownAt) && optional(value.releaseHint, text) &&
       (!value.range.from || !value.range.until || Date.parse(value.range.from as string) < Date.parse(value.range.until as string));
     case 'diff': return [value.left, value.right, value.subject, value.question].every(text) &&
-      value.snapshot === value.right && inputValues(value.inputs) && optional(value.eventAt, date) && optional(value.knownAt, date);
+      value.snapshot === value.right && inputValues(value.inputs) && optional(value.eventAt, date) && optional(value.knownAt, validKnownAt);
     case 'impact': return text(value.before) && text(value.after) && value.snapshot === value.after &&
       list(value.changes) && optional(value.resultSlots, list) && optional(value.depth,
         depth => typeof depth === 'number' && Number.isSafeInteger(depth) && depth >= 1 && depth <= 8);
@@ -62,10 +63,20 @@ export function validRead(value: unknown): value is RequestV2 {
 
 export function readFailure(request: unknown, status: ReadStatus) {
   const input = isObject(request) ? request : {};
+  const gaps = status === 'version_mismatch' && text(input.cursor) ? ['游标已失效，请从第一页重新读取'] : [];
+  if (status === 'invalid_request' && (input.op === 'open' || input.op === 'diff')) {
+    if (!optional(input.knownAt, validKnownAt)) gaps.push(knownAtFormat);
+    if (!optional(input.eventAt, date)) gaps.push(eventDateFormat);
+  }
+  if (status === 'invalid_request' && input.op === 'history' && isObject(input.range) &&
+      (!optional(input.range.from, validKnownAt) || !optional(input.range.until, validKnownAt))) {
+    gaps.push('range.from 和 range.until 使用 YYYY-MM-DD，或带时区的 ISO 时刻');
+  }
   return {
     providerV: 2 as const, requestId: text(input.requestId) ? input.requestId : null,
     target: text(input.target) ? input.target : null, op: operations.includes(input.op as ReadOp) ? input.op : null,
-    status, snapshot: null, items: [], coverage: { scope: 'request', state: 'unknown' as const }, gaps: [],
+    status, snapshot: null, items: [], coverage: { scope: 'request', state: 'unknown' as const },
+    gaps,
   };
 }
 

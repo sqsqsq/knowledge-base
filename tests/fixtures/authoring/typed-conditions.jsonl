@@ -1,0 +1,4 @@
+{"许可":true,"阶段":"核验","result":"OPEN"}
+{"许可":false,"阶段":"核验","result":"HOLD"}
+{"许可":"true","阶段":"核验","result":"LABEL"}
+{"件数":1,"托位":"01","result":"ONE"}

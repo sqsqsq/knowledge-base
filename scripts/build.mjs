@@ -6,12 +6,14 @@ import { release } from './release.mjs';
 
 export function checkAccessKit(kit) {
   const production = [
-    /^(?:api|ports)\/workspace|^api\/index(?:-build)?\./,
+    /^(?:api|ports)\/(?:workspace|conventions\.|convention-)|^api\/index(?:-build)?\./,
+    /(?:^|\/)(?:use-check|try-read)(?:[./-]|$)|^adapters\/providers\/candidate\./,
     /^publication\//,
+    /^(?:api|ports|knowledge)\/convention-collaboration[/.]/,
     /^cli\/(?!kb-access\.)/,
     /^app\/(?!consumption\/)/,
     /^adapters\/(?!providers\/|index\/read[/.]|records\/read[/.])/,
-    /^knowledge\/reconstruction\//,
+    /^knowledge\/(?:reconstruction|conventions)\//,
     /^investigation\/(?:item|incremental)\./,
     /(?:typescript\.cjs|\.py|\.sqlite)$/,
   ];
@@ -61,12 +63,18 @@ export function buildWorkspace(output, metadata = release(true, 'build')) {
   for (const notice of ['LICENSE.txt', 'ThirdPartyNoticeText.txt']) {
     copyFileSync(join('node_modules/typescript', notice), join(vendor, notice));
   }
-  for (const name of ['使用说明.md', 'AGENTS.md']) {
-    copyFileSync(join('skills/workspace', name), join(output, name));
+  const workspaceDocs = 'skills/workspace';
+  const rootDocs = new Set(['使用说明.md', 'AGENTS.md']);
+  for (const name of rootDocs) {
+    copyFileSync(join(workspaceDocs, name), join(output, name));
   }
-  const guide = join(output, '.agents/kb/guide.md');
-  mkdirSync(dirname(guide), { recursive: true });
-  copyFileSync('skills/workspace/guide.md', guide);
+  const guideRoot = join(output, '.agents/kb');
+  mkdirSync(guideRoot, { recursive: true });
+  const guides = new Set(['guide.md', 'conventions.md']);
+  for (const entry of readdirSync(workspaceDocs, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith('.md') && !rootDocs.has(entry.name)) guides.add(entry.name);
+  }
+  for (const name of guides) copyFileSync(join(workspaceDocs, name), join(guideRoot, name));
   for (const host of ['claude', 'codex', 'dsh', 'pi']) {
     const skill = join(output, '.' + host, 'skills/kb/SKILL.md');
     mkdirSync(dirname(skill), { recursive: true });

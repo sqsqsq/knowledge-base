@@ -38,13 +38,24 @@ function invoke(root, args, body, code = 0, extra = {}, command = 'kb.cmd') {
   return run.stdout ? JSON.parse(run.stdout) : run.stderr;
 }
 
-test('the two packages have one version record and work without the development PATH', () => {
+test('the two packages have one version record and work without the development PATH', async () => {
   const w = install('工作 入口');
   const a = install('只读 入口', access);
   const meta = root => JSON.parse(readFileSync(join(root, root === a ? 'release.json' : 'kit/version.json'), 'utf8'));
   assert.deepEqual(meta(w), release(true));
   assert.deepEqual(meta(a), release(false));
   assert.deepEqual(meta(a).source, meta(w).source);
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
+  assert.equal(meta(w).version, manifest.version);
+  assert.equal(lock.version, manifest.version);
+  assert.equal(lock.packages[''].version, manifest.version);
+  const { capabilities } = await import(pathToFileURL(join(w, 'kit/api/workspace.mjs')));
+  assert.equal(meta(w).useCheckV, 1);
+  assert.equal(meta(w).useCheckV, capabilities.useCheckV);
+  assert.ok(meta(w).commands.includes('try-read'));
+  assert.ok(!Object.hasOwn(meta(a), 'useCheckV'));
+  assert.ok(!Object.hasOwn(meta(a), 'commands'));
   assert.equal(meta(a).role, 'access');
   assert.equal(meta(w).role, 'workspace');
   assert.equal(meta(a).distribution, 'archive');
@@ -58,6 +69,19 @@ test('the two packages have one version record and work without the development 
   assert.ok(!readdirSync(a, { recursive: true }).some(name => /(?:node_modules|\.kb|\.agents)/.test(name)));
   assert.ok(existsSync(join(w, 'kit/api/workspace.d.mts')));
   assert.ok(existsSync(join(a, 'kit/api/access.d.mts')));
+  const guide = '.agents/kb/guide.md';
+  const trialGuide = '.agents/kb/try-read.md';
+  const conventionGuide = '.agents/kb/conventions.md';
+  const conventionCli = 'kit/cli/kb-conventions.mjs';
+  assert.ok(readFileSync(join(w, 'AGENTS.md'), 'utf8').includes(guide));
+  assert.match(readFileSync(join(w, guide), 'utf8'), /\]\(conventions\.md\)/);
+  assert.match(readFileSync(join(w, guide), 'utf8'), /\]\(try-read\.md\)/);
+  assert.match(readFileSync(join(w, trialGuide), 'utf8'), /try-read[^\r\n]*--check/);
+  assert.ok(readFileSync(join(w, '使用说明.md'), 'utf8').includes(conventionGuide));
+  assert.match(readFileSync(join(w, conventionGuide), 'utf8'), /kit[\\/]cli[\\/]kb-conventions\.mjs/);
+  assert.ok(existsSync(join(w, conventionCli)));
+  assert.ok(!existsSync(join(a, conventionGuide)));
+  assert.ok(!existsSync(join(a, conventionCli)));
   assert.equal(invoke(w, ['status', '--json']).result, 'not_initialized');
   assert.equal(invoke(w, ['doctor', '--json']).runtime, process.version);
   assert.match(invoke(w, ['status'], undefined, 5, { KB_NODE_EXE: 'node.exe' }), /Node.js 24/);

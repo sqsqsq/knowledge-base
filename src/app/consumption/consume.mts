@@ -1,10 +1,12 @@
 import { advance, classifyStep, type Action, type Obligation, type Reply } from '../../investigation/advance.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
-import { active, unique } from '../../knowledge/model/semantics.mjs';
+import { eventDateFormat, knownAtFormat, validKnownAt } from '../../shared/reading-time.mjs';
+import { active, date, unique } from '../../knowledge/model/semantics.mjs';
 import { text } from './legacy/consume-contract.mjs';
 import { authorizedScopeGap, type ReadV2 } from '../../ports/reading.mjs';
 import { assessment, consequences, meaning, questionKey, questionPrompt, rowFor, scopeFor } from './assessment.mjs';
 import { verifyArtifact } from './artifact.mjs';
+import { traceHandoff } from './handoff-trace.mjs';
 import { consumeV2, validV2, type ConsumeRegistrationV2, type ConsumeRequestV2, type ConsumeResponseV2, type SuiteBinding } from './contract.mjs';
 import { readFindings, type Findings } from './reading.mjs';
 
@@ -19,7 +21,11 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     v: consumeV2, op: text(q?.op) ? q.op : null, requestId: text(q?.requestId) ? q.requestId : null,
     target: text(q?.target) ? q.target : null, status: 'invalid_request', snapshot: null, findings: [], gaps: [], next: null,
   };
-  if (!validV2(q)) return response;
+  if (!validV2(q)) {
+    if (q?.knownAt !== undefined && !validKnownAt(q.knownAt)) response.gaps.push(knownAtFormat);
+    if (q?.eventAt !== undefined && !date(q.eventAt)) response.gaps.push(eventDateFormat);
+    return response;
+  }
   if (!read) { response.status = 'unsupported'; return response; }
   try {
     const binding = q.task && bind ? bind(q.target, q.task) : undefined;
@@ -57,18 +63,36 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
       gaps.add('有效要求或优先决定之间仍有分歧');
     }
     let artifact: ReturnType<typeof verifyArtifact> | undefined;
+    let trace: ReturnType<typeof traceHandoff>;
     if (q.op !== 'prepare') {
       artifact = verifyArtifact(checked, local, scope, registration, binding, before);
       if (artifact.wrongVersion) { response.status = 'version_mismatch'; return response; }
       response.check = artifact.check;
+      if (q.op === 'receive' && binding && (binding.readActual || artifact.natural)) {
+        trace = traceHandoff(checked, local, before, scope, registration, binding, artifact);
+        if (trace) {
+          response.check.handoff = trace;
+          if (trace.stages.some(stage => stage.state === 'unobserved' || stage.state === 'limited') ||
+              trace.firstDifferences.some(issue => !issue.recovered)) {
+            gaps.add('原任务交接链仍有待核实的实物或差异');
+          }
+          for (const issue of trace.firstDifferences) if (!issue.recovered) {
+            artifact.check.reopen.push({ where: issue.where, why: issue.reason });
+          }
+          if (artifact.check.reopen.length) artifact.check.usable = false;
+        }
+      }
     }
     const item = fingerprint([q.target, q.task ?? null, q.op, q.stage]);
     const authority = fingerprint([local.auth, binding?.readerScope]);
     const revisionInput = fingerprint([q.target, q.task, q.goal, q.op, q.stage, local.snapshot, authority,
       local.semantics, q.knownAt, q.eventAt, q.values, byValue(scope), byValue(checked.changes),
       local.queries.map(query => [query.id, query.coverage, query.value, byValue(query.members)]).sort(),
-      q.actual && [q.actual.revision, q.actual.purpose, digest(q.actual.content)], binding?.at, binding?.decisions,
-      binding?.formal, binding?.points]);
+      q.actual && [q.actual.revision, q.actual.purpose, digest(q.actual.content),
+        ...(q.actual.attachments?.length ? [byValue(q.actual.attachments.map(({ id, where, revision, digest: checksum,
+          coverage, contentDigest, content }) => [id, where, revision, checksum, coverage, contentDigest,
+            content === undefined ? undefined : digest(content)]))] : [])], binding?.at, binding?.decisions,
+      binding?.formal, binding?.points, trace]);
     const prior = binding?.checkpoint?.step.item === item ? binding.checkpoint : undefined;
     const step = { item, input: revisionInput, revision: (prior?.step.revision ?? 0) +
       (prior && prior.step.input !== revisionInput ? 1 : 0) };
@@ -91,8 +115,9 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     const suggested = suggest && suggest.evidence.every(ref => local.evidence.has(ref)) ?
       { item: suggest.item, input: suggest.input, revision: suggest.revision, action: suggest.action,
         kind: 'suggestion' as const, value: fingerprint([suggest.text, unique(suggest.evidence)]) } : undefined;
+    const receipt = artifact?.check.observed;
     const trusted: Reply[] = (binding?.replies ?? []).filter(reply =>
-      reply.kind !== 'received' || !!artifact?.check.observed && reply.value === artifact.check.observed.digest);
+      reply.kind !== 'received' || !!receipt && reply.value === (receipt.assemblyDigest ?? receipt.digest));
     const obligations: Obligation[] = local.rules.map(row => {
       const id = row.rule.id;
       const dispositions = judgments.flatMap(group => group.findings.filter(result => result.rule.id === id)
@@ -143,7 +168,8 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     response.findings = [...consequences(local, scope),
       ...local.rules.map(row => ({ rule: rowFor(row), required: true, reasons: row.searches, uses: row.uses })),
       ...judgments.map(judgment => ({ judgment })),
-      { starts: local.roots, evidence: [...local.evidence.values()], coverage: local.queries }];
+      { starts: local.roots, evidence: [...local.evidence.values()], coverage: local.queries,
+        ...(local.relationLimits.length ? { relationLimits: local.relationLimits } : {}) }];
     response.registration = registration;
     if (q.purpose) {
       response.findings.push({ materials: local.materials });

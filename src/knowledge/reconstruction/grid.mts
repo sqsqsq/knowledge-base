@@ -1,10 +1,12 @@
 import { calculations } from './calculations.mjs';
 import type { Condition, Row } from './inventory.mjs';
 import type { Answer, Branch, Cell, Frame, Point, Rule, Values } from './rules.mjs';
+import { canonical } from '../../shared/values.mjs';
+import { sortScalars } from '../model/semantics.mjs';
 
 export type Action = { name: string; on: string; axes: Record<string, Condition>; evidence: string[]; differences: string[] };
 export type BranchRef = { rule: Rule; branch: Branch; issue?: string };
-export const asList = (value: string | string[]) => Array.isArray(value) ? value : [value];
+export const asList = <T,>(value: T | T[]): T[] => Array.isArray(value) ? value : [value];
 export const domain = (definition: Condition) => [...new Set([...definition.named, ...(definition.rest ? [definition.rest] : [])])];
 
 export function actions(inventory: Row[]): Action[] {
@@ -17,8 +19,8 @@ export function actions(inventory: Row[]): Action[] {
       axes[name] = definition;
       return;
     }
-    const values = [...new Set([...domain(old), ...domain(definition)])].sort();
-    const same = JSON.stringify(domain(old).sort()) === JSON.stringify(domain(definition).sort()) &&
+    const values = sortScalars([...new Set([...domain(old), ...domain(definition)])]);
+    const same = JSON.stringify(sortScalars(domain(old))) === JSON.stringify(sortScalars(domain(definition))) &&
       old.of === definition.of && old.rest === definition.rest;
     if (!same) group.differences.push(name + ' 值域不一致，按并集列格');
     axes[name] = {
@@ -43,9 +45,12 @@ export function actions(inventory: Row[]): Action[] {
   return [...groups.values()].map(group => ({ ...group, axes: { ...stored.get(group.on), ...group.axes } }));
 }
 
-export function states(inventory: Row[], owner: string) {
-  const values = inventory.filter(row => row.kind === 'state' && row.owner === owner).flatMap(row => row.values ?? []);
-  return values.length ? [...new Set(['NONE', ...values])] : [];
+export function states(inventory: Row[], owner: string, event?: string) {
+  const definitions = inventory.filter(row => row.kind === 'state' && row.owner === owner &&
+    (!event || !row.forEvent || row.forEvent === event));
+  const values = definitions.flatMap(row => row.values ?? []);
+  const legacy = definitions.some(row => row.scope === undefined && row.values?.length);
+  return [...new Set([...legacy ? ['NONE'] : [], ...values])];
 }
 
 export function matches(when: Values, point: Point) {
@@ -76,7 +81,7 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
   const limits: { owner: string; event: string; why: string }[] = [];
   const answers: Answer[] = [];
   const no_state = branches.filter(({ rule, branch }) => !branch.state && !rule.detail.stateless).map(ref => ref.branch.id);
-  const groups = new Map<string, { action: Action; controls: string; refs: BranchRef[] }>();
+  const groups = new Map<string, { action: Action; controls: string; refs: BranchRef[]; stage?: string }>();
   const declared = actions(inventory);
   for (const action of declared) {
     const owners = new Set(declared.filter(row => row.name === action.name).map(row => row.on));
@@ -85,22 +90,30 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
     const controls = new Set(refs.map(ref => ref.rule.detail.controls));
     if (!controls.size || states(inventory, action.on).length) controls.add(action.on);
     for (const target of controls) {
-      const key = JSON.stringify([action.on, action.name, target]);
-      if (!groups.has(key)) groups.set(key, { action, controls: target, refs: refs.filter(ref => ref.rule.detail.controls === target) });
+      const selected = refs.filter(ref => ref.rule.detail.controls === target);
+      const stages = new Set(selected.length ? selected.map(ref => ref.branch.stage) : [undefined]);
+      for (const stage of stages) {
+        const key = canonical([action.on, action.name, target, stage]);
+        groups.set(key, { action, controls: target, stage, refs: selected.filter(ref => ref.branch.stage === stage) });
+      }
     }
   }
   const engine = calculations(frame);
   const findings = [];
-  for (const { action, controls, refs } of groups.values()) {
+  for (const { action, controls, refs, stage } of groups.values()) {
     for (const why of action.differences) limits.push({ owner: action.on, event: action.name, why });
     for (const [key, axis] of Object.entries(action.axes)) {
       if (axis.unseen?.length) limits.push({
         owner: action.on, event: action.name, why: key + ' 未见取值 ' + axis.unseen.join('、'),
       });
     }
-    const original = states(inventory, action.on);
-    const stateful = original.length > 0 && controls === action.on;
-    const stateless = !stateful && refs.length && refs.every(ref => !!ref.rule.detail.stateless);
+    const original = states(inventory, action.on, action.name);
+    const noOriginalState = inventory.some(row => row.kind === 'state' && row.owner === action.on &&
+      row.stateless && row.forEvent === action.name && row.evidence.length && row.evidence.every(id => frame.verified.has(id)));
+    const stateful = !noOriginalState && original.length > 0 && controls === action.on;
+    const stateless = noOriginalState || !stateful && (refs.length ? refs.every(ref => !!ref.rule.detail.stateless) :
+      inventory.some(row => row.kind === 'state' && row.owner === action.on && row.stateless &&
+        (!row.forEvent || row.forEvent === action.name)));
     const values = stateless ? [] : original;
     const raw = values.length || stateless ? enumerate(action, controls, values) : undefined;
     const useDomain = [...new Set(refs.flatMap(ref => ref.branch.checkedUses ?? ref.rule.detail.checkedUses ?? []))].sort();
@@ -110,7 +123,8 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
       limits.push({ owner: action.on, event: action.name, why: '缺少状态域或组合超过本地检查范围' });
       continue;
     }
-    const points = useDomain.length ? raw.flatMap(point => useDomain.map(use => ({ ...point, use }))) : raw;
+    const scoped = stage ? raw.map(point => ({ ...point, stage })) : raw;
+    const points = useDomain.length ? scoped.flatMap(point => useDomain.map(use => ({ ...point, use }))) : scoped;
     for (const ref of refs) {
       if (stateful && !ref.branch.state && !no_state.includes(ref.branch.id)) no_state.push(ref.branch.id);
     }
@@ -120,7 +134,7 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
       return {
         id: String(index), when: { ...branch.when, ...(branch.state ? { state: branch.state } : {}),
           ...(uses?.length ? { [useAxis]: uses } : {}) },
-        effect: JSON.stringify([branch.effect.state, branch.effect.returns, branch.effect.sends]),
+        effect: canonical(branch.effect),
       };
     });
     const finding = rows.length ? engine.matrix(controls, points.map(point => ({

@@ -3,15 +3,17 @@ import { fileURLToPath } from 'node:url';
 import { canonical, Problem } from '../../shared/values.mjs';
 import type { Checkpoint, Production } from '../../app/production/io.mjs';
 import type { SourceVersion, Task } from '../../app/production/item.mjs';
+import type { Range } from '../../knowledge/inventory.mjs';
 import type { Ports } from '../../ports/workspace.mjs';
-import { selection } from '../../ports/source.mjs';
+import { oversizedMember, selection, type SourceProvider } from '../../ports/source.mjs';
 import { ancestor, hasCommit, missingBlobs } from '../records/read/git.mjs';
 import { changedMembers, observe, sourceSnapshot } from './material.mjs';
-import { fixedSource, directoryMembers, maxBatchMembers, skipped, maxFile, readMembers, canParse, type Member } from './members.mjs';
+import { fixedSource, directoryMembers, maxBatchMembers, skipped, maxFile, readMembers, canParse,
+  type DirectoryMember, type Member } from './members.mjs';
 import { openScan } from '../workspace/scan-store.mjs';
 type ScanStore = ReturnType<typeof openScan>;
 import type { GitScanWorkerArgs } from './git-scan-worker.mjs';
-import { managedDifference, managedPage, openManaged } from './managed.mjs';
+import { ManagedMemberUnavailable, managedDifference, managedPage, managedRead, openManaged } from './managed.mjs';
 
 function listDirectory(store: ScanStore, checkpoint: Checkpoint, fixed: SourceVersion, next: Checkpoint) {
   let state = checkpoint;
@@ -40,27 +42,86 @@ function listGit(root: string, task: Task, store: ScanStore, state: Checkpoint) 
   return store.state().state;
 }
 
-function directoryUnchanged(store: ScanStore, state: Checkpoint, fixed: SourceVersion) {
+function directoryUnchanged(store: ScanStore, state: Checkpoint, fixed: SourceVersion, checkAccess: boolean) {
   let checkpoint = { ...state, cursor: 0 };
   let expected = store.members(checkpoint, maxBatchMembers);
   let index = 0;
   const missing = new Set(fixed.selection?.paths);
   const failure = () => new Problem('stale_input', '普通来源的固定成员或内容已变化，请重新建立调查');
-  function compare(member: Member) {
+  function compare({ permissionDenied, ...member }: DirectoryMember) {
     if (index === expected.length && expected.length) {
       checkpoint = { ...checkpoint, cursor: checkpoint.cursor + index };
       expected = store.members(checkpoint, maxBatchMembers);
       index = 0;
     }
-    if (canonical(member) !== canonical(expected[index++])) throw failure();
+    const prior = expected[index++];
+    // Older scans retain only the path of an oversize member and expose no parsed content for it.
+    if (checkAccess && prior?.path === member.path && prior.key === null &&
+        prior.skipped === oversizedMember && member.skipped === oversizedMember) return;
+    if (canonical(member) === canonical(prior)) return;
+    if (permissionDenied && prior && (prior.path === member.path || member.path.endsWith('/') && prior.path.startsWith(member.path))) {
+      throw new Problem('out_of_scope', '来源成员当前不可读取，请核对授权');
+    }
+    throw failure();
   }
-  for (const member of directoryMembers(fixed)) {
+  for (const member of directoryMembers(fixed, '', checkAccess)) {
     missing.delete(member.path);
     compare(member);
   }
   for (const path of missing) compare(skipped(path, '获准成员未取得'));
   if (index !== expected.length || expected.length && store.members(
     { ...checkpoint, cursor: checkpoint.cursor + index }, 1).length) throw failure();
+}
+
+function recordedUnavailable(store: ScanStore, source: number, fixed: SourceVersion) {
+  const snapshot = sourceSnapshot(fixed);
+  return store.reviewRows('ranges', (_task, _revision, rows) => {
+    const paths = new Set<string>();
+    rows({ source, chunk: 0, offset: 0 }, (value, position) => {
+      if (position.source !== source) return false;
+      const range = value as Range;
+      if (range.source === fixed.id && range.snapshot === snapshot && range.raw === 'unavailable') paths.add(range.path);
+      return true;
+    });
+    return paths;
+  });
+}
+
+function managedUnchanged(provider: SourceProvider | undefined, store: ScanStore, source: number, header: SourceVersion,
+    allowUnavailableMembers = false) {
+  const fixed = store.manifest(source, header);
+  const expected = new Set(Object.keys(fixed.files ?? {}));
+  const seenCursors = new Set<string>();
+  let priorUnavailable: Set<string> | undefined;
+  let cursor: string | undefined;
+  do {
+    const page = managedPage(provider, fixed, cursor, maxBatchMembers, maxFile);
+    if (page.limits.some(limit => !fixed.limits?.includes(limit))) {
+      throw new Problem('out_of_scope', '受管来源覆盖已收窄，请核对授权');
+    }
+    for (const member of page.members) {
+      if (!expected.delete(member.path)) throw new Problem('stale_input', '受管来源固定成员已变化，请重新建立调查');
+      const before = fixed.members?.[member.path];
+      const earlierOversize = !before && fixed.skipped?.[member.path] === oversizedMember && member.skipped === oversizedMember;
+      if (!earlierOversize && canonical(before) !== canonical(member.remote)) {
+        throw new Problem('stale_input', '受管来源固定内容已变化，请重新建立调查');
+      }
+      if (!member.skipped && member.remote) {
+        try {
+          managedRead(provider, fixed, member.remote);
+        } catch (error) {
+          if (!(error instanceof ManagedMemberUnavailable)) throw error;
+          if (allowUnavailableMembers) continue;
+          priorUnavailable ??= recordedUnavailable(store, source, fixed) ?? new Set();
+          if (!priorUnavailable.has(member.path)) throw error;
+        }
+      }
+    }
+    cursor = page.next;
+    if (cursor && seenCursors.has(cursor)) throw new Problem('unavailable', '受管来源无法复验当前成员范围');
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  if (expected.size) throw new Problem('out_of_scope', '受管来源当前未授权原有成员，请核对授权');
 }
 
 export function productionSources(root: string, ports?: Ports): Production['sources'] {
@@ -90,8 +151,8 @@ export function productionSources(root: string, ports?: Ports): Production['sour
           .map(ref => source.files?.[ref.path]).filter((id): id is string => !!id))];
         return missingBlobs(source.root, objects).length ? [source.id + ' 固定对象不可读'] : [];
       }
-      if (source.kind === 'directory') {
-        if (!source.selection && query && changedMembers(source)) gaps.push(source.id + ' 反查范围成员已变化');
+      if (source.kind === 'directory' && !source.selection && query && changedMembers(source)) gaps.push(source.id + ' 反查范围成员已变化');
+      if (source.kind === 'directory' || source.managed) {
         for (const path of new Set(scanned.map(ref => ref.path))) {
           try {
             read(task.task, source, path);
@@ -122,9 +183,12 @@ export function productionSources(root: string, ports?: Ports): Production['sour
       }
       return fixed.commit ? listGit(root, task, store, state) : listDirectory(store, state, fixed, next);
     },
-    recheck(task, fixed, state) {
-      if (fixed.managed) check(fixed, true);
-      else if (!fixed.commit) directoryUnchanged(openScan(root, task.workspace, task.task), state, fixed);
+    recheck(task, fixed, state, checkAccess = false, options) {
+      if (fixed.managed) {
+        if (checkAccess) managedUnchanged(provider, openScan(root, task.workspace, task.task), state.source, fixed,
+          options?.allowUnavailableMembers);
+        else check(fixed, true);
+      } else if (!fixed.commit) directoryUnchanged(openScan(root, task.workspace, task.task), state, fixed, checkAccess);
     },
     snapshot: sourceSnapshot,
     read,

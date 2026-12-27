@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ancestor, hasCommit } from '../adapters/records/read/git.mjs';
 import { adoption, createPatch, loadPages } from '../adapters/knowledge.mjs';
 import { productionSources } from '../adapters/sources/production.mjs';
+import { conventionMembership } from '../adapters/sources/convention-membership.mjs';
+import { reviewSourceCoverage } from '../app/production/coverage.mjs';
 import { parseBatch } from '../adapters/syntax/production.mjs';
 import { inspect } from '../adapters/workspace/inspection.mjs';
 import { installed } from '../adapters/workspace/installed.mjs';
 import { processingFingerprint } from '../adapters/workspace/processing.mjs';
 import { openScan } from '../adapters/workspace/scan-store.mjs';
-import { createTask, histories, record, savePreparation, submit } from '../adapters/workspace/tasks.mjs';
+import { commitWrite, createTask, histories, readWrite, record, savePreparation, submit, taskIds } from '../adapters/workspace/tasks.mjs';
+import { trialStore } from '../adapters/workspace/try-read-store.mjs';
 import { directory, load, retired, save } from '../adapters/workspace/registration.mjs';
 import { migrate } from '../adapters/workspace/migration.mjs';
 import type { Production } from '../app/production/io.mjs';
@@ -31,19 +34,25 @@ export function productionRuntime(root: string, provided?: Ports, init = false):
     fingerprint() {
       processing ??= processingFingerprint(kit);
       const values = [processing, process.version, ports?.version, digest(readFileSync(join(root, '.agents', 'kb', 'guide.md'))),
-        ports?.semantics, ports?.fieldRoutes, ports?.sourceProvider?.sourceV, ports?.sourceProvider?.version];
+        ports?.semantics, ports?.fieldRoutes, ports?.sourceProvider?.sourceV, ports?.sourceProvider?.version,
+        ports?.localObservations?.observationV, ports?.localObservations?.version];
+      if (ports?.sourceCoverage?.version) values.push(ports.sourceCoverage.version);
       return digest(canonical(values));
     },
     feedbackText: path => new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)),
+    taskIds: workspace => taskIds(root, workspace),
     histories: (workspace, id, item, all) => histories(root, workspace, id, item, all),
     create: (task, plan) => createTask(root, task, plan),
     scan: (workspace, task) => openScan(root, workspace, task),
     record: (task, observation) => record(root, task, observation),
     submit: (task, input, proposal, gaps) => submit(root, task, input, proposal, gaps),
-    savePreparation: (history, prepared) => savePreparation(root, history, prepared),
+    savePreparation: (rows, prepared) => savePreparation(root, rows, prepared),
+    write: { read: (workspace, task, request) => readWrite(root, workspace, task, request),
+      commit: batch => commitWrite(root, batch) },
+    trialReviewed: trialStore(root).reviewed,
   };
   const publication = ports?.publication;
-  return {
+  const runtime: WorkspaceRuntime = {
     version, runtime: process.version, ports,
     load: () => load(root),
     save: (previous, registration) => save(root, previous, registration),
@@ -67,9 +76,19 @@ export function productionRuntime(root: string, provided?: Ports, init = false):
       knowledge: {
         pages: loadPages,
         patch: (target, pages, changes, sources) => createPatch(root, target, pages, changes, sources),
+      patchIntact({ patch }) {
+        const expected = /^\.kb\/changes\/([a-f0-9]{64})\.patch$/.exec(patch)?.[1];
+        if (!expected || !lstatSync(join(root, '.kb', 'changes'), { throwIfNoEntry: false })?.isDirectory()) return false;
+        const file = join(root, patch);
+        return lstatSync(file, { throwIfNoEntry: false })?.isFile() === true && digest(readFileSync(file)) === expected;
+      },
         adoption,
         historical: (repository, revision, head) => hasCommit(repository, revision) && ancestor(repository, revision, head),
       },
     },
   };
+  const coverage = ports?.sourceCoverage;
+  if (coverage) runtime.production.coverage = (check, histories, views) =>
+    reviewSourceCoverage(runtime, check, histories, coverage, conventionMembership(ports.sourceProvider), views);
+  return runtime;
 }

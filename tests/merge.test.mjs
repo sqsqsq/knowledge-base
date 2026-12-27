@@ -196,7 +196,9 @@ test('a non-code document stays an observation, never a self-approved policy', (
   assert.equal(proposed.after.approval.authority, null);
   assert.ok(review.changes.excluded.some(entry => entry.subject === '讨论'));
   writeFileSync(join(k, 'scratch.txt'), '尚未提交');
-  run(['prepare', task.task], undefined, 4);
+  const dirty = run(['prepare', task.task], undefined, 4);
+  assert.equal(dirty.result, 'stale_input');
+  assert.match(dirty.gaps.join(' '), /知识仓有未提交改动。先核对暂存区、工作树和未跟踪文件。若普通 Git 状态干净，请核对 K 的文本行尾和仓库局部配置。/);
   git('add', '--', 'scratch.txt');
   git('commit', '-qm', 'concurrent change');
   run(['prepare', task.task], undefined, 4);

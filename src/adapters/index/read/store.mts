@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
 import { comparisonRefs, unversionedRef } from '../../../knowledge/projection/formal-identity.mjs';
 import { canonical, digest } from '../../../shared/values.mjs';
 import type { EdgeV2, FetchedV2, ItemsV2, MemberV2, RequestV2, RuleV2, Slice } from '../../../ports/reading.mjs';
@@ -13,11 +13,13 @@ type Match = { id: string; data: string; accesses: string; limited: number };
 const inaccessible = '部分内容无法在本次可读范围内核实';
 const searchLimit = '搜索命中仅供定向取证';
 const defaultSize = 25;
+const load = createRequire(import.meta.url);
 
 const order = (left: string, right: string) => Buffer.compare(Buffer.from(left), Buffer.from(right));
 function parse<T>(data: string) { return JSON.parse(data) as T; }
 
 export function openIndex(path: string, visibility: Visibility) {
+  const { DatabaseSync } = load('node:sqlite') as typeof import('node:sqlite');
   const db = new DatabaseSync(path, { readOnly: true, allowExtension: false });
   try {
     const metadata = info(db);
@@ -150,16 +152,16 @@ export function openIndex(path: string, visibility: Visibility) {
       const query = words.map(word => '"' + word + '"').join(' OR ');
       const filter = request.filters?.types;
       const size = request.pageSize ?? defaultSize;
-      const found = db.prepare(`SELECT ${memberColumns}, m.payload, m.accesses, s.rowid as ordinal
+      const found = db.prepare(`SELECT m.id
         FROM search_content s JOIN members m ON m.rowid = s.rowid
-        WHERE search_content MATCH ? AND s.rowid > ? ${permission}
+        WHERE search_content MATCH ? AND m.id > ? ${permission}
         ${filter ? 'AND m.type IN (SELECT value FROM json_each(?))' : ''}
-        ORDER BY s.rowid LIMIT ?`).all(query, Number(after || 0), ...(filter ? [canonical(filter)] : []), size + 1) as
-          (Entry & { ordinal: number })[];
+        ORDER BY m.id LIMIT ?`).all(query, after, ...(filter ? [canonical(filter)] : []), size + 1) as
+          { id: string }[];
       const rows = found.slice(0, size);
       return {
-        items: rows.map(row => ({ ...member(row), source: 'indexed_content' })),
-        next: found.length > size ? String(rows.at(-1)!.ordinal) : undefined, gaps: [searchLimit],
+        items: rows.map(row => ({ ...member(byId.get(row.id) as Entry), source: 'indexed_content' })),
+        next: found.length > size ? rows.at(-1)!.id : undefined, gaps: [searchLimit],
       };
     }
 

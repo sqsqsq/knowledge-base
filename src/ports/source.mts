@@ -60,6 +60,11 @@ export function selection(ports: { source?: LegacySource } | undefined, source: 
 
 export const maxBatchBytes = 4 * 1024 * 1024;
 export const maxBatchMembers = 32;
+export const maxParseBytes = 2 * 1024 * 1024;
+export const maxVerifiableBytes = 16 * 1024 * 1024;
+export const maxExcerptBytes = 256 * 1024;
+export const oversizedMember = '文件超过 2 MiB';
+export const unverifiableMember = '文件超过可核验的 16 MiB 上限';
 
 export function sourceSnapshot(source: { managed?: SourcePin; commit?: string; snapshot?: unknown;
     files?: Record<string, string | null> }) {

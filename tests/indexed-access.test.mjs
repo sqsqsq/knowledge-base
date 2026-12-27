@@ -80,8 +80,8 @@ function commit(message) {
 for (const row of [e, hidden, bind, save, open, application, decision, priority]) record(row);
 record(rule, 'kb/nested');
 const sha = commit('accepted knowledge');
-const cmd = (path, body, code, offline = false, args = []) => {
-  const env = { ...localEnv, KB_NODE_EXE: process.execPath, TEMP: base, TMP: base };
+const cmd = (path, body, code, offline = false, args = [], runtime = {}) => {
+  const env = { ...localEnv, KB_NODE_EXE: process.execPath, TEMP: base, TMP: base, ...runtime };
   if (offline) {
     for (const key of Object.keys(env)) if (/^path$/i.test(key) || key === 'KB_GIT_EXE') delete env[key];
     env.PATH = system32;
@@ -106,6 +106,47 @@ function use(active, snapshots = [active], permissions = {}, installation = acce
     snapshots: snapshots.map(item => ({ snapshot: item.snapshot, path: item.output, knownAt: item.knownAt })), ...permissions,
   }] }));
 }
+
+test('the installed read-only launcher loads SQLite only for a local index', t => {
+  const targets = join(access, 'kb.targets.json');
+  const reading = join(access, 'kb.reading.json');
+  t.after(() => {
+    rmSync(targets, { force: true });
+    rmSync(reading, { force: true });
+  });
+  const files = [bind, e].map(row => {
+    const path = 'kb/' + row.id + '.md';
+    return { path, sha256: createHash('sha256').update(readFileSync(join(k, path))).digest('hex') };
+  });
+  writeFileSync(targets, JSON.stringify({ format: 1, targets: [{ id: 'sealed-files', root: k,
+    snapshot: 'files-1', files }] }));
+
+  const withoutSqlite = (request, code) => cmd(readCmd, request, code, true, [], { NODE_OPTIONS: '--no-experimental-sqlite' });
+  const legacy = { v: 1, requestId: 'legacy-file', target: 'sealed-files' };
+  const list = withoutSqlite({ ...legacy, op: 'list' }, 0);
+  assert.equal(list.status, 'ok');
+  assert.equal(list.snapshot, 'files-1');
+  assert.ok(list.items.some(item => item.object === bind.id));
+  const openIndex = { providerV: 2, requestId: 'local-index', target, op: 'open', purpose: '核对开通条件' };
+  assert.equal(withoutSqlite(openIndex, 5).status, 'unsupported');
+
+  const sealed = build('cold-start');
+  use(sealed);
+  const contextRequest = { ...legacy, op: 'context', question: bind.name };
+  const context = withoutSqlite(contextRequest, 0);
+  assert.deepEqual(context, cmd(readCmd, contextRequest, 0, true));
+  assert.equal(context.snapshot, list.snapshot);
+  assert.ok(context.items.some(item => item.content?.includes(bind.name)));
+  const result = withoutSqlite(openIndex, 5);
+  assert.deepEqual(result, { providerV: 2, requestId: openIndex.requestId, target, op: 'open', status: 'unavailable',
+    snapshot: null, items: [], coverage: { scope: 'request', state: 'unknown' }, gaps: [] });
+  const prepare = withoutSqlite({ v: 'kb.consume/2', requestId: 'consume-index', target, op: 'prepare',
+    goal: '核对开通条件', scope: [], changes: [] }, 5);
+  assert.equal(prepare.status, 'unavailable');
+  assert.equal(prepare.snapshot, null);
+  assert.deepEqual(prepare.findings, []);
+  assert.equal(run('open', { purpose: openIndex.purpose }).snapshot, sealed.snapshot);
+});
 
 test('both installed roles carry an indexed investigation through input, artifact, and receipt', async t => {
   const source = join(base, '套件 K');
@@ -487,7 +528,7 @@ test('a separately sealed audience projection neither contains the unapproved pa
 });
 
 
-test('incremental sealed index is equivalent to a clean build and preserves authorized history', () => {
+test('incremental sealed index is equivalent to a clean build and preserves authorized history', async t => {
   const before = build('increment-before');
   const next = structuredClone(rule);
   next.claims[0].effect.outcome = '重新授权';
@@ -518,6 +559,36 @@ test('incremental sealed index is equivalent to a clean build and preserves auth
   const a = run('rulesFor', request);
   use(rebuilt, [before, rebuilt]);
   assert.deepEqual(run('rulesFor', request), a);
+  const search = { snapshot: rebuilt.snapshot, question: '授权 绑定 开通 支付卡', pageSize: 1 };
+  function readSearch(start, next) {
+    use(start);
+    let page = run('search', search);
+    const first = page;
+    const ids = page.items.map(item => item.id);
+    use(next);
+    while (page.nextCursor) {
+      page = run('search', { ...search, cursor: page.nextCursor });
+      ids.push(...page.items.map(item => item.id));
+    }
+    return { ids, first };
+  }
+  const stable = readSearch(rebuilt, rebuilt);
+  assert.ok(stable.ids.length > 3);
+  assert.equal(new Set(stable.ids).size, stable.ids.length);
+  assert.deepEqual(readSearch(incremental, rebuilt).ids, stable.ids);
+  assert.deepEqual(readSearch(rebuilt, incremental).ids, stable.ids);
+  const { readCursor } = await import(pathToFileURL(join(workspace, 'kit/access/read-cursor.mjs')).href);
+  const scope = run('open', { purpose: '核对原游标范围' }).items[0].readableScope;
+  const legacy = readCursor(Buffer.from(cursorKey, 'hex'), {
+    providerV: 2, requestId: 'search-query', target, op: 'search', ...search,
+  }, scope).write('1', []);
+  const retiredCursor = run('search', { ...search, cursor: legacy }, 4);
+  assert.equal(retiredCursor.status, 'version_mismatch');
+  assert.match(retiredCursor.gaps.join(' '), /第一页/);
+  use(incremental, [incremental], { withdrawn: [stable.ids[0]] });
+  assert.equal(run('search', { ...search, cursor: stable.first.nextCursor }, 4).status, 'version_mismatch');
+  assert.ok(!run('search', search).items.some(item => item.id === stable.ids[0]));
+  use(rebuilt, [before, rebuilt]);
   const query = { snapshot: rebuilt.snapshot, subject: rule.id, range: {}, pageSize: 1 };
   let page = run('history', query);
   const versions = [...page.items];
@@ -528,6 +599,95 @@ test('incremental sealed index is equivalent to a clean build and preserves auth
   assert.deepEqual(versions.map(item => item.member.revision), [sha, revision]);
   const old = run('open', { purpose: '对照已封存版', knownAt: before.knownAt });
   assert.equal(old.snapshot, before.snapshot);
+
+  const day = new Date(Date.parse(rebuilt.knownAt) + 86400000).toISOString().slice(0, 10);
+  const tomorrow = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
+  const earlyEntry = { ...before, knownAt: tomorrow + 'T01:00:00+08:00' };
+  const lateEntry = { ...rebuilt, knownAt: day + 'T17:00:00.500Z' };
+  const forBoth = [earlyEntry, lateEntry];
+  const prepare = { v: 'kb.consume/2', requestId: 'known-time-prep', target, op: 'prepare', goal: '申请开通',
+    scope: [], changes: [{ kind: '入口', item: bind.id, from: '普通开通', to: '验证授权' }] };
+  use(lateEntry, forBoth);
+  await t.test('same-day knowledge cutoffs select the same version in public V2 and consumption', () => {
+    for (const [knownAt, expected] of [
+      [day, null],
+      [day + 'T16:59:59.999Z', null],
+      [day + 'T17:00:00Z', before.snapshot],
+      [tomorrow + 'T01:00:00.250+08:00', before.snapshot],
+      [day + 'T17:00:00.500Z', rebuilt.snapshot],
+      [tomorrow, rebuilt.snapshot],
+    ]) {
+      const code = expected ? 0 : 4;
+      assert.equal(run('open', { purpose: '知识截止', knownAt }, code).snapshot, expected);
+      assert.equal(cmd(readCmd, { ...prepare, knownAt }, code, true).snapshot, expected);
+    }
+    use(lateEntry, forBoth, {}, workspace);
+    assert.equal(cmd(join(workspace, 'kb.cmd'), { ...prepare, knownAt: earlyEntry.knownAt }, 0, true,
+      ['ask', '--request-file', '-', '--json']).snapshot, before.snapshot);
+    for (const knownAt of [day + 'T17:00:00', '2026-02-29T12:00:00+08:00', day + 'T17:00:00+25:00']) {
+      assert.match(run('open', { purpose: '格式验证', knownAt }, 2).gaps.join(' '), /knownAt/);
+      assert.match(cmd(readCmd, { ...prepare, knownAt }, 2, true).gaps.join(' '), /knownAt/);
+    }
+    assert.equal(run('open', { purpose: '指定相容版本', requestedSnapshot: before.snapshot, knownAt: lateEntry.knownAt }).snapshot,
+      before.snapshot);
+    assert.equal(run('open', { purpose: '拒绝晚于截止的版本', requestedSnapshot: rebuilt.snapshot,
+      knownAt: earlyEntry.knownAt }, 4).status, 'version_mismatch');
+  });
+  await t.test('earliest retained timestamp compares the instant rather than its calendar spelling', () => {
+    assert.equal(run('open', { purpose: '保留首版' }).items[0].retained.from, earlyEntry.knownAt);
+  });
+  await t.test('history orders mixed zone representations and continues by the same instant and snapshot key', () => {
+    const query = { snapshot: rebuilt.snapshot, subject: rule.id, range: {} };
+    const snapshots = result => result.items.map(item => item.snapshot);
+    assert.deepEqual(snapshots(run('history', query)), [before.snapshot, rebuilt.snapshot]);
+    const paged = { ...query, pageSize: 1 };
+    const page = run('history', paged);
+    assert.deepEqual(snapshots(page), [before.snapshot]);
+    assert.ok(page.nextCursor);
+    const equivalent = { ...earlyEntry, knownAt: day + 'T17:00:00Z' };
+    use(lateEntry, [equivalent, lateEntry]);
+    const second = run('history', { ...paged, cursor: page.nextCursor });
+    assert.deepEqual(snapshots(second), [rebuilt.snapshot]);
+    assert.equal(second.nextCursor, undefined);
+    use(lateEntry, forBoth);
+    const middle = tomorrow + 'T01:00:00.250+08:00';
+    assert.deepEqual(snapshots(run('history', { ...query, range: { from: middle } })), [rebuilt.snapshot]);
+    assert.deepEqual(snapshots(run('history', { ...query, range: { until: middle } })), [before.snapshot]);
+    assert.deepEqual(snapshots(run('history', { ...query, range: { from: earlyEntry.knownAt, until: lateEntry.knownAt } })),
+      [before.snapshot]);
+    assert.deepEqual(snapshots(run('history', { ...query, range: { from: day, until: tomorrow } })),
+      [before.snapshot, rebuilt.snapshot]);
+    assert.match(run('history', { ...query, range: { from: day + 'T17:00:00' } }, 2).gaps.join(' '), /range\.from/);
+    assert.equal(run('history', { ...query, range: { from: earlyEntry.knownAt, until: equivalent.knownAt } }, 2).status,
+      'invalid_request');
+    const historyScope = run('open', { purpose: '历史游标所属授权' }).items[0].readableScope;
+    const oldCursor = readCursor(Buffer.from(cursorKey, 'hex'), { providerV: 2, requestId: 'history-query', target,
+      op: 'history', ...paged }, historyScope).write(lateEntry.knownAt + lateEntry.snapshot, []);
+    const retired = run('history', { ...paged, cursor: oldCursor }, 4);
+    assert.equal(retired.status, 'version_mismatch');
+    assert.match(retired.gaps.join(' '), /第一页/);
+
+    use(lateEntry, [earlyEntry, { ...lateEntry, knownAt: day + 'T17:00:00.000Z' }]);
+    const ties = [before.snapshot, rebuilt.snapshot].sort();
+    const tiedFirst = run('history', paged);
+    assert.deepEqual(snapshots(tiedFirst), ties.slice(0, 1));
+    assert.deepEqual(snapshots(run('history', { ...paged, cursor: tiedFirst.nextCursor })), ties.slice(1));
+    use(lateEntry, forBoth);
+  });
+  await t.test('consumption uses the original business date even when the knowledge timestamp crosses midnight', () => {
+    const atFirst = { ...prepare, knownAt: earlyEntry.knownAt, values: { risk: '高', state: '待受理', reusable: false } };
+    const approval = reply => reply.findings.filter(row => row.judgment?.use === open.id)
+      .flatMap(row => row.judgment.findings).find(row => row.rule.id === rule.id + '/authorization');
+    const active = cmd(readCmd, { ...atFirst, eventAt: '2026-01-01' }, 0, true);
+    assert.equal(active.snapshot, before.snapshot);
+    assert.equal(approval(active)?.state, 'hit');
+    assert.equal(approval(cmd(readCmd, { ...atFirst, eventAt: '2025-12-31' }, 0, true))?.state, 'excluded');
+    const invalid = cmd(readCmd, { ...atFirst, eventAt: '2026-01-01T03:00:00+08:00' }, 2, true);
+    assert.match(invalid.gaps.join(' '), /eventAt.*YYYY-MM-DD/);
+    assert.equal(run('open', { purpose: '兼容 UTC 时间字段', eventAt: '2025-12-31T19:00:00Z' }).snapshot, rebuilt.snapshot);
+    assert.match(run('open', { purpose: '提示业务日期', eventAt: '2026-01-01T03:00:00+08:00' }, 2).gaps.join(' '), /eventAt.*YYYY-MM-DD/);
+  });
+  use(rebuilt, [before, rebuilt]);
 
   const compare = { snapshot: rebuilt.snapshot, left: before.snapshot, right: rebuilt.snapshot, question: '授权怎样变化',
     inputs: { risk: '高', state: '待受理', event: rule.event, stage: rule.stage, time_basis: rule.time_basis,

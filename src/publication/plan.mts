@@ -24,7 +24,8 @@ export function inFlight(target: Target, state: State) {
 }
 
 export function signature(pages: Content[]) {
-  return digest(canonical(pages.map(page => [page.object, page.semantic]).sort()));
+  return digest(canonical(pages.map(page => page.coverageVersion === undefined ? [page.object, page.semantic] :
+    [page.object, page.semantic, page.coverageVersion]).sort()));
 }
 
 export function allowedObjects(target: Target) {
@@ -36,6 +37,8 @@ export function canonicalScope(target: Target, state: State) {
   const withdrawals = state.blocked?.filter(entry => typeof entry === 'string' || !entry.inherited);
   const scope: unknown[] = [target.allowed, target.together, target.migrations, state.withdrawn, state.floor, withdrawals];
   if (target.partition) scope.push(['partition', ...target.partition.map(({ object,path }) => [object,path]).sort()]);
+  if (target.readback?.projection) scope.push(['projection-readback']);
+  if (target.coverageGaps) scope.push(['coverage-gaps']);
   return digest(canonical(target.readback ? [...scope, ['readback', target.readback.commitment]] : scope));
 }
 
@@ -53,7 +56,10 @@ export function projection(target: Target, revision: string, records: RecordPage
   const commitment = target.readback?.commitment;
   return { ...release, pages: contents(release.manifest).map(page => {
     const input = stamps?.get(page.object);
-    return { ...page, ...(commitment ? { commitment } : {}), ...(input ? { input } : {}) };
+    const coverageVersion = target.coverageVersions && Object.hasOwn(target.coverageVersions, page.object)
+      ? target.coverageVersions[page.object] : undefined;
+    return { ...page, ...(commitment ? { commitment } : {}), ...(input ? { input } : {}),
+      ...(coverageVersion === undefined ? {} : { coverageVersion }) };
   }) };
 }
 
@@ -75,6 +81,8 @@ export function plan(target: Target, revision: string, records: RecordPage[], st
   const diff = [...objects].filter(id => previous.get(id)?.semantic !== fresh.get(id)?.semantic ||
     previous.get(id)?.commitment !== fresh.get(id)?.commitment ||
     old.get(id)?.semantic !== fresh.get(id)?.semantic || old.get(id)?.commitment !== fresh.get(id)?.commitment ||
+    previous.get(id)?.coverageVersion !== fresh.get(id)?.coverageVersion ||
+    old.get(id)?.coverageVersion !== fresh.get(id)?.coverageVersion ||
     previous.get(id)?.includes.some(key => !!state.floor[key] && (previous.get(id)?.version !== revision ||
       blocked(state, state.active!.snapshot, key))));
   const links = new Map<string, Set<string>>();

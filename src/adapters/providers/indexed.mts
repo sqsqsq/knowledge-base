@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { readFailure, validRead } from '../../access/reading.mjs';
 import { readCursor, sealScope } from '../../access/read-cursor.mjs';
 import { authorizedScopeGap, readOps, type ReadOp, type ReadStatus, type RequestV2, type SendV2 } from '../../ports/reading.mjs';
+import { compareKnownAt } from '../../shared/reading-time.mjs';
 import { openIndex, type Slice, type Visibility } from '../index/read/store.mjs';
 import { diff, history, impact } from './history.mjs';
 
@@ -110,7 +111,7 @@ export function installationV2(root: string): SendV2 {
       const at = request.op === 'open' && request.knownAt ? Date.parse(request.knownAt) : undefined;
       const current = at === undefined ? target.current : target.snapshots
         .filter(item => Date.parse(item.knownAt) <= at)
-        .sort((a, b) => Date.parse(b.knownAt) - Date.parse(a.knownAt))[0]?.snapshot;
+        .sort((a, b) => compareKnownAt(b, a))[0]?.snapshot;
       const selected = request.op === 'open' ? request.requestedSnapshot ?? current : request.snapshot;
       const entry = target.snapshots.find(item => item.snapshot === selected);
       if (!entry) return failure('version_mismatch');
@@ -122,10 +123,16 @@ export function installationV2(root: string): SendV2 {
         const pager = readCursor(key, request, scope);
         const position = pager.read('cursor' in request ? request.cursor : undefined);
         if (!position) return failure('version_mismatch');
-        const { after, gaps: priorGaps } = position;
+        const { after: positionKey, gaps: priorGaps } = position;
+        const searchPrefix = 'member/1:';
+        if (request.op === 'search' && positionKey && !positionKey.startsWith(searchPrefix)) {
+          return failure('version_mismatch');
+        }
+        const after = request.op === 'search' && positionKey ? positionKey.slice(searchPrefix.length) : positionKey;
         const finish = (slice: Slice<unknown>) => {
           const gaps = [...new Set([...priorGaps, ...slice.gaps])];
-          return result(request, index, { ...slice, gaps }, slice.next ? pager.write(slice.next, gaps) : undefined);
+          const next = slice.next && (request.op === 'search' ? searchPrefix + slice.next : slice.next);
+          return result(request, index, { ...slice, gaps }, next ? pager.write(next, gaps) : undefined);
         };
         if (request.op === 'open') {
           if (at !== undefined && at < Date.parse(entry.knownAt)) {
@@ -134,7 +141,7 @@ export function installationV2(root: string): SendV2 {
           const capabilities: ReadOp[] = [...readOps];
           return result(request, index, { items: [{
             semanticVersion: index.metadata.semanticVersion, capabilities,
-            readableScope: scope, retained: { from: target.snapshots.map(item => item.knownAt).sort()[0] },
+            readableScope: scope, retained: { from: [...target.snapshots].sort(compareKnownAt)[0]?.knownAt },
           }], gaps: [] });
         }
         if (request.op === 'history') {
@@ -144,6 +151,7 @@ export function installationV2(root: string): SendV2 {
             if (!version || sameLine(index, version)) return version;
             version.close();
           }, after);
+          if (out.stale) return failure('version_mismatch');
           return finish(out);
         }
         if (request.op === 'diff' || request.op === 'impact') {

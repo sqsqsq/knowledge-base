@@ -2,9 +2,9 @@
 
 [架构总览](README.md) · [开发仓和发行件](delivery.md) · [实施次序](migration.md)
 
-## 目标源码树
+## 当前源码导航
 
-保持一个 TypeScript 工程和锁文件。下图兼有已归位职责和剩余拆分目标，[逐文件迁移](#逐文件迁移)和[实际角色闭包](#怎样证明拆分完成)说明当前入口。两个运行角色从各自实际的编译根计算闭包。
+0.2.0 的两个运行角色从各自的编译根计算闭包。下图列主要源码职责，实际装配跟[公开契约](contracts.md#新版逻辑契约)。[逐文件迁移](#逐文件迁移)保留 v3.0 到 P0–P7 的入口对照。
 
 ```text
 src/
@@ -14,19 +14,22 @@ src/
 │  ├─ workspace.mts               生产与读取的受管装配、旧调用转换
 │  ├─ access.mts                  只读装配、版本协商、协议分派
 │  ├─ index.mts                   共用正式投影入口
-│  └─ index-build.mts             工作区受管建库门面
+│  ├─ index-build.mts             工作区受管建库门面
+│  ├─ conventions.mts、convention-*.mts  有限识别、提议、协作与安装
+│  └─ managed-workspace.mts、source-coverage.mts  任务加载、接纳检查与影响
 ├─ app/
-│  ├─ production/                 启动与登记、清点、调查、审查、准备、迁移
-│  └─ consumption/                目标与范围、调查、实物核对、接手
+│  ├─ production/                 登记、清点、任务、来源覆盖、准备和迁移
+│  └─ consumption/                用途调查、实物核对、交付追踪和接收
 ├─ investigation/
-│  ├─ advance.mts                 根据已核输入计算变化、判断与下一动作
-│  ├─ dependencies.mts            判断依赖、集合和失效传播
-│  └─ progress.mts                重放、尝试、问题合并与回执解释
+│  ├─ advance.mts                 共用推进、依赖失效和回执
+│  ├─ item.mts                    原生产工作项接缝
+│  └─ incremental.mts             原增量接缝
 ├─ knowledge/
 │  ├─ model/                      身份、字段、关系、条款、证据、受管语义
 │  ├─ judgment/                   条件、相容性、效力、差异、用途
 │  ├─ reconstruction/             从事实形成候选、覆盖、合并
-│  └─ projection/                 规范化内容、阅读单元、关系及反查资料
+│  ├─ projection/                 规范化内容、阅读单元、关系及反查资料
+│  └─ conventions/、convention-collaboration/  识别、范围比较、组合及独立对照
 ├─ access/                        固定视图、定向取证、批读、完整性及历史
 ├─ publication/                   投影计划、依赖组、意图、回执、切换、撤回
 ├─ ports/                         来源、事实、映射、指引、投影、发布、读取、套件
@@ -61,9 +64,21 @@ rules/                            原题目登记、纯计算、选题和建模�
 
 `app/production` 与 `app/consumption` 是平级调用方。在工作区执行查询时，公开装配复用消费应用。不要从只读入口导入工作区再用运行参数禁用写入。按角色静态组合并校验交付闭包。
 
+v3.2 的编写沿生产、领域计算与任务存储完成。候选试读装配由 W 的公开门面连接生产组合和受限消费。消费仍只持有读端口。正式发布资格留在正式装配。[编写落点](../v32/authoring.md#批量和增量编译) · [试读模块边界](../v32/try-read.md#投影和读取边界)
+
+## 新版调用链
+
+| 入口 | 实际职责与后继 |
+|---|---|
+| `cli/kb.mts` → `api/workspace.mts` | `app/production/scan.mts`、`survey.mts` 和 `tasks.mts` 处理固定来源、独立范围、原文级工作项、评审与接续。局部事实校验在 `knowledge/reconstruction/local-observations.mts` |
+| `api/convention-workspace.mts`、`api/convention-collaboration.mts`、`api/convention-installation.mts` | 以已核工作项准备本地提议，经原受管端口核正式前版、求实际组合、独立复验并读回启用 R。安装绑定由 `api/managed-workspace.mts` 带进生产任务 |
+| `api/source-coverage.mts`、`app/production/coverage*.mts` | 独立核对来源与候选、正式 K。覆盖检查和技术资格随准备键复查，后由原评审方实际合入。授权域内从既有回执做影响回放 |
+| `api/workspace.mts` 的发布入口 → `publication/lifecycle.mts` | 受管发布按候选 M 投影并实际读回，内容对账在 `publication/projection-readback.mts`。普通读者只经授权绑定已启用 M |
+| `api/access.mts` → `app/consumption` | 在已装配的本机或企业读端取得关系、条款、来源限制及证据。消费的 `handoff-trace.mts` 使用原套件持有的实际文件，复用实物核对。只读根不引入生产接口或 W |
+
 ## 逐文件迁移
 
-以下均相对 `src/`。表内并列的文件共享同一处理理由，拆分时按对外行为逐次迁入。保留当前行为的入口不等于保留错误语义。标记“分拆”的文件必须逐步移除旧位置的重复实现。
+以下是 v3.0 到 P0–P7 的历史路径和迁移对照，均相对 `src/`。表内并列的文件共享同一处理理由，拆分时按对外行为逐次迁入。保留当前行为的入口不等于保留错误语义。标记“分拆”的文件必须逐步移除旧位置的重复实现。
 
 | 当前文件 | 目标归属与处理 | 对应验收 |
 |---|---|---|

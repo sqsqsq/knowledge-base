@@ -1,5 +1,5 @@
 import type { Manifest, Page, Piece, Platform } from '../ports/legacy-reading.mjs';
-import type { PublicationReadback } from '../ports/publication.mjs';
+import type { PublicationCoverageGap, PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
 import type { RecordPage } from '../knowledge/records.mjs';
 
 export type Content = Page & {
@@ -8,6 +8,7 @@ export type Content = Page & {
   semantic: string;
   group?: string;
   commitment?: PublicationReadback['commitment'];
+  coverageVersion?: string;
   input?: FormalStamp;
 };
 export type PublicationPartition = { object: string; path: string }[];
@@ -59,6 +60,7 @@ export type Observation = {
   exactProof?: string;
   searchProof?: string;
   projectionSnapshot?: string;
+  projectionDigest?: string;
 };
 export type Candidate = {
   id: string;
@@ -109,9 +111,14 @@ export type Target = {
   // Legacy v1 installations continue using fetch. New bindings may authorize the read side separately.
   authorizeRead?: (request: Omit<Request, 'action'> & { action: 'read' }) => boolean;
   readback?: PublicationReadback;
+  // Read disclosed coverage from the original managed receipts at this exact K
+  // revision and for this audience. The source workspaces need not be online.
+  coverageGaps?: (request: ReadbackRequest & { view: Manifest }) => readonly PublicationCoverageGap[];
+  coverageVersions?: Readonly<Record<string, string>>;
   // Trusted producer stages an immutable exact view under the supplied key. Readers only bind through the ledger.
   prepareReadback?: (draft: {
     view: Manifest; candidate: string; baseline: string | null; group: string; withdrawn: string[];
+    coverageGaps?: readonly PublicationCoverageGap[];
   }) => void;
   allowRetry?: (batch: string) => boolean;
   // Observes the original action. Only an explicit failed result authorizes nothing on its own.

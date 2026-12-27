@@ -2,6 +2,10 @@
 
 [总览](README.md) · [模块](modules.md) · [交付](delivery.md)
 
+本文登记 0.2.0 及既有兼容入口。v3.2 的新增装配以[工作区编写](../v32/authoring.md#调用与反馈)、[候选试读](../v32/try-read.md#首版接口与回执)和[自然实物](consume-port.md#自然实物的独立核验)为准。实现后在实际能力声明和包的类型入口核可用性。公共正式读取保留原协议。
+
+0.4.0 的[作者复核接口](../v33/use-check.md#作者复核接口)由公布 `useCheckV: 1` 的工作区 CLI 和 SDK 装配提供。受管独立读者仍用原试读协议，专业套件仍用正式读取与交接端口。
+
 ## 先区分现行与目标
 
 下表记录通用包的公开入口及兼容行为。受管替换件和文件演练可以在本机复验，真实企业身份、部署和上线按[现场证据](acceptance.md#当前可复验的范围)各自确认。软件版本、API 版本、数据格式和传输协议分别识别。发行元数据的 `targetFormat: 1` 描述旧 `kb.targets.json`，本机定向读取另由 `kb.reading.json` 的 `format: 2` 装配。
@@ -21,6 +25,19 @@
 公开 API 的类型声明随包交付。以[命令表](../development.md#今天可以执行)和[发布件核对](../development.md#4.4-发行、迁移和持续执行)确认实际部署组合。旧响应的退出码继续适用。0 可表示 ok、partial 或 no_match，2 为无效参数，3 为拒绝，4 为版本或输入失效，5 为不可用或不支持。外层应核对响应状态、覆盖和缺口。
 
 装配时由受管安装选择角色，协商能力版本、数据格式、读写范围、支持操作、语义版本、必要的授权机制和降级范围。没有声明就按实际可证的最窄能力使用。进程内可使用受控函数，跨进程只传可验证的数据、标识和实际回执。不能要求企业远端执行任意回调、接收数据库连接或从普通调用方接受身份与批准。
+
+## 新版逻辑契约
+
+0.2.0 在原入口上增添下列能力。模块路径从解压后的工作区或只读安装根起算，接口声明随包交付。先核实际装配、各自的协议版本与权限。工作区 `apiVersion: 1`、`workspaceFormat: 1`、`migration: single-writer/1` 继续使用，`providerV: 2`、`kb.consume/2`、`kb.projection/1` 和旧 v1 口径各自不变。软件版本只能识别发行组合。
+
+| 接缝 | 输入输出与兼容定义 |
+|---|---|
+| 生产清点、评审与来源 | [有界读取与评审](production-runtime.md#试点入口的有界处理) · [局部观察与旧 facts](production-ports.md#局部观察和原文调查) |
+| 规则和协作 | 工作区的 `kit/api/conventions.mjs`、`convention-workspace.mjs`、`convention-collaboration.mjs`。[实参、结果及错误](technical-conventions.md#从本地提议到受管协作) |
+| 企业受管安装和工作区 | 工作区的 `kit/api/convention-installation.mjs` 和 `managed-workspace.mjs`。[安装、原任务及复验](convention-installation.md) |
+| 来源覆盖和影响 | 工作区的 `kit/api/source-coverage.mjs`。[独立对照、准备回执及影响复算](source-coverage.md) |
+| M 与精确读端 | [现行 QueryProjection 及读回](enterprise-reading.md#图后端的第一条接入路径) · [新版覆盖、启用与撤回](enterprise-reading.md#覆盖与启用的联合契约) · [续查](reading-port.md#同版索引切换与续查) |
+| 原套件 | 只读包和工作区共用 `kit/api/access.mjs`。[装配、版本、实物和退出码](consume-port.md) · [公开复验及现场边界](v31-acceptance.md#可调用入口与待验范围) |
 
 ## 八类企业扩展
 

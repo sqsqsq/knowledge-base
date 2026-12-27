@@ -26,6 +26,7 @@ export type Findings = {
   rules: VisibleRule[];
   evidence: Map<string, FetchedV2 & { projection: 'evidence' }>;
   queries: Query[];
+  relationLimits: { roots: string[]; relation: string; direction: 'in' | 'out' }[];
   gaps: string[];
   restricted: boolean;
   limits: Set<string>;
@@ -126,11 +127,13 @@ export function readFindings(q: ConsumeRequestV2, read: ReadV2, response: Consum
   remember(roots);
 
   const edges = new Map<string, EdgeV2>();
+  const relationLimits: Findings['relationLimits'] = [];
   const scopes = new Map<string, Scope>();
   const related = (roots: string[], relation: string, direction: 'in' | 'out') =>
     batches(unique(roots)).flatMap(roots => {
       const result = collect('neighbors', { roots, relation, direction }, row => row.ref + '/' + row.from + '/' + row.to,
         fingerprint);
+      if (result.coverage !== 'complete') relationLimits.push({ roots, relation, direction });
       for (const row of result.items) edges.set(canonical(row), row);
       return result.items;
     });
@@ -278,5 +281,5 @@ export function readFindings(q: ConsumeRequestV2, read: ReadV2, response: Consum
   if (!roots.length) gaps.add('没有取得已核的调查起点');
   return { snapshot, auth: baseline.readableScope, semantics: baseline.semanticVersion, roots,
     scopes: visibleScopes, materials,
-    rules, evidence, queries, limits, restricted, gaps: [...gaps] };
+    rules, evidence, queries, relationLimits, limits, restricted, gaps: [...gaps] };
 }

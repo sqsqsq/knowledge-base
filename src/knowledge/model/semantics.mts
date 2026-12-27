@@ -1,6 +1,6 @@
 import { canonical } from '../../shared/values.mjs';
 
-export type Effect = { state: string; returns: string; sends: string[] };
+export type Effect = { state?: string; returns?: string; sends?: string[]; [slot: string]: unknown };
 export type Limit = { id: string; text: string; affects: string[]; evidence: string[] };
 
 export type Scalar = string | number | boolean;
@@ -19,6 +19,12 @@ export type Approval = Window & { authority: string | null; scope: string; claim
   uses?: string[]; slots?: string[]; when?: Predicate; evidence?: string[] };
 
 export const unique = (values: string[]) => [...new Set(values)].sort();
+export const sortScalars = <T extends Scalar>(values: T[]) => values.sort((left, right) => {
+  const a = String(left);
+  const b = String(right);
+  if (a !== b) return a < b ? -1 : 1;
+  return typeof left < typeof right ? -1 : typeof left > typeof right ? 1 : 0;
+});
 export const scalar = (value: unknown): value is Scalar =>
   typeof value === 'string' && !!value.trim() || typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value);
 export const object = (value: unknown): value is Record<string, unknown> =>

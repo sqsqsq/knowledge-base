@@ -156,6 +156,27 @@ test('a professional host verifies actual files and keeps learning out of the ta
   assert.equal(draft.status, 'drafted', JSON.stringify(draft.input?.check));
   assert.equal(modelCalls, 1);
   assert.equal(draft.input.check.observed.where, modelPayload);
+  await t.test('the original suite traces the first missing authorized action across saved bytes', async () => {
+    const task = 'delivery-trace';
+    policy = { ...fields, handoffHistory: ['input', 'artifact', 'delivery'] };
+    try {
+      const authored = await host.draft(task, modelPayload, () => put('trace-draft.json', fixture(original, claims)));
+      assert.equal(authored.status, 'drafted');
+      assert.equal(host.submit(task, authored.draft).check.usable, true);
+      assert.equal(host.deliver(task, authored.draft, 'trace-delivery.json').status, 'delivered');
+      // A receiver retains the return and drops the independently approved request slot.
+      const truncated = structuredClone(claims);
+      truncated[0].results = truncated[0].results.filter(row => row.slot !== 'request');
+      const received = host.receive(task, put('trace-received.json', fixture(original, truncated)));
+      assert.deepEqual(received.check.handoff.stages.map(stage => [stage.stage, stage.state]),
+        [['input', 'verified'], ['artifact', 'verified'], ['delivery', 'verified'], ['receive', 'difference']]);
+      assert.ok(received.check.handoff.firstDifferences.some(item => item.stage === 'receive' && item.where.endsWith('/request')));
+      assert.ok(received.check.reopen.some(item => item.where.endsWith('/request')));
+      assert.equal(received.check.usable, false);
+    } finally {
+      policy = { ...fields };
+    }
+  });
   const filtered = put('filtered.json', fixture(original, claims.slice(0, 1)));
   const droppedInput = await host.draft('design', filtered, () => assert.fail('must not send the incomplete input'));
   assert.ok(droppedInput.input.check.lost.some(item => item.where.includes(receiptRule.id)));
@@ -181,6 +202,104 @@ test('a professional host verifies actual files and keeps learning out of the ta
   const pending = { id: 'timing', topic: '签收窗口是否延长', disposition: 'pending', scope: self,
     clauses: [claims[1].ref], basis: original.revision + '/' + receipt, version: original.revision,
     reason: '等待专业负责人决定', unresolved: ['签收期限'], options: ['保留', '延长'], owner: '软件设计', affects: ['签收'] };
+  await t.test('actually repaired items, scope and changes retain their first difference without reopening', async () => {
+    const task = 'delivery-recovered';
+    policy = { ...fields, handoffHistory: ['input', 'artifact', 'delivery'] };
+    try {
+      const starting = await host.draft(task, modelPayload, () => put('recover-first.json', fixture(original, claims)));
+      assert.equal(starting.status, 'drafted');
+      const amendedScope = scopes.map(row => row.use === desk ? { ...row, owner: '当前窗口负责人' } : row);
+      const additional = { kind: '补充', item: '签收责任', from: '旧登记', to: '复核登记' };
+      const revised = { ...changes[0], to: '试点新增' };
+      const amended = { scope: amendedScope, changes: [revised, ...changes.slice(1), additional], items: [pending] };
+      policy = { ...policy, ...amended };
+      assert.equal(host.prepare(task).status, 'ok');
+      const corrected = put('recover-final.json', fixture(original, claims, amended));
+      assert.equal(host.submit(task, corrected).check.usable, true);
+      const delivery = host.deliver(task, corrected, 'recover-delivered.json');
+      assert.equal(delivery.status, 'delivered');
+      const complete = host.receive(task, delivery.location);
+      assert.equal(complete.check.usable, true, JSON.stringify(complete.check.handoff.firstDifferences));
+      assert.equal(complete.status, 'ok');
+      for (const where of [pending.id, desk, additional.item, revised.item]) {
+        assert.ok(complete.check.handoff.firstDifferences.some(item =>
+          item.stage === 'input' && item.where === where && item.recovered));
+        assert.ok(!complete.check.reopen.some(item => item.where === where));
+      }
+      const stale = host.receive(task, put('recover-old-change.json', fixture(original, claims, {
+        ...amended, changes: [...changes, additional],
+      })));
+      assert.equal(stale.check.usable, false);
+      assert.ok(stale.check.handoff.firstDifferences.some(item =>
+        item.stage === 'input' && item.where === revised.item && !item.recovered));
+      assert.ok(stale.check.extra.some(item => item.where === revised.item));
+      assert.ok(stale.check.reopen.some(item => item.where === revised.item));
+      const missing = host.receive(task, put('recover-missing.json', fixture(original, claims, { ...amended, items: [] })));
+      assert.equal(missing.check.usable, false);
+      assert.ok(missing.check.handoff.firstDifferences.some(item =>
+        item.stage === 'input' && item.where === pending.id && !item.recovered));
+      assert.ok(missing.check.reopen.some(item => item.where === pending.id));
+      activate(original, { withdrawn: [receipt], principal: { tenant: 'test', reader: 'restricted-receiver' } });
+      policy = { ...policy, reader: 'restricted-receiver' };
+      const restricted = host.receive(task, delivery.location);
+      assert.equal(restricted.check.usable, false);
+      assert.ok(!restricted.check.handoff.firstDifferences.some(item => item.where === pending.id && item.recovered));
+    } finally {
+      activate(original);
+      policy = { ...fields };
+    }
+  });
+  for (const [transition, next] of [
+    ['withdrawn', []],
+    ['renamed', [{ ...changes[0], item: '试点柜入口' }]],
+  ]) await t.test('the received copy closes a ' + transition + ' change only after verification', async () => {
+    const task = 'delivery-' + transition;
+    const unaffected = { kind: '补充', item: '签收责任', from: '旧登记', to: '复核登记' };
+    const startingChanges = [...changes, unaffected];
+    const currentChanges = [...next, unaffected];
+    policy = { ...fields, changes: startingChanges, handoffHistory: ['input', 'artifact', 'delivery'] };
+    try {
+      const input = put(task + '-input.json', fixture(original, claims, { changes: startingChanges }));
+      const draft = await host.draft(task, input, () => put(task + '-first.json', fixture(original, claims, { changes: startingChanges })));
+      assert.equal(draft.status, 'drafted');
+      policy = { ...policy, changes: currentChanges };
+      assert.equal(host.prepare(task).status, 'ok');
+      const corrected = put(task + '-corrected.json', fixture(original, claims, { changes: currentChanges }));
+      assert.equal(host.submit(task, corrected).check.usable, true);
+      const delivered = host.deliver(task, corrected, task + '-delivered.json');
+      assert.equal(delivered.status, 'delivered');
+      const old = changes[0].item;
+      const first = answer => answer.check.handoff.firstDifferences.find(item => item.stage === 'input' && item.where === old);
+
+      const complete = host.receive(task, delivered.location);
+      assert.equal(first(complete)?.recovered, true, JSON.stringify(complete.check.handoff.firstDifferences));
+      assert.equal(complete.check.usable, true);
+      assert.equal(complete.status, 'ok');
+      assert.ok(!complete.check.reopen.some(item => item.where === old));
+
+      const stalePath = put(task + '-stale.json', fixture(original, claims, { changes: [...currentChanges, changes[0]] }));
+      const stale = host.receive(task, stalePath);
+      assert.equal(first(stale)?.recovered, false);
+      assert.equal(stale.check.usable, false);
+      assert.ok(stale.check.extra.some(item => item.where === old));
+
+      const unverifiedPath = task + '-unverified.json';
+      writeFileSync(join(suiteHome, unverifiedPath), '\uFEFF' + readFileSync(join(suiteHome, delivered.location), 'utf8'));
+      const unverified = host.receive(task, unverifiedPath);
+      assert.equal(unverified.check.handoff.stages.at(-1).state, 'unobserved');
+      assert.equal(first(unverified)?.recovered, false);
+      assert.equal(unverified.check.usable, false);
+
+      activate(original, { withdrawn: [receipt], principal: { tenant: 'test', reader: 'restricted-receiver' } });
+      policy = { ...policy, reader: 'restricted-receiver' };
+      const restricted = host.receive(task, delivered.location);
+      assert.equal(first(restricted)?.recovered, false);
+      assert.equal(restricted.check.usable, false);
+    } finally {
+      activate(original);
+      policy = { ...fields };
+    }
+  });
   policy.items = [pending];
   host.prepare('design');
   const unchangedIssue = put('with-pending.json', fixture(original, claims, { items: [pending] }));

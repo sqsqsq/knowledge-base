@@ -16,3 +16,49 @@ export function canonical(value: unknown): string {
     return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
   });
 }
+
+// Hash the same canonical JSON without joining a task's scan arrays into one string.
+export function canonicalDigest(value: unknown) {
+  const hash = createHash('sha256');
+  let buffer = '';
+  function write(text: string) {
+    buffer += text;
+    if (buffer.length >= 64 * 1024) {
+      hash.update(buffer);
+      buffer = '';
+    }
+  }
+  function* values(item: unknown[] | Record<string, unknown>) {
+    if (Array.isArray(item)) {
+      for (const entry of item) yield { value: entry ?? null };
+    } else {
+      const keys = Object.keys(Object.fromEntries(Object.keys(item).sort().map(key => [key, true])));
+      for (const key of keys) if (item[key] !== undefined) yield { key, value: item[key] };
+    }
+  }
+  const stack: { values: ReturnType<typeof values>; end: string; first: boolean }[] = [];
+  let item = value;
+  for (;;) {
+    if (item && typeof item === 'object') {
+      const array = Array.isArray(item);
+      write(array ? '[' : '{');
+      stack.push({ values: values(item as Record<string, unknown>), end: array ? ']' : '}', first: true });
+    } else write(JSON.stringify(item));
+    let frame = stack.at(-1);
+    while (frame) {
+      const entry = frame.values.next();
+      if (!entry.done) {
+        if (!frame.first) write(',');
+        frame.first = false;
+        if (entry.value.key !== undefined) write(JSON.stringify(entry.value.key) + ':');
+        item = entry.value.value;
+        break;
+      }
+      write(frame.end);
+      stack.pop();
+      frame = stack.at(-1);
+    }
+    if (!frame) break;
+  }
+  return hash.update(buffer).digest('hex');
+}

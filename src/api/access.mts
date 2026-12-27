@@ -17,6 +17,8 @@ export { exitCodes } from '../transport/stdio.mjs';
 export type { QueryRequest, Send, Status, Request as ProviderRequest } from '../ports/legacy-reading.mjs';
 export type { Binding, Request as ConsumeRequest, Response as ConsumeResponse } from '../ports/legacy-consumption.mjs';
 export type { ConsumeRegistrationV2, ConsumeRequestV2, ConsumeResponseV2, InquiryPurpose, PointInputs, SuiteBinding } from '../app/consumption/contract.mjs';
+export type { Actual, ActualAttachment, AttachmentIdentity, BoundActual, NaturalCorrespondence, NaturalObservation,
+  NaturalReview, Stage, Use } from '../app/consumption/contract.mjs';
 export { readerV2 } from '../access/reading.mjs';
 export { enterpriseReading } from '../adapters/providers/enterprise.mjs';
 export { openProjectionFiles } from '../adapters/providers/projection-file.mjs';

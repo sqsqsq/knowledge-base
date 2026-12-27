@@ -1,6 +1,9 @@
+import type { AuthoringIdentity } from '../ports/authoring.mjs';
+
 export type Source = { id: string; kind: 'git' | 'directory' | 'managed'; root: string };
 export type Knowledge = { id: string; root: string; ref: string };
-export type Configuration = { format: 1; sources: Source[]; knowledge?: Knowledge };
+export type Configuration = { format: 1; sources: Source[]; knowledge?: Knowledge;
+  authoring?: { identity: AuthoringIdentity } | null };
 export type Registration = Configuration & { workspace: string };
 
 function object(value: unknown, keys: string[]): Record<string, unknown> {
@@ -31,7 +34,7 @@ function path(value: unknown) {
 }
 
 function configuration(value: unknown): Configuration {
-  const raw = object(value, ['format', 'sources', 'knowledge']);
+  const raw = object(value, ['format', 'sources', 'knowledge', 'authoring']);
   if (raw.format !== 1 || !Array.isArray(raw.sources)) throw new Error('Invalid format or sources');
   const sources: Source[] = raw.sources.map(value => {
     const { id, kind, root } = object(value, ['id', 'kind', 'root']);
@@ -45,11 +48,21 @@ function configuration(value: unknown): Configuration {
   if (new Set(sources.map(source => source.id)).size !== sources.length) {
     throw new Error('Duplicate source');
   }
-  if (raw.knowledge === undefined) return { format: 1, sources };
-  const { id, root, ref } = object(raw.knowledge, ['id', 'root', 'ref']);
-  const reference = text(ref);
-  if (!reference.startsWith('refs/')) throw new Error('Expected a full Git ref');
-  return { format: 1, sources, knowledge: { id: identifier(id), root: path(root), ref: reference } };
+  const result: Configuration = { format: 1, sources };
+  if (raw.knowledge !== undefined) {
+    const { id, root, ref } = object(raw.knowledge, ['id', 'root', 'ref']);
+    const reference = text(ref);
+    if (!reference.startsWith('refs/')) throw new Error('Expected a full Git ref');
+    result.knowledge = { id: identifier(id), root: path(root), ref: reference };
+  }
+  if (raw.authoring === null) result.authoring = null;
+  else if (raw.authoring !== undefined) {
+    const { identity } = object(raw.authoring, ['identity']);
+    const { strategy, namespace, period } = object(identity, ['strategy', 'namespace', 'period']);
+    if (strategy !== 'anchored-local/1' || !result.knowledge) throw new Error('Invalid authoring identity policy or missing K');
+    result.authoring = { identity: { strategy, namespace: identifier(namespace), period: identifier(period) } };
+  }
+  return result;
 }
 
 export function parseInput(input: string): Configuration {
@@ -57,7 +70,7 @@ export function parseInput(input: string): Configuration {
 }
 
 export function parseSaved(input: string): Registration {
-  const { workspace, ...mapping } = object(JSON.parse(input), ['format', 'sources', 'knowledge', 'workspace']);
+  const { workspace, ...mapping } = object(JSON.parse(input), ['format', 'sources', 'knowledge', 'authoring', 'workspace']);
   if (typeof workspace !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(workspace)) {
     throw new Error('Invalid workspace identity');
   }

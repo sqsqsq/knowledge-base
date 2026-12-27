@@ -355,7 +355,8 @@ test('P5W tracks an empty lookup, a new caller, and removal without confusing pa
   const joined = second.incremental.queries.find(query => query.uses === 'warehouseRef');
   assert.deepEqual(joined.before, []);
   assert.equal(joined.after.length, 1);
-  assert.equal(joined.complete, true);
+  assert.equal(joined.complete, false);
+  assert.deepEqual(joined.unresolved, ['读取/late.mjs']);
   assert.ok(second.incremental.work.some(item => item.reasons.includes('调用方变化')));
 
   git(uses, 'rm', '--', 'late.mjs');

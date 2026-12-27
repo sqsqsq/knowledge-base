@@ -57,17 +57,27 @@ export function parseBatch(inputs: Input[], facts?: Ports['facts']) {
     } else if (/\.py$/i.test(input.path)) pending.push(input);
     else selected.set(input.path, { ...prior, gap: '格式未支持，可按路径另查' });
   }
-  if (pending.length) {
-    let programs: Program[] = [];
+  function parsePython(batch: Input[]) {
+    let programs: Program[];
     try {
-      programs = python(pending.map(input => input.text));
-    } catch { /* Preserve independent parsers and mark the Python inputs. */ }
-    for (const [index, input] of pending.entries()) {
+      programs = python(batch.map(input => input.text));
+      if (programs.length !== batch.length) throw new Error('Incomplete Python batch');
+    } catch {
+      if (batch.length > 1) {
+        const middle = Math.floor(batch.length / 2);
+        parsePython(batch.slice(0, middle));
+        parsePython(batch.slice(middle));
+        return;
+      }
+      programs = [];
+    }
+    for (const [index, input] of batch.entries()) {
       const program = programs[index];
       const prior = selected.get(input.path);
       selected.set(input.path, program ? { ...prior, format: 'code', program } :
         { ...prior, gap: 'Python AST 未能解析，请核对运行环境' });
     }
   }
+  if (pending.length) parsePython(pending);
   return selected;
 }

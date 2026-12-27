@@ -7,10 +7,13 @@ const commands = new Map([
   ['init', { slots: 0, options: ['config-file', 'apply'] }],
   ['ask', { slots: 0, options: ['knowledge', 'ref', 'question-file', 'request-file', 'target'] }],
   ['build', { slots: 0, options: ['source', 'goal-file', 'previous', 'feedback-file'] }],
-  ['resume', { slots: 1, options: ['item', 'uses', 'independent'] }],
-  ['read', { slots: 1, options: ['item', 'source', 'path', 'lines', 'evidence', 'result', 'revision', 'independent'] }],
+  ['resume', { slots: 1, options: ['item', 'uses', 'independent', 'section', 'cursor', 'page-size', 'request-file'] }],
+  ['read', { slots: 1, options: ['item', 'source', 'path', 'lines', 'evidence', 'result', 'revision', 'independent', 'find',
+    'section', 'cursor', 'page-size'] }],
   ['submit', { slots: 1, options: ['item', 'file'] }],
-  ['review', { slots: 1, options: ['at', 'values-file'] }],
+  ['write', { slots: 1, options: ['request-file', 'recover', 'draft', 'item', 'event', 'target', 'summary', 'section', 'cursor', 'page-size', 'at'] }],
+  ['try-read', { slots: 1, options: ['request-file', 'check', 'section', 'cursor', 'page-size'] }],
+  ['review', { slots: 1, options: ['at', 'values-file', 'summary', 'section', 'cursor', 'page-size'] }],
   ['prepare', { slots: 1, options: [] }],
   ['judge', { slots: 1, options: ['file', 'item'] }],
   ['publish', { slots: 0, options: ['revision', 'target', 'item', 'preview'] }],
@@ -30,7 +33,7 @@ export function parseCommand(args: string[]) {
     workspace: { type: 'string' },
   };
   for (const name of spec.options) {
-    const flag = ['apply', 'preview', 'independent', 'stopped', 'rollback'].includes(name);
+    const flag = ['apply', 'preview', 'independent', 'stopped', 'rollback', 'summary', 'draft', 'check'].includes(name);
     const repeatable = (name === 'source' && command === 'build') ||
       (name === 'item' && (command === 'publish' || command === 'verify'));
     options[name] = { type: flag ? 'boolean' : 'string', multiple: repeatable };
@@ -58,10 +61,35 @@ export function parseCommand(args: string[]) {
   const ref = values.ref as string | undefined;
   if (command === 'ask' && (!file || requestFile && (requestFile !== '-' || values['question-file'] || knowledge || ref || values.target)
       || !!knowledge !== !!ref || knowledge && (values.workspace || values.target))) throw new Error('Invalid query target');
+  const useCheck = command === 'try-read' && values.check === true;
+  const useCheckPage = useCheck && typeof values.section === 'string' ? {
+    section: values.section, cursor: values.cursor as string | undefined,
+    pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']),
+  } : undefined;
+  if (command === 'try-read' && (!useCheck && (requestFile !== '-' || values.section) ||
+      useCheck && requestFile !== undefined && requestFile !== '-' ||
+      !useCheckPage && (values.cursor || values['page-size']) ||
+      useCheckPage && !/^\/items(?:\/(?:0|[1-9]\d{0,11}))?$/.test(useCheckPage.section))) {
+    throw new Error('Invalid trial request or author check');
+  }
+  const recover = values.recover as string | undefined;
+  const writeDraft = command === 'write' && values.draft === true ? { item: values.item as string | undefined,
+    event: values.event as string | undefined, target: values.target as string | undefined } : undefined;
+  const writeOutput = command === 'write' && ['summary', 'section', 'cursor', 'page-size', 'at'].some(name => seen.has(name)) ? {
+    summary: values.summary === true, section: values.section as string | undefined, cursor: values.cursor as string | undefined,
+    pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']), at: values.at as string | undefined,
+  } : undefined;
+  if (command === 'write') {
+    if (Number(!!requestFile) + Number(!!recover) + Number(!!writeDraft) !== 1 || requestFile && requestFile !== '-' ||
+        recover && !/^[\p{L}\p{N}_.-]+$/u.test(recover) || writeDraft && writeOutput ||
+        !writeDraft && (values.item || values.event || values.target)) {
+      throw new Error('Expected a write request, exact receipt or draft scope');
+    }
+  }
   if (['init', 'build', 'submit'].includes(command) && typeof file !== 'string') {
     throw new Error('Missing input file');
   }
-  if (['resume', 'read', 'submit', 'review', 'prepare'].includes(command) && !task) throw new Error('Missing task');
+  if (['resume', 'read', 'submit', 'write', 'try-read', 'review', 'prepare'].includes(command) && !task) throw new Error('Missing task');
   const sources = values.source as string[] | string | undefined;
   if (command === 'build' && !Array.isArray(sources)) throw new Error('Missing source');
   if (values['feedback-file'] && (!values.previous || values['feedback-file'] === '-')) throw new Error('Invalid feedback');
@@ -72,24 +100,37 @@ export function parseCommand(args: string[]) {
   const result = values.result as string | undefined;
   const revision = values.revision as string | undefined;
   const uses = values.uses as string | undefined;
+  const find = values.find as string | undefined;
   const independent = values.independent === true;
-  if (independent && command === 'resume' && (item || uses)) throw new Error('Independent reading must use the original scope');
+  if (command === 'resume' && requestFile && (requestFile !== '-' || !independent || item || uses ||
+      values.section || values.cursor || values['page-size'])) throw new Error('Invalid original material request');
+  if (command === 'resume' && (values.section || values.cursor || values['page-size']) &&
+      (typeof values.section !== 'string' || !(uses && values.section.startsWith('/query/') ||
+        independent && values.section.startsWith('/material/')))) {
+    throw new Error('A matching query or independent material section is required');
+  }
+  if (independent && command === 'resume' && uses) throw new Error('Independent reading must use the original scope');
   if (independent && command === 'read' && (!path || !sources)) throw new Error('Independent reading needs a source path');
   if (command === 'submit' && !item) throw new Error('Missing item');
   if (command === 'judge' && (!!task !== !!file || item && !task)) throw new Error('Invalid judgment');
   if (command === 'migrate' && (!values.from || !values['workspace-id'])) throw new Error('Missing workspace identity');
   if (command === 'read') {
-    const saved = result && revision && /^[1-9]\d*$/.test(revision) && Number.isSafeInteger(Number(revision))
-      && !item && !evidence && !sources && !path && !lines;
-    const fromEvidence = item && evidence && !sources && !path && !lines;
-    const fromSource = item && sources && path && !evidence;
-    if (!saved && (result || revision || !(fromEvidence || fromSource))) throw new Error('Invalid read');
+    if (values.section || values.cursor || values['page-size']) {
+      if (values.section !== '/next/evidence' || !item || independent || result || revision || evidence ||
+          sources || path || lines || find) throw new Error('Invalid read evidence page');
+    } else {
+      const saved = result && revision && /^[1-9]\d*$/.test(revision) && Number.isSafeInteger(Number(revision))
+        && !item && !evidence && !sources && !path && !lines;
+      const fromEvidence = item && evidence && !sources && !path && !lines;
+      const fromSource = item && sources && path && !evidence;
+      if (saved && find || !saved && (result || revision || !(fromEvidence || fromSource))) throw new Error('Invalid read');
+    }
   }
   return {
     command, workspace: values.workspace as string | undefined, task,
     file: typeof file === 'string' ? file : undefined, apply: values.apply === true,
     sources: Array.isArray(sources) ? [...new Set(sources)] : [],
-    source: typeof sources === 'string' ? sources : undefined, item, evidence, path, lines, result, uses, independent,
+    source: typeof sources === 'string' ? sources : undefined, item, evidence, path, lines, result, uses, find, independent,
     revision: command === 'read' && revision !== undefined ? Number(revision) : undefined, at: values.at as string | undefined,
     target: values.target as string | undefined, manifest: values.manifest as string | undefined,
     publishRevision: command === 'publish' || command === 'verify' ? revision : undefined,
@@ -100,6 +141,9 @@ export function parseCommand(args: string[]) {
       stopped: values.stopped === true, rollback: values.rollback === true,
     } : undefined,
     previous: values.previous as string | undefined, feedback: values['feedback-file'] as string | undefined,
-    requestFile, knowledge, ref,
+    review: command === 'review' || command === 'resume' && (uses || independent) || command === 'read' && values.section
+      ? { summary: values.summary === true, section: values.section as string | undefined,
+      cursor: values.cursor as string | undefined, pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']) } : undefined,
+    requestFile, useCheck, useCheckPage, recover, writeDraft, ...(writeOutput && { writeOutput }), knowledge, ref,
   };
 }

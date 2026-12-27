@@ -1,10 +1,11 @@
-import type { Effect, Limit } from '../model/semantics.mjs';
+import type { Effect, Limit, Scalar } from '../model/semantics.mjs';
 export type { Effect, Limit } from '../model/semantics.mjs';
 
-export type Values = Record<string, string | string[]>;
+export type Values = Record<string, Scalar | Scalar[]>;
 export type Branch = {
   id: string; exit: string; event?: string; state?: string[]; when: Values; effect: Effect;
-  replaces?: string; applies_to?: string | string[];
+  stage?: string; stageEvidence?: string[]; text?: string; revises?: string;
+  replaces?: string; replaceWhole?: true; applies_to?: string | string[];
   checkedUses?: string[];
   evidence: string[]; depends_on?: string[]; premises?: string[]; order?: string;
 };
@@ -22,7 +23,7 @@ export type Cell = {
   state?: string[]; event: string; when: Values; controls?: string;
   answer: 'unexplained' | 'unreachable'; why: string; evidence: string[];
 };
-export type Point = { state?: string; event: string; when: Record<string, string>; controls: string; use?: string };
+export type Point = { state?: string; event: string; when: Record<string, Scalar>; controls: string; use?: string; stage?: string };
 export type Answer = Point & {
   effect: Effect; branch: string; rule: string; evidence: string[];
 };

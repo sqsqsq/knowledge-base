@@ -17,6 +17,14 @@ const manuals = {
 
 const oversized = 'X'.repeat(2 * 1024 * 1024 + 1);
 const examples = {
+  availability: {
+    initial: { 'a.js': ['a', 'function forward() { return dispatch(); }'],
+      'b.md': ['b', '# 暂不可读的原文\n\n待核实的旧条件。'] },
+  },
+  linked: {
+    initial: { 'caller.js': ['caller', 'function forward() { return dispatch(); }'],
+      'feed.flow': ['feed', flow.replace('route pack', 'route dispatch')], 'note.md': manuals.initial['note.md'] },
+  },
   archive: {
     initial: { 'current.flow': ['A', flow] },
     updated: { 'archive.flow': ['A', flow], 'current.flow': ['B', flow.replace('call dispatch', 'call restore')] },
@@ -27,9 +35,9 @@ const examples = {
   },
   size: {
     initial: { 'grow.md': ['grow', 'brief'], 'shrink.md': ['shrink', oversized],
-      'large.md': ['large', oversized], 'normal.md': ['normal', '# 本地制度\n\n现行条款 1　登记凭据。'] },
+      'large.md': ['large', '# 冻结原文\n' + oversized], 'normal.md': ['normal', '# 本地制度\n\n现行条款 1　登记凭据。'] },
     updated: { 'grow.md': ['grow', oversized], 'shrink.md': ['shrink', 'brief'],
-      'large.md': ['large', oversized + 'X'], 'normal.md': ['normal', '# 本地制度\n\n现行条款 1　登记双份凭据。'] },
+      'large.md': ['large', '# 新版原文\n' + oversized], 'normal.md': ['normal', '# 本地制度\n\n现行条款 1　登记双份凭据。'] },
   },
 };
 
@@ -56,7 +64,8 @@ export function boundSource(profile, calls) {
     list({ pin, cursor }) {
       calls.push(['list', pin.revision, cursor]);
       if (profile.stopBetweenPages && cursor !== undefined) process.exit(79);
-      const members = Object.entries(catalog[pin.revision]).map(([path, dataset]) => describe(path, dataset));
+      const members = Object.entries(catalog[pin.revision]).filter(([path]) => path !== profile.unlistedPath)
+        .map(([path, dataset]) => describe(path, path === profile.changedPath ? [dataset[0], dataset[1] + 'changed'] : dataset));
       const index = Number(cursor ?? 0);
       return { ...coverage, pin: profile.wrongVersion ? { ...pin, revision: current } : pin,
         members: members.slice(index, index + 1), next: index + 1 < members.length ? String(index + 1) : undefined };
@@ -64,8 +73,9 @@ export function boundSource(profile, calls) {
     read({ pin, member: item }) {
       calls.push(['read', pin.revision, item.path]);
       const data = catalog[pin.revision][item.path];
-      if (!data || (profile.pathLocator ? item.path : data[0]) !== item.locator) return { status: 'denied' };
-      return { status: 'ok', pin, member: item, text: profile.wrongBytes ? data[1] + '替换' : data[1] };
+      if (!data || item.path === profile.deniedPath || (profile.pathLocator ? item.path : data[0]) !== item.locator) return { status: 'denied' };
+      if (item.path === profile.readFailure?.path) return { status: profile.readFailure.status };
+      return { status: 'ok', pin, member: item, text: profile.wrongBytes || item.path === profile.wrongBytesPath ? data[1] + '替换' : data[1] };
     },
     diff({ pin, previous, cursor }) {
       calls.push(['diff', previous.revision, pin.revision, cursor]);
@@ -101,6 +111,18 @@ export function boundSource(profile, calls) {
 
 export function framework(profile, calls) {
   return {
+    ...(profile.local ? { localObservations: {
+      observationV: 1, version: 'museum-local-1',
+      observe(input) {
+        if (!input.path.endsWith('.flow')) return;
+        calls.push(['local', input.snapshot, input.path]);
+        const [command, target] = input.text.split('\n')[0].split(' ');
+        return { observationV: 1, observations: [{
+          at: { source: input.source, path: input.path, snapshot: input.snapshot, line: 1, end: 1, column: 1 },
+          fact: { kind: 'registration', role: 'declare', key: [command, target], target },
+        }] };
+      },
+    } } : {}),
     facts(input) {
       if (!input.path.endsWith('.flow')) return;
       calls.push(['facts', input.snapshot, input.path]);

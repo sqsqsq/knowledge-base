@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { preciseReadback } from './readback.mjs';
 
+const pageKey = ({ object, version, digest, count }) => JSON.stringify([object, version, digest, count]);
+
 // This writer fixture performs the real local publication lifecycle. The reader gets only the sealed audience files.
 export async function prepare(workspaceKit, destination) {
   const load = name => import(pathToFileURL(join(workspaceKit, name + '.mjs')).href);
@@ -71,18 +73,19 @@ export async function prepare(workspaceKit, destination) {
   function file(snapshot) { return join(precise,snapshot + '.json'); }
   function platform(group, allowed) {
     const remote = new Map();
+    const fetch = page => remote.get(pageKey(page)) ?? [];
     let dropExact = false;
     const precisePort = preciseReadback({ file, open: reader.openProjectionFiles, assemble, catalog,
       project: draft => app.projectPublished(draft.view,{ ...meta, knownAt:'2026-12-0' + clock + 'T00:00:00.000Z' },
-        document, [], draft.withdrawn), fetch: page => remote.get(page.digest) ?? [], available: () => !dropExact,
+        document, [], draft.withdrawn), fetch, available: () => !dropExact,
     });
     const target = {
       id: targetId, audience: group, mode: 'copy', allowed, authorize: () => true,
       send(delivery) {
-        for (const [key, pieces] of Map.groupBy(delivery.pieces, row => row.digest)) remote.set(key, pieces);
+        for (const [key, pieces] of Map.groupBy(delivery.pieces, pageKey)) remote.set(key, pieces);
         return { id: delivery.id, status: 'accepted' };
       },
-      fetch: page => remote.get(page.digest) ?? [], search: () => [],
+      fetch, search: () => [],
       ...precisePort,
     };
     const ledger = app.publicationLedger(w);
@@ -157,6 +160,16 @@ export async function prepare(workspaceKit, destination) {
   records([rule('等待确认', 'object.reserve'), { id:'object.new',type:'Object',name:'新增备用设备' }]);
   const k3 = commit('formal K3');
   const after = activate(staff,k3,['rule.pick','object.new']).active;
+  const originalProof = before.pages.find(page => page.object === 'proof.receipt');
+  const currentProof = after.pages.find(page => page.object === 'proof.receipt');
+  assert.ok(originalProof && currentProof);
+  assert.notEqual(originalProof.version,currentProof.version);
+  assert.equal(originalProof.digest,currentProof.digest);
+  assert.equal(originalProof.count,currentProof.count);
+  const originalBody = assemble(originalProof,staff.target.fetch(originalProof));
+  assert.equal(originalBody.mismatch,undefined,'The original revision must remain retrievable');
+  assert.deepEqual(originalBody.missing,[]);
+  assert.deepEqual(assemble(currentProof,staff.target.fetch(currentProof)),originalBody);
   const released = [before, mixed, after, publicView].map(manifest => catalog.get(manifest.snapshot));
   const extra = [catalog.get(restrictedView.snapshot)];
   const [,approved,latest] = released;

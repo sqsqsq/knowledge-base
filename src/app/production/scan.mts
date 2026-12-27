@@ -1,6 +1,6 @@
 import { evidence, evidenceIdentity, excerpt } from '../../knowledge/reconstruction/evidence.mjs';
 import type { Span } from '../../knowledge/reconstruction/model.mjs';
-import type { Member } from '../../ports/source.mjs';
+import { oversizedMember, unverifiableMember, type Member } from '../../ports/source.mjs';
 import { code } from '../../knowledge/flow.mjs';
 import { markdown } from '../../knowledge/markdown.mjs';
 import type { Document, Scan, Row, Fact } from '../../knowledge/inventory.mjs';
@@ -9,9 +9,14 @@ import { advance, canonical, digest, validate, type SourceVersion, type Task, ty
 import type { Ports } from '../../ports/workspace.mjs';
 import { fieldRoutes, traceFields } from '../../knowledge/reconstruction/transfer.mjs';
 import { attachFieldEvidence } from './source-impact.mjs';
+import { installedObservations } from '../../knowledge/reconstruction/local-observations.mjs';
+import { sourceRequirements } from '../../knowledge/reconstruction/source-survey.mjs';
+import { sourceSurvey } from './survey.mjs';
 
-type LocalScan = { status?: string; rows: Row[]; facts: Fact[]; refs: Observation[] };
+type LocalScan = { status?: string; raw?: Scan['ranges'][number]['raw']; rows: Row[]; facts: Fact[]; refs: Observation[] };
 const memberKey = (source: string, path: string) => canonical([source, path]);
+const maxMemberOutput = 4 * 1024 * 1024;
+class MemberBudget extends Error {}
 
 export function reuseFrom(task: Task, previous?: Task) {
   const prior = previous?.version === task.version && previous?.guide === task.guide ? previous.scan : undefined;
@@ -19,7 +24,7 @@ export function reuseFrom(task: Task, previous?: Task) {
   const sources = new Map(previous?.sources.map(source => [source.id, source]));
   if (prior) {
     for (const range of prior.ranges) members.set(memberKey(range.source, range.path),
-      { status: range.status, rows: [], facts: [], refs: [] });
+      { status: range.status, raw: range.raw, rows: [], facts: [], refs: [] });
     for (const row of prior.inventory) if (row.source && row.path) members.get(memberKey(row.source, row.path))?.rows.push(row);
     for (const fact of prior.facts) members.get(memberKey(fact.source, fact.path))?.facts.push(fact);
     for (const ref of prior.locations) members.get(memberKey(ref.source, ref.path))?.refs.push(ref);
@@ -35,7 +40,7 @@ export function reuseFrom(task: Task, previous?: Task) {
       ref.lines, source.managed?.revision ?? source.commit ?? member.key!, ref.digest));
     const byOld = new Map(saved.refs.map((ref, index) => [ref.id, refs[index]!.id]));
     if ([...saved.rows, ...saved.facts].some(row => row.evidence.some(id => !byOld.has(id)))) return;
-    return { refs, rows: saved.rows.map(({ matches: _, ...row }) =>
+    return { refs, raw: saved.raw, rows: saved.rows.map(({ matches: _, ...row }) =>
       ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })),
     facts: saved.facts.map(row => ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })) };
   };
@@ -44,22 +49,23 @@ export function reuseFrom(task: Task, previous?: Task) {
 export function extractBatch(io: Production, task: Task, fixed: SourceVersion, snapshot: string, members: Member[],
     reuse: ReturnType<typeof reuseFrom>, ports?: Ports): Chunk {
   const result: Chunk = { inventory: [], facts: [], locations: [], ranges: [], reused: [] };
-  const documents: Document[] = [];
-  const stored = new Set<string>();
-  const rows = new Map<string, Row>();
-  const saved = new Map(members.map(member => [member.path, reuse(fixed, member)]));
+  const documents: (Document & { extract(read: () => void): void; appendLocal(): void })[] = [];
+  const saved = new Map(members.map(member => [member.path, ports?.localObservations ? undefined : reuse(fixed, member)]));
   const cached = members.filter(member => saved.get(member.path));
   const missing = io.sources.missingCached(fixed, cached);
   for (const member of cached) if (missing.has(member.key!)) saved.delete(member.path);
-  const contents = io.sources.readBatch(fixed, members.filter(member => !saved.get(member.path)));
+  const { contents, gaps } = io.sources.readBatch(fixed, members.filter(member => !saved.get(member.path)));
   for (const member of members) {
     const { path, key: version } = member;
     const bytes = contents.get(path);
-    const range = { source: fixed.id, path, snapshot, status: 'listed', processing: ports?.version };
+    const range: Scan['ranges'][number] & { processing?: string } = {
+      source: fixed.id, path, snapshot, status: 'listed', processing: ports?.version,
+    };
     result.ranges.push(range);
     const prior = saved.get(path);
     if (prior) {
       range.status = 'scanned';
+      range.raw = prior.raw;
       result.locations.push(...prior.refs);
       result.inventory.push(...prior.rows);
       result.facts.push(...prior.facts);
@@ -70,21 +76,37 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
     if (bytes) {
       try {
         text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        range.raw = text.trim().length ? 'readable' : 'empty';
+        if (/^\s*(?:\/\/|\/\*)[^\r\n]*(?:\bgenerated\s+(?:from|by)\b|\bautomatically generated\b|\bauto-generated\b)/i
+          .test(text.slice(0, 1024))) range.raw = 'generated';
       } catch {
         range.status = 'invalid_utf8';
+        range.raw = 'encoding';
       }
+    } else {
+      range.raw = member.skipped === oversizedMember || member.skipped === unverifiableMember ? 'over_budget' :
+        gaps.has(path) ? 'unavailable' : 'not_read';
     }
     const base = { source: fixed.id, path };
+    const rows = new Map<string, Row>();
+    const stored = new Map<string, string[]>();
+    let output = 0;
+    function account(value: unknown) {
+      output += Buffer.byteLength(JSON.stringify(value)) + 1;
+      if (output > maxMemberOutput) throw new MemberBudget();
+    }
     function location(at: Span) {
       if (!text || !version) return [];
       const lines = at.line + '-' + at.end;
+      const existing = stored.get(lines);
+      if (existing) return existing;
       const part = excerpt(text, lines);
       const proof = evidence(task.task, fixed.id, path, lines, fixed.managed?.revision ?? fixed.commit ?? version, part);
-      if (!stored.has(proof.id)) {
-        result.locations.push(proof);
-        stored.add(proof.id);
-      }
-      return [proof.id];
+      account(proof);
+      result.locations.push(proof);
+      const ids = [proof.id];
+      stored.set(lines, ids);
+      return ids;
     }
     const doc: Document = {
       ...base, text,
@@ -97,6 +119,7 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
         };
         const prior = rows.get(row.id);
         if (prior) return prior;
+        account(row);
         result.inventory.push(row);
         rows.set(row.id, row);
         return row;
@@ -106,6 +129,7 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
           ...base, line: at.line, end: at.end, column: at.column, entry, op, text: value, when,
           id: digest(canonical([base, at.line, at.column, op, entry, value, when])), evidence: location(at),
         };
+        account(fact);
         result.facts.push(fact);
         return fact;
       },
@@ -114,13 +138,44 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
         doc.row('gap', at, { where: fixed.id + '/' + path + ':' + at.line, why, affects: affects ?? path });
       },
     };
+    const extract = (read: () => void) => {
+      const start = { inventory: result.inventory.length, facts: result.facts.length, locations: result.locations.length };
+      try {
+        read();
+      } catch (error) {
+        result.inventory.length = start.inventory;
+        result.facts.length = start.facts;
+        result.locations.length = start.locations;
+        rows.clear();
+        stored.clear();
+        output = 0;
+        doc.gap({ line: 1, end: 1, column: 1 }, error instanceof MemberBudget ?
+          '单文件解析结果超过预算，可按位置另读原文' : '未能解析文件，请回查原文');
+      }
+    };
+    const appendLocal = () => {
+      if (!ports?.localObservations || !version) return;
+      const observed = installedObservations(task.task, { ...base, snapshot, text, processing: task.guide },
+        fixed.managed?.revision ?? fixed.commit ?? version, ports.localObservations);
+      const additions = observed.locations.filter(ref => !stored.has(ref.lines!));
+      try {
+        for (const value of [...observed.observations, ...additions]) account(value);
+      } catch (error) {
+        if (!(error instanceof MemberBudget)) throw error;
+        range.localLimits = ['局部观察超过单文件结果预算，可按位置通读'];
+        return;
+      }
+      if (observed.limits.length) range.localLimits = observed.limits;
+      if (additions.length) result.locations.push(...additions);
+      if (observed.observations.length) (result.localObservations ??= []).push(...observed.observations);
+    };
     if (!bytes || range.status === 'invalid_utf8') {
-      const why = member.skipped ?? (bytes ? 'UTF-8 无法解析' :
+      const why = member.skipped ?? gaps.get(path) ?? (bytes ? 'UTF-8 无法解析' :
         fixed.commit && io.sources.parseable(path) ? 'Git 对象不可读' : '格式未支持，可按路径另查');
       doc.gap({ line: 1, end: 1, column: 1 }, why);
     } else {
       range.status = 'scanned';
-      documents.push(doc);
+      if (range.raw !== 'empty') documents.push(Object.assign(doc, { extract, appendLocal }));
     }
   }
   const parsed = io.syntax.supported(documents.map(doc => ({
@@ -128,14 +183,13 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
   })));
   for (const doc of documents) {
     const reading = parsed.get(doc.path);
-    if (reading?.invalidAdapter) doc.gap({ line: 1, column: 1, end: 1 }, '私有解析未核实');
-    try {
+    doc.extract(() => {
+      if (reading?.invalidAdapter) doc.gap({ line: 1, column: 1, end: 1 }, '私有解析未核实');
       if (reading?.program) code(doc, reading.program);
       else if (reading?.format === 'markdown') markdown(doc);
       else doc.gap({ line: 1, end: 1, column: 1 }, reading?.gap ?? '未能解析文件，请回查原文');
-    } catch {
-      doc.gap({ line: 1, end: 1, column: 1 }, '未能解析文件，请回查原文');
-    }
+    });
+    doc.appendLocal();
   }
   const order = new Map(members.map((member, index) => [member.path, index]));
   const byMember = (a: { path?: string }, b: { path?: string }) =>
@@ -149,6 +203,8 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
 export function linkScan(task: Task, scan: Scan, ports?: Ports): Links {
   const count = scan.inventory.length;
   connect(scan);
+  const survey = sourceSurvey(task.guide, task.sources, scan.ranges);
+  for (const requirement of sourceRequirements(survey, scan, scan.localObservations)) scan.items.push(requirement.work);
   const routes = fieldRoutes(ports?.fieldRoutes);
   if (routes?.length) scan.transfers = routes.map(route => traceFields(scan, task.sources, route));
   attachFieldEvidence(task);
@@ -195,12 +251,23 @@ export function linkScan(task: Task, scan: Scan, ports?: Ports): Links {
 
 function connect(scan: Scan) {
   const rows = scan.inventory;
-  const entries = rows.filter(row => row.kind === 'entry');
-  const messages = rows.filter(row => row.kind === 'message');
+  function groupBy<T>(values: Iterable<T>, key: (item: T) => string) {
+    const groups = new Map<string, T[]>();
+    for (const value of values) {
+      const group = key(value);
+      const list = groups.get(group);
+      if (list) list.push(value);
+      else groups.set(group, [value]);
+    }
+    return groups;
+  }
+  const entries = groupBy(rows.filter(row => row.kind === 'entry'), row => row.name ?? '');
+  const messages = groupBy(rows.filter(row => row.kind === 'message'), row => row.name ?? '');
   for (const row of rows) {
     if (row.kind !== 'message' && row.kind !== 'use') continue;
-    const matches = row.kind === 'use' ? entries.filter(entry => entry.name === row.uses)
-      : messages.filter(other => other.way !== row.way && other.name === row.name &&
+    const matches = row.kind === 'use' ? [...new Set([row.uses, row.target])]
+      .flatMap(name => name ? entries.get(name) ?? [] : [])
+      : (messages.get(row.name ?? '') ?? []).filter(other => other.way !== row.way &&
         other.version === row.version && other.correlation?.some(key => row.correlation?.includes(key)));
     row.matches = matches.map(match => match.id);
     rows.push({
@@ -210,14 +277,11 @@ function connect(scan: Scan) {
     });
   }
   const identity = (row: Row) => canonical([row.source, row.path, row.origin, row.entry]);
-  const byEntry = new Map<string, Row[]>();
-  for (const row of rows) {
-    if (!row.entry) continue;
-    const key = identity(row);
-    const group = byEntry.get(key) ?? [];
-    group.push(row);
-    byEntry.set(key, group);
-  }
+  const byEntry = groupBy(rows.filter(row => row.entry), identity);
+  const states = groupBy(rows.filter(row => row.kind === 'state'), row => canonical([row.source, row.path, row.origin]));
+  const localFacts = groupBy(scan.facts, fact => canonical([fact.source, fact.path, fact.entry]));
+  const factsById = groupBy(scan.facts.keys(), index => scan.facts[index]!.id);
+  const indexOfFact = new Map(scan.facts.map((fact, index) => [fact, index]));
   for (const outcome of rows.filter(row => row.kind === 'exit')) {
     const onPath = (when: [string, boolean][] = []) => when.every(([id, yes]) =>
       outcome.when?.some(([guard, branch]) => guard === id && branch === yes));
@@ -225,15 +289,17 @@ function connect(scan: Scan) {
       row.kind === 'exit' ? row === outcome : onPath(row.when));
     if (outcome.entry?.includes('/')) {
       const parent = outcome.entry.split('/')[0];
-      group.push(...rows.filter(row => row.entry === parent && row.kind !== 'exit' && row.source === outcome.source &&
-        row.path === outcome.path && row.origin === outcome.origin && row.line! <= outcome.line! && onPath(row.when)));
+      group.push(...(byEntry.get(identity({ ...outcome, entry: parent })) ?? []).filter(row =>
+        row.kind !== 'exit' && row.line! <= outcome.line! && onPath(row.when)));
     }
     const owners = new Set(group.map(row => row.on).filter(Boolean));
-    group.push(...rows.filter(row => row.kind === 'state' && row.source === outcome.source &&
-      row.path === outcome.path && row.origin === outcome.origin && owners.has(row.owner)));
-    const facts = scan.facts.filter(fact => outcome.when?.some(([id]) => id === fact.id) ||
-      fact.source === outcome.source && fact.path === outcome.path && fact.entry === outcome.entry &&
-      fact.line <= outcome.line! && onPath(fact.when));
+    group.push(...(states.get(canonical([outcome.source, outcome.path, outcome.origin])) ?? [])
+      .filter(row => owners.has(row.owner)));
+    const factIndexes = new Set((outcome.when ?? []).flatMap(([id]) => factsById.get(id) ?? []));
+    for (const fact of localFacts.get(canonical([outcome.source, outcome.path, outcome.entry])) ?? []) {
+      if (fact.line <= outcome.line! && onPath(fact.when)) factIndexes.add(indexOfFact.get(fact)!);
+    }
+    const facts = [...factIndexes].sort((a, b) => a - b).map(index => scan.facts[index]!);
     const evidence = [...new Set([...group, ...facts].flatMap(item => item.evidence))];
     const question = '核对 ' + outcome.source + '/' + outcome.path + ':' + outcome.line + ' ' +
       outcome.entry + ' 的结果 ' + outcome.returns +

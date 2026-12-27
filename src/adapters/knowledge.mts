@@ -26,7 +26,10 @@ export function createPatch(root: string, target: Target, pages: Page[], changes
   if (!target.root || !target.id || !target.ref || !['empty', 'resolved'].includes(target.status)) {
     throw new Problem('invalid_arguments', '请先登记可解析的知识目标');
   }
-  if (dirty(target.root)) throw new Problem('stale_input', '知识仓有未提交改动');
+  if (dirty(target.root)) {
+    throw new Problem('stale_input', '知识仓有未提交改动。先核对暂存区、工作树和未跟踪文件。' +
+      '若普通 Git 状态干净，请核对 K 的文本行尾和仓库局部配置。KB 不采用系统与全局 Git 设置，也不会自动修改 K。');
+  }
   const known = new Map(pages.map(page => [page.path, page]));
   const folder = mkdtempSync(join(tmpdir(), 'kb-prepare-'));
   let text: string;

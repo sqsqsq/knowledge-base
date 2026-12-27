@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { packageWorkspace } from '../scripts/package-workspace.mjs';
@@ -53,6 +55,151 @@ function setup(name, input, directories, supplied) {
   );
   return { root, w, run, build, sources };
 }
+
+test('large fixed members support bounded excerpts and expose a changed directory revision', () => {
+  const { root, run, build } = setup('原文范围', 'examples/office/inputs', [['制度', 'directory', '.']]);
+  const path = 'large.txt';
+  const file = join(root, 'inputs', path);
+  const body = 'first\r\nsecond\r\n' + 'x'.repeat(2 * 1024 * 1024) + '\r\nlast\r\n';
+  writeFileSync(file, body);
+  const task = build('按范围读取原文');
+  const args = ['read', task.task, '--item', task.next.item, '--source', '制度', '--path', path];
+  assert.equal(run(args, undefined, 5).result, 'unavailable');
+  const receipt = run([...args, '--lines', '1-2']);
+  assert.equal(receipt.content, 'first\nsecond');
+  assert.deepEqual(receipt.coverage, { totalLines: 4, remaining: ['3-4'] });
+  assert.equal(run(['read', task.task, '--item', task.next.item, '--evidence', receipt.evidence]).version, receipt.version);
+  assert.equal(run([...args, '--lines', '3-3'], undefined, 5).result, 'unavailable');
+  writeFileSync(file, body.replace('last', 'changed'));
+  assert.equal(run([...args, '--lines', '1-2'], undefined, 4).result, 'stale_input');
+});
+
+test('task review can page the same contents through the launcher and the managed API', async () => {
+  const { root, w, run, build } = setup('分段评审', 'examples/office/inputs', [['制度', 'directory', '.']]);
+  const task = build('检查分页并集');
+  const original = run(['review', task.task]);
+  const summary = run(['review', task.task, '--summary']);
+  assert.equal(summary.review.sections.find(section => section.section === '/facts').total, original.facts.length);
+  const args = ['review', task.task, '--section', '/facts', '--page-size', '2'];
+  const values = [];
+  let page = run(args);
+  const first = page.review;
+  for (;;) {
+    values.push(...page.review.records.map(record => record.value));
+    if (!page.review.nextCursor) break;
+    page = run([...args, '--cursor', page.review.nextCursor]);
+  }
+  assert.deepEqual(values, original.facts);
+  const { assemble } = await import(pathToFileURL(join(w, 'kit/api/workspace.mjs')).href);
+  const call = assemble(w, { version: 'review-fixture' });
+  const managed = call(args).review;
+  assert.deepEqual(managed.records, first.records);
+  assert.deepEqual(call([...args, '--cursor', managed.nextCursor]).review.records.map(record => record.value), values.slice(2, 4));
+  const path = original.ranges[0].path;
+  assert.ok(existsSync(join(root, 'inputs', path)));
+  run(['read', task.task, '--item', task.next.item, '--source', '制度', '--path', path]);
+  assert.equal(run([...args, '--cursor', first.nextCursor], undefined, 4).result, 'stale_input');
+});
+
+test('stored review pages recheck directory file access and fixed contents before every page', () => {
+  const { root, run, build } = setup('分段读权', 'examples/office/inputs', [['材料', 'directory', '.']]);
+  const path = join(root, 'inputs', 'a.js');
+  writeFileSync(path, 'function pageSecret(ok) { if (ok) return "one"; return "two"; }\n');
+  const task = build('检查分页期间的权限变化');
+  const sections = ['/facts', '/locations', '/ranges'].map(section => {
+    const args = ['review', task.task, '--section', section, '--page-size', '1'];
+    const page = run(args).review;
+    assert.ok(page.nextCursor);
+    return { args, page, resume: [...args, '--cursor', page.nextCursor] };
+  });
+  const sid = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value'], { encoding: 'utf8' }).trim();
+  const acl = (...mode) => execFileSync('icacls.exe', [path, ...mode], { stdio: 'pipe' });
+  acl('/deny', '*' + sid + ':(RD)');
+  try {
+    for (const { args, resume } of sections) {
+      assert.equal(run(args, undefined, 3).result, 'out_of_scope');
+      assert.equal(run(resume, undefined, 3).result, 'out_of_scope');
+    }
+    assert.equal(run(['review', task.task, '--section', '/facts/0'], undefined, 3).result, 'out_of_scope');
+  } finally {
+    acl('/remove:d', '*' + sid);
+  }
+  const { args, page, resume } = sections[0];
+  assert.notEqual(run(resume).review.records[0].key, page.records[0].key);
+  const oldBinding = createHash('sha256').update(JSON.stringify(['kb.review-scan/1', page.revision, '/facts', 1])).digest('hex');
+  const legacy = [oldBinding, ...page.nextCursor.split('.').slice(1)].join('.');
+  assert.match(run([...args, '--cursor', legacy], undefined, 4).gaps[0], /第一页/);
+  writeFileSync(path, 'function pageSecret() { return "new value"; }\n');
+  for (const { args, resume } of sections) {
+    assert.equal(run(args, undefined, 4).result, 'stale_input');
+    assert.equal(run(resume, undefined, 4).result, 'stale_input');
+  }
+  const newer = build('按新版本重新清点');
+  assert.equal(run(['review', newer.task, '--section', '/facts']).result, 'ok');
+});
+
+test('oversize task status preserves blocking gaps and the bounded reverse query remains usable', () => {
+  const { root, run, build, sources } = setup('特大任务回执', 'examples/office/inputs', [['材料', 'directory', '.']]);
+  const k = join(root, 'K');
+  mkdirSync(k);
+  git(k, 'init', '-q', '-b', 'main', '--template=' + hooks);
+  git(k, 'commit', '--allow-empty', '-qm', 'pinned formal version');
+  run(['init', '--config-file', '-', '--apply'], JSON.stringify({ format: 1, sources,
+    knowledge: { id: 'formal', root: '../K', ref: 'refs/heads/main' } }));
+  for (let index = 0; index < 16; index++) {
+    writeFileSync(join(root, 'inputs', `long-${index}.md`), '# 原文\n\n' + 'x'.repeat(180_000) + index);
+  }
+  writeFileSync(join(root, 'inputs', 'call.js'), 'function save() { return "ok"; }\nfunction intake() { return save(); }\n');
+  const task = build('核对大任务的真实状态\n' + 'g'.repeat(4 * 1024 * 1024));
+  assert.equal(task.limited, true);
+  const query = run(['resume', task.task, '--uses', 'save']);
+  assert.equal(query.limited, true);
+  assert.equal(query.query.members.length, 1);
+  assert.equal(query.query.members[0].path, 'call.js');
+  const page = run(['resume', task.task, '--uses', 'save', '--section', '/query/members']);
+  assert.deepEqual(page.review.records.map(record => record.value), query.query.members);
+  git(k, 'commit', '--allow-empty', '-qm', 'advance formal version');
+  const status = run(['status', task.task]);
+  assert.equal(status.limited, true);
+  assert.equal(status.blocked, true);
+  assert.equal(status.next, null);
+  assert.ok(status.gaps.includes('知识基线已变化'));
+  assert.match(status.recovery, /build/);
+  assert.equal(run(['resume', task.task]).result, 'paused');
+  const reopened = build('使用当前知识基线');
+  assert.equal(run(['status', reopened.task]).blocked, undefined);
+});
+
+test('a generated member and a failed Python file leave healthy files and task entry points usable', () => {
+  const { root, w, run, build } = setup('成员隔离', 'examples/office/inputs', [['材料', 'directory', '.']]);
+  const input = join(root, 'inputs');
+  const earlier = build('原有任务');
+  const conditions = Array.from({ length: 8 }, (_, index) => `if (flag === ${index}) { side(${index}); }`).join('\n');
+  writeFileSync(join(input, 'big.js'), `// Data generated from test inputs.\nfunction generated(flag) {\n${conditions}\nreturn '${'a'.repeat(100_000)}';\n}`);
+  writeFileSync(join(input, 'bad.py'), 'def invalid_text():\n    return "\\ud800"\n');
+  writeFileSync(join(input, 'good.py'), 'def good():\n    return "visible"\n');
+  const current = build('坏件旁仍可找到正常出口');
+  assert.equal(current.result, 'waiting_for_analysis');
+  assert.ok(current.ranges.some(row => row.path === 'big.js' && row.raw === 'generated'));
+  assert.ok(current.inventory.some(row => row.kind === 'gap' && row.path === 'big.js'));
+  assert.ok(current.inventory.some(row => row.kind === 'exit' && row.path === 'good.py' && row.returns.includes('visible')));
+  assert.deepEqual(run(['doctor']).tasks.map(row => row.task), [earlier.task, current.task]);
+  assert.equal(run(['status', current.task]).result, 'ok');
+
+  const db = new DatabaseSync(join(w, '.kb/tasks.sqlite'));
+  try {
+    const chunk = db.prepare('SELECT rowid,data FROM scan_chunks WHERE task=? ORDER BY ordinal LIMIT 1').get(earlier.task);
+    const nested = '['.repeat(9000) + '0' + ']'.repeat(9000);
+    const legacy = chunk.data.replace('"inventory":[{', '"inventory":[{"output":' + nested + ',');
+    assert.notEqual(legacy, chunk.data);
+    db.prepare('UPDATE scan_chunks SET data=? WHERE rowid=?').run(legacy, chunk.rowid);
+  } finally {
+    db.close();
+  }
+  assert.equal(run(['status', earlier.task]).limited, true);
+  assert.deepEqual(run(['doctor']).tasks.map(row => row.task), [earlier.task, current.task]);
+});
 
 test('pinned source syntax retains both callers, guards, effects and unresolved links', () => {
   const { run, build, root } = setup('调用', 'examples/enrollment/inputs', [
@@ -129,13 +276,13 @@ test('a named predecessor reopens an empty query and preserves old observations'
   const asked = run(['resume', original.task, '--uses', 'addRecord']);
   assert.deepEqual(asked.query.members, []);
   const save = original.items.find(item => item.rows.includes(original.inventory.find(row => row.kind === 'use' && row.entry === 'save').id));
-  assert.equal(run(['resume', original.task, '--item', save.item, '--uses', 'bind']).query.members.length, 1);
+  assert.equal(run(['resume', original.task, '--item', save.item, '--uses', 'bind']).query.members.length, 2);
   const args = ['build', '--previous', original.task, ...sources.flatMap(source => ['--source', source.id]), '--goal-file', '-'];
   writeFileSync(join(root, 'inputs/notes/new.md'), '# 备忘\n\n资料仍待核实。\n');
   const interim = run(args, goal);
   assert.equal(interim.incremental.queries[0].after.length, 0);
   const local = interim.incremental.queries.find(row => row.uses === 'bind');
-  assert.equal(local.after.length, 1);
+  assert.equal(local.after.length, 2);
   assert.equal(local.currentItem, save.item);
   const portal = join(root, 'inputs/portal');
   writeFileSync(join(portal, 'caller.mjs'), [
@@ -156,7 +303,7 @@ test('a named predecessor reopens an empty query and preserves old observations'
   assert.equal(updated.incremental.queries.length, 2);
   assert.equal(updated.incremental.queries[0].before.length, 0);
   assert.equal(updated.incremental.queries[0].after.length, 1);
-  assert.equal(updated.incremental.queries.find(row => row.uses === 'bind').after.length, 1);
+  assert.equal(updated.incremental.queries.find(row => row.uses === 'bind').after.length, 3);
   assert.equal(updated.next.revision, 0);
   assert.ok(updated.incremental.reused.length);
   assert.ok(updated.incremental.work.some(row => row.before.returns === 'OPEN' && row.reasons.includes('条件或后果变化')));
@@ -366,10 +513,9 @@ test('a blocked subdirectory stays visible as a gap, while losing the root denie
       return read(path, options);
     };
     syncBuiltinESMExports();`);
-  function blocked(path) {
+  function blocked(path, args = ['build', '--source', '来源', '--goal-file', '-']) {
     const result = spawnSync(process.execPath, [
-      '--import', pathToFileURL(hook).href, join(w, 'kit/cli/kb.mjs'), w, 'build',
-      '--source', '来源', '--goal-file', '-', '--json',
+      '--import', pathToFileURL(hook).href, join(w, 'kit/cli/kb.mjs'), w, ...args, '--json',
     ], { cwd, input: '核对材料', encoding: 'utf8', env: { ...process.env, KB_BLOCKED: path }, timeout: 20_000 });
     return { code: result.status, body: JSON.parse(result.stdout) };
   }
@@ -377,6 +523,9 @@ test('a blocked subdirectory stays visible as a gap, while losing the root denie
   assert.equal(partial.code, 0);
   assert.ok(partial.body.inventory.some(row => row.kind === 'gap' && row.where.includes('restricted/')));
   assert.ok(partial.body.inventory.some(row => row.kind === 'exit' && row.path === 'handbook.md'));
+  const facts = blocked(join(folder, 'restricted'), ['review', partial.body.task, '--section', '/facts']);
+  assert.equal(facts.code, 0);
+  assert.ok(facts.body.review.records.some(record => record.value.path === 'handbook.md'));
   assert.equal(blocked(folder).code, 3);
   assert.equal(run(['status']).tasks.length, 1);
 });

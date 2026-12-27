@@ -1,5 +1,5 @@
 import { canonical, digest, Problem } from '../../shared/values.mjs';
-import { relativePath, type SourceChange, type SourceCoverage, type SourceFailure, type SourceMember,
+import { oversizedMember as oversized, relativePath, type SourceChange, type SourceCoverage, type SourceFailure, type SourceMember,
   type SourcePin, type SourceProvider } from '../../ports/source.mjs';
 import type { SourceVersion } from '../../app/production/item.mjs';
 import type { Member } from './members.mjs';
@@ -7,8 +7,13 @@ import type { Member } from './members.mjs';
 const opaque = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\x00-\x1f]/.test(value);
 const same = (left: unknown, right: unknown) => canonical(left) === canonical(right);
-const oversized = '文件超过 2 MiB';
 const invalid = () => new Problem('unavailable', '受管来源回复未通过固定版本校验');
+
+export class ManagedMemberUnavailable extends Problem {
+  constructor() {
+    super('unavailable', '受管来源成员暂时不可读取');
+  }
+}
 
 function usable(provider: SourceProvider | undefined) {
   if (!provider || provider.sourceV !== 1 || !opaque(provider.version) ||
@@ -77,7 +82,9 @@ export function managedPage(provider: SourceProvider | undefined, source: Source
 
 export function managedRead(provider: SourceProvider | undefined, source: SourceVersion, descriptor: SourceMember) {
   const pin = source.managed!;
-  const result = answer(usable(provider).read({ id: source.id, pin: { ...pin }, member: { ...descriptor } }));
+  const reply = usable(provider).read({ id: source.id, pin: { ...pin }, member: { ...descriptor } });
+  if (reply?.status === 'unavailable') throw new ManagedMemberUnavailable();
+  const result = answer(reply);
   samePin(pin, result.pin);
   if (result.status !== 'ok' || typeof result.text !== 'string' || !same(member(result.member), descriptor) ||
       Buffer.byteLength(result.text, 'utf8') !== descriptor.bytes || digest(result.text) !== descriptor.sha256) throw invalid();

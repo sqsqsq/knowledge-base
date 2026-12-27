@@ -1,30 +1,49 @@
-import { mergeCandidates } from '../../knowledge/merge.mjs';
 import { views } from '../../knowledge/format.mjs';
 import { policy } from '../../knowledge/policy.mjs';
-import { advance, compare, locations, validate, type History, type Task } from './item.mjs';
+import { advance, compare, localReading, locations, validate, type History, type Task } from './item.mjs';
 import { canonical, digest, Problem } from '../../shared/values.mjs';
 import { runScan } from './scan-plan.mjs';
 import { unlinkedRevisions } from './source-impact.mjs';
 import { review } from './review.mjs';
-import { revisions, rules } from '../../knowledge/revisions.mjs';
-import { incremental, feedback, uses } from './incremental.mjs';
+import { exploreSources, parseExploration, type ExplorationAuthority } from './exploration.mjs';
+import { reviewFeedback, sourceReadEvidence, sourceReadFeedback, sourceReadGaps, sourceReadNext } from './exploration-feedback.mjs';
+import { fitsJson, reviewOutput, scanReviewOutput, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
+import { revisions, rules, type Candidate } from '../../knowledge/revisions.mjs';
+import { incremental, feedback } from './incremental.mjs';
+import { independentMaterial, matchesUse, sourceUses } from '../../knowledge/reconstruction/source-survey.mjs';
+import { compareLocalObservations } from '../../knowledge/reconstruction/local-observations.mjs';
+import { findInSource, sourceSurvey, useFingerprint, verifyReading } from './survey.mjs';
 import { judges } from '../../access/judge.mjs';
 import type { Registration } from '../configuration.mjs';
 import type { Ports } from '../../ports/workspace.mjs';
 
 import { relativePath, sourceSnapshot } from '../../ports/source.mjs';
-import type { Inspection, Production, ScanPlan } from './io.mjs';
+import type { Inspection, Production, ReviewField, ScanPlan } from './io.mjs';
+import { checkedUses, conventionPreparationInput, requireCheckedUses } from './convention-use.mjs';
+import { coverageDelivery, preparationSelection } from './coverage-delivery.mjs';
+import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
+import { shareableClaim, type AcceptedReplacement } from '../../knowledge/merge.mjs';
+import { candidateContents, candidateViewRevision } from './try-read-view.mjs';
+import { writeSummary, type WriteScope } from './write-service.mjs';
+import type { Page } from '../../knowledge/records.mjs';
+import type { WriteDraftQuery } from '../../ports/authoring.mjs';
+import type { WriteOutputOptions } from './write-output.mjs';
 
 export type Action = {
   command: string; task?: string; sources: string[]; source?: string; item?: string;
   path?: string; lines?: string; evidence?: string; result?: string; revision?: number;
-  uses?: string; independent?: boolean;
+  uses?: string; find?: string; independent?: boolean;
+  requestFile?: string;
+  recover?: string;
+  writeDraft?: WriteDraftQuery;
+  writeOutput?: WriteOutputOptions;
   at?: string;
+  review?: ReviewOutput;
   previous?: string; feedback?: string;
   target?: string; publishRevision?: string; manifest?: string; items?: string[]; preview?: boolean;
 };
 
-type Context = {
+export type Context = {
   current: Registration; check: Inspection; version: string; io: Production;
   ports?: Ports;
 };
@@ -53,14 +72,31 @@ function checkSources(context: Context, sources: NonNullable<Task['priorSources'
   }
 }
 
-function verify(context: Context, history: History, unavailablePredecessors?: Set<string>) {
-  const { task, observations } = history;
-  checkSources(context, task.sources);
-  if (task.incremental && task.priorSources === undefined) {
-    const prior = context.io.state.histories(task.workspace, task.incremental.previous)[0]?.task;
-    task.priorSources = prior?.sources.filter(row => !task.sources.some(source => source.id === row.id)) ?? [];
+export function exploreTaskSources(context: Omit<Context, 'check'>, inspect: (config: Registration) => Inspection,
+    id: string, input: string, authority?: ExplorationAuthority) {
+  const request = parseExploration(input);
+  const store = context.io.state.scan(context.current.workspace, id);
+  const fixed = store.reviewRows('ranges', task => task);
+  if (!fixed) throw new Problem('stale_input', '来源清点尚未完成，请用 resume 接续');
+  if (fixed.version !== context.version || fixed.guide !== context.io.state.fingerprint()) {
+    throw new Problem('stale_input', '处理版本已变化');
   }
-  if (task.priorSources?.length) task.incremental = undefined;
+  const requested = request.action === 'read' ? request.locations.map(row => row.source) : request.source ? [request.source] : [];
+  const ids = new Set(requested.length ? requested : fixed.sources.map(source => source.id));
+  const selected = fixed.sources.map((source, index) => ({ source, index })).filter(({ source }) => ids.has(source.id));
+  if (selected.length !== ids.size) throw new Problem('out_of_scope', '原件不在当前获准的固定来源范围');
+  const current = { ...context.current, sources: context.current.sources.filter(source => ids.has(source.id)), knowledge: undefined };
+  checkSources({ ...context, check: inspect(current) }, selected.map(({ source }) => source));
+  for (const { source, index } of selected) {
+    if (!context.io.sources.check(source, true)) throw new Problem('stale_input', '固定的来源版本不可用');
+    context.io.sources.recheck(fixed, source, { phase: 'ready', source: index, cursor: 0 }, true, { allowUnavailableMembers: true });
+  }
+  const manifests = selected.map(({ index, source }) => store.manifest(index, source));
+  return exploreSources(fixed, manifests, context.io.sources.read, request, authority);
+}
+
+function reviewTarget(context: Context, task: Task) {
+  checkSources(context, task.sources);
   const target = baseline(context);
   if (task.knowledge.root && (target.root !== task.knowledge.root || target.id !== task.knowledge.id)) {
     throw new Problem('out_of_scope', '知识目标已改变');
@@ -68,12 +104,47 @@ function verify(context: Context, history: History, unavailablePredecessors?: Se
   if (['denied', 'out_of_scope', 'missing', 'unreadable'].includes(target.status)) {
     throw new Problem('out_of_scope', '知识目标当前不可访问');
   }
+  return target;
+}
+
+// Check the current registration and fixed view without rereading the entire scan.
+export function verifyUseCheckFrame(context: Context, task: Task) {
+  const current = reviewTarget(context, task);
+  if (canonical(current) !== canonical(task.knowledge) || task.version !== context.version ||
+      task.guide !== context.io.state.fingerprint() || task.sources.some(source => !context.io.sources.check(source, true))) {
+    throw new Problem('stale_input', '使用复核的固定输入已变化');
+  }
+}
+
+export function verifyUseCheckPredecessor(context: Context, task: Task) {
+  const target = reviewTarget(context, task);
+  if (target.id !== task.knowledge.id || target.ref !== task.knowledge.ref) {
+    throw new Problem('out_of_scope', '前驱知识范围已变化');
+  }
+}
+
+export function verify(context: Context, history: History, unavailablePredecessors?: Set<string>) {
+  const { task, observations } = history;
+  const target = reviewTarget(context, task);
+  if (task.incremental && task.priorSources === undefined) {
+    const prior = context.io.state.histories(task.workspace, task.incremental.previous)[0]?.task;
+    task.priorSources = prior?.sources.filter(row => !task.sources.some(source => source.id === row.id)) ?? [];
+  }
+  if (task.priorSources?.length) task.incremental = undefined;
   const gaps: string[] = [];
   if (canonical(target) !== canonical(task.knowledge)) gaps.push('知识基线已变化');
   if (task.version !== context.version || task.guide !== context.io.state.fingerprint()) gaps.push('处理版本已变化');
+  const scanned = locations(task);
+  if (task.scan && task.sources.some(source => source.managed)) {
+    // A scoped result can report a linked gap supported by a different member.
+    const local = new Set(scanned.map(ref => ref.id));
+    const linked = new Set(task.scan.inventory.filter(row => row.kind === 'gap' && row.evidence.some(id => local.has(id)))
+      .flatMap(row => row.evidence));
+    for (const ref of task.scan.locations) if (linked.has(ref.id) && !local.has(ref.id)) scanned.push(ref);
+  }
   for (const source of task.sources) {
     try {
-      gaps.push(...context.io.sources.verify(task, source, locations(task).filter(ref => ref.source === source.id),
+      gaps.push(...context.io.sources.verify(task, source, scanned.filter(ref => ref.source === source.id),
         observations.filter(item => item.source === source.id && !item.query), observations.some(item => !!item.query)));
     } catch (error) {
       if (!unavailablePredecessors || !source.managed || !(error instanceof Problem) || error.result !== 'stale_input') throw error;
@@ -84,9 +155,71 @@ function verify(context: Context, history: History, unavailablePredecessors?: Se
   return gaps;
 }
 
-function overview(history: History, gaps: string[]) {
+export function loadTaskContext(context: Context, task: string, item?: string, aggregate = false) {
+  const rows = context.io.state.histories(context.current.workspace, task, item, aggregate);
+  const [first] = rows;
+  if (!first) throw new Problem('invalid_arguments', '任务不存在');
+  if (!first.task.scan && context.io.state.scan(first.task.workspace, task).pending()) {
+    throw new Problem('stale_input', '来源清点尚未完成，请用 resume 接续');
+  }
+  return { rows, first, gaps: rows.flatMap(row => verify(context, row)) };
+}
+
+function authoringAvailable(context: Context, histories: History[]) {
+  return !context.io.authoringBlocked && (!!context.io.authoringAuthority ||
+    !histories[0]!.task.sources.some(source => source.kind === 'managed'));
+}
+
+export function writeHistories(context: Context, task: string, requested: readonly string[] = []) {
+  const rows = context.io.state.histories(context.current.workspace, task, undefined, true);
+  const first = rows[0];
+  if (!first) throw new Problem('invalid_arguments', '任务不存在');
+  if (!first.task.scan && context.io.state.scan(first.task.workspace, task).pending()) {
+    throw new Problem('stale_input', '来源清点尚未完成，请用 resume 接续');
+  }
+  const known = new Set(first.task.scan?.items.map(work => work.item));
+  const loaded = new Set(rows.map(row => row.task.item));
+  for (const item of new Set(requested)) {
+    if (known.has(item) && !loaded.has(item)) rows.push(...context.io.state.histories(context.current.workspace, task, item));
+  }
+  return rows;
+}
+
+export function authoringIdentity(context: Context) {
+  if (!['empty', 'resolved'].includes(context.check.knowledge.status)) return undefined;
+  return context.ports?.authoring?.identity ?? (!context.io.authoringAuthority && !context.io.authoringBlocked ?
+    context.check.mapping.authoring?.identity : undefined);
+}
+
+function authoringScope(context: Context, histories: History[], baseline: Page[], gaps: string[]): WriteScope {
+  const access = context.io.authoringAccess;
+  const visible = access ? histories.filter(history => access.has(history.task.item)) : histories;
+  return { histories: visible, baseline, gaps,
+    hiddenSubmissions: access && histories.some(history => !access.has(history.task.item) &&
+      history.submissions.some(row => row.revision !== null)),
+    catalog: histories[0]?.task.scan?.items.map(work => work.item).sort(),
+    identity: authoringIdentity(context), vocabulary: context.ports?.semantics,
+    authority: context.io.authoringAuthority, access, conventions: context.io.conventions,
+    evidenceText({ task }, reference) {
+      const source = task.sources.find(source => source.id === reference.source);
+      if (!source) return undefined;
+      const { observation, content } = context.io.sources.read(task.task, source, reference.path, reference.lines);
+      return observation.id === reference.id && observation.digest === reference.digest &&
+        observation.version === reference.version ? content : undefined;
+    },
+  };
+}
+
+export function loadWriteScope(context: Context, task: string, requested?: readonly string[]) {
+  const rows = writeHistories(context, task, requested);
+  if (!authoringAvailable(context, rows)) throw new Problem('out_of_scope', '当前未获准编写任务或回读编写回执');
+  const allowed = context.io.authoringAccess;
+  const gaps = rows.filter(row => !allowed || allowed.has(row.task.item)).flatMap(row => verify(context, row));
+  return authoringScope(context, rows, context.io.knowledge.pages(rows[0]!.task.knowledge), gaps);
+}
+
+function overview(history: History, gaps: string[], step = advance(history), withComparison = true) {
   const { task, observations, submissions } = history;
-  const step = advance(history);
   const { root: _, ...knowledge } = task.knowledge;
   const sources = task.sources.map(source => ({
     id: source.id, kind: source.kind, commit: source.commit,
@@ -97,6 +230,7 @@ function overview(history: History, gaps: string[]) {
   const work = task.scan?.items.find(item => item.item === task.item);
   const inventory = task.scan?.inventory.filter(row => !work || work.rows.includes(row.id));
   const proof = locations(task);
+  const reading = localReading([history]);
   return {
     task: task.task, workspace: task.workspace, goal: task.goal, version: task.version,
     processing: task.guide,
@@ -107,28 +241,54 @@ function overview(history: History, gaps: string[]) {
       ...(work && item !== work ? { item: item.item } : item), revision: history.revisions?.[item.item] ?? 0,
     })),
     ranges: task.scan?.ranges,
+    localObservations: task.scan?.localObservations,
+    localReading: reading.observations.length || reading.limits.length ? reading : undefined,
+    localComparison: withComparison && reading.observations.length ?
+      compareLocalObservations(task.scan?.localObservations ?? [], reading.observations) : undefined,
     transfers: work ? undefined : task.scan?.transfers,
-    comparison: compare(task, step.candidate?.inventory, observations),
+    comparison: withComparison ? compare(task, step.candidate?.inventory, observations) : undefined,
     incremental: work ? undefined : task.incremental,
     incrementalLimit: task.priorSources?.length && !task.incremental ? '前驱资料受查看范围限制' : undefined,
   };
 }
 
 export function listTasks(context: Context) {
-  return context.io.state.histories(context.current.workspace).map(history => {
+  const workspace = context.current.workspace;
+  return context.io.state.taskIds(workspace).map(({ id, large }) => {
     try {
-      if (!history.task.scan && context.io.state.scan(history.task.workspace, history.task.task).pending()) {
+      if (large) {
+        const brief = context.io.state.scan(workspace, id).reviewRows('ranges', task => {
+          const { root: _, ...knowledge } = task.knowledge;
+          reviewTarget(context, task);
+          for (const source of task.sources) {
+            if (!context.io.sources.check(source, true)) throw new Problem('stale_input', '固定的来源提交不可用');
+          }
+          return { task: id, goal: task.goal, knowledge, next: null, result: 'ready',
+            gaps: ['完整任务需分段复核'], nextReview: 'review --summary' };
+        });
+        if (brief) return brief;
+      }
+      const history = context.io.state.histories(workspace, id)[0]!;
+      if (!history.task.scan && context.io.state.scan(workspace, id).pending()) {
         return scanOverview(context, history.task);
       }
-      const summary = overview(history, verify(context, history));
+      const gaps = verify(context, history);
+      const { task } = history;
+      const { root: _, ...knowledge } = task.knowledge;
+      const step = advance(history);
+      const { evidence: _proof, ...next } = step.next;
+      const items = task.scan?.items;
       return {
-        task: summary.task, goal: summary.goal, sources: summary.sources, knowledge: summary.knowledge,
-        previous: summary.previous, gaps: summary.gaps, next: summary.next, conflicts: summary.conflicts.length,
-        items: summary.items?.map(item => ({ item: item.item, revision: item.revision })),
+        task: id, goal: task.goal, sources: task.sources.map(source => ({ id: source.id, kind: source.kind,
+          commit: source.commit, version: sourceSnapshot(source), selection: source.selection?.version })), knowledge,
+        previous: step.previous, gaps: gaps.length ? gaps : step.gaps.slice(0, 8), next: gaps.length ? null : next,
+        conflicts: history.submissions.filter(entry => entry.revision === null).length,
+        itemCount: items?.length, items: items && items.length <= 100 ?
+          items.map(item => ({ item: item.item, revision: history.revisions?.[item.item] ?? 0 })) : undefined,
+        nextReview: items && (items.length > 100 || step.gaps.length > 8) ? 'review --summary' : undefined,
       };
     } catch (error) {
-      if (!(error instanceof Problem)) throw error;
-      return { task: history.task.task, gaps: [error.message], next: null };
+      return { task: id, gaps: [error instanceof Problem ? error.message : '任务当前无法完整读取，可按编号检查或重新清点'], next: null };
     }
   });
 }
@@ -208,15 +368,18 @@ function advanceScan(context: Context, task: Task, precursor?: ReturnType<typeof
       finishScan(context, fixed, job.plan, previous, reused);
     }, context.ports);
   const done = context.io.state.histories(task.workspace, task.task)[0]!;
-  const initial = review([done], []);
-  return { ...overview(done, []), plan: initial.plan, checks: initial.checks, result: 'waiting_for_analysis' };
+  const step = advance(done);
+  const initial = review([done], [], false, [], step);
+  if (done.task.scan) context.io.captureUseCheck?.({ kind: 'scan-ready', task: done.task.task });
+  return { ...overview(done, [], step), plan: initial.plan, checks: initial.checks, result: 'waiting_for_analysis' };
 }
 
 function scanOverview(context: Context, task: Task) {
   scanGuard(context, task, true);
   const progress = context.io.state.scan(task.workspace, task.task).progress();
   const { root: _, ...knowledge } = task.knowledge;
-  const input = digest(canonical([task.workspace, task.task, task.guide, task.knowledge, task.sources, progress]));
+  const input = digest(canonical([task.workspace, task.task, task.guide, task.knowledge, task.sources, progress,
+    ...(task.convention ? [task.convention] : [])]));
   return {
     workspace: task.workspace, task: task.task, goal: task.goal, knowledge, progress, result: 'waiting_for_scan',
     sources: task.sources.map(({ id, kind, commit }) => ({ id, kind, commit })),
@@ -243,6 +406,7 @@ function build(context: Context, action: Action, goal: string) {
     task: context.io.state.newId(), item: context.io.state.newId(), workspace: context.current.workspace, goal,
     version: context.version, guide: context.io.state.fingerprint(), knowledge,
     sources: chosen.map(source => context.io.sources.fix(source)),
+    ...(context.io.conventions?.selected && { convention: context.io.conventions.selected }),
   };
   let artifacts: ReturnType<typeof feedback> | undefined;
   if (action.feedback) {
@@ -258,8 +422,47 @@ function build(context: Context, action: Action, goal: string) {
   return advanceScan(context, task, previous);
 }
 
+function reviewConditions(input: string) {
+  try {
+    const values = input ? JSON.parse(input) : {};
+    if (!values || Array.isArray(values) || typeof values !== 'object') throw new Error('Invalid context');
+    return values;
+  } catch {
+    throw new Problem('invalid_arguments', '条件文件必须为 JSON 对象');
+  }
+}
+
+const storedReviewFields = new Set(['/facts', '/locations', '/ranges', '/localObservations']);
+
+function candidateUseInput(candidate: Candidate | undefined) {
+  const claims = candidate?.claims?.filter(shareableClaim) ?? [];
+  const inventory = candidate?.inventory?.filter(row => row.kind === 'state' || (row.kind === 'event' && claims.length > 0)) ?? [];
+  return [claims, inventory, candidate?.recordEdits ?? []];
+}
+
 export function investigate(context: Context, action: Action, input = '') {
   if (action.command === 'build') return build(context, action, input);
+  if (action.command === 'review') {
+    validateReviewOutput(action.review ?? {});
+    const section = action.review?.section;
+    const root = section?.split('/').slice(0, 2).join('/');
+    if (action.task && !action.item && root && storedReviewFields.has(root)) {
+      const values = reviewConditions(input);
+      const scan = context.io.state.scan(context.current.workspace, action.task);
+      const page = scan.reviewRows(root.slice(1) as ReviewField, (task, state, rows) => {
+        const target = reviewTarget(context, task);
+        for (const [index, source] of task.sources.entries()) {
+          if (!context.io.sources.check(source, true)) throw new Problem('stale_input', '固定的来源提交不可用');
+          context.io.sources.recheck(task, source, { phase: 'ready', source: index, cursor: 0 }, true);
+        }
+        if (section !== root) return;
+        const revision = digest(canonical([task.workspace, task.task, task.guide, context.io.state.fingerprint(),
+          task.knowledge, target, action.at, values, task.sources, state]));
+        return scanReviewOutput(task.workspace, task.task, action.review!, revision, rows);
+      });
+      if (page) return page;
+    }
+  }
   const aggregate = action.command === 'review' || action.command === 'prepare';
   const loaded = context.io.state.histories(context.current.workspace, action.task, action.item ?? action.result, aggregate);
   const [history] = loaded;
@@ -274,7 +477,10 @@ export function investigate(context: Context, action: Action, input = '') {
     throw new Problem('invalid_arguments', '工作项与任务不一致');
   }
   const gaps = verify(context, history);
-  const summary = overview(history, gaps);
+  const currentStep = advance(history);
+  if (action.uses) return reverseQuery(context, history, currentStep, gaps, action.uses, action.review ?? {});
+  if (action.independent && action.command === 'resume') return resumeRaw(context, history, currentStep, gaps, action.review ?? {});
+  const summary = overview(history, gaps, currentStep, !aggregate);
   if (action.command === 'judge') {
     if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
     let request;
@@ -309,24 +515,22 @@ export function investigate(context: Context, action: Action, input = '') {
     const target = baseline(context);
     const previous = context.io.knowledge.pages(task.knowledge);
     const current = canonical(target) === canonical(task.knowledge) ? previous : context.io.knowledge.pages(target);
-    const report = review(loaded, [...gaps, ...additional], true, previous);
-    const changes = mergeCandidates(loaded, previous, context.ports?.semantics);
-    const records = new Map(previous.map(page => [page.record.id, page.record]));
+    const replacements: AcceptedReplacement[] = [];
+    const changes = mergeProductionCandidates(loaded, previous, context.ports,
+      action.command === 'prepare' && context.io.captureUseCheck ? pair => replacements.push(pair) : undefined);
+    const report = review(loaded, [...gaps, ...additional], true, previous, currentStep, overlayCandidates(previous, changes));
+    const assessedCoverage = context.io.coverage?.(context.check, loaded, { previous, current, changes });
+    const { gaps: _audienceOnly, ...coverageDetails } = assessedCoverage ?? {};
+    const delivery = assessedCoverage && coverageDelivery(assessedCoverage);
     const proposed = [...changes.added, ...changes.modified];
-    for (const change of proposed) records.set(change.id, change.after);
+    const { eligible, held, records, limits } = preparationSelection(current, changes, delivery);
     const comparison = proposed.map(change => {
       const official = current.find(page => page.record.id === change.id)?.record;
       return { id: change.id, official, before: change.before, after: change.after,
         state: canonical(official) === canonical(change.after) ? 'same' :
           canonical(official) === canonical(change.before) ? 'unchanged' : 'competing' };
     });
-    let values;
-    try {
-      values = input ? JSON.parse(input) : {};
-      if (!values || Array.isArray(values) || typeof values !== 'object') throw new Error('Invalid context');
-    } catch {
-      throw new Problem('invalid_arguments', '条件文件必须为 JSON 对象');
-    }
+    const values = reviewConditions(input);
     const currentRecords = new Map(current.map(page => [page.record.id, page.record]));
     for (const change of proposed) {
       currentRecords.set(change.id, change.after);
@@ -334,6 +538,13 @@ export function investigate(context: Context, action: Action, input = '') {
     const decisions = policy([...currentRecords.values()], { at: action.at, values }, target.commit ?? 'empty');
     changes.deviations = decisions.deviations;
     if (action.command === 'prepare') {
+      const steps = loaded.map(advance);
+      const conventionUses = steps.flatMap(({ candidate, next }, index) => {
+        const entry = loaded[index]!;
+        const uses = candidate?.conventionUses ?? [];
+        requireCheckedUses(entry, uses, next, context.io.conventions);
+        return uses.map(use => ({ ...use, item: entry.task.item }));
+      });
       if (gaps.length || additional.length || changes.conflicts.length || report.checks.grid.counts.conflict ||
           report.conflicts.length || comparison.some(change => change.state === 'competing')) {
         throw new Problem('stale_input', '基线、证据或候选存在冲突，须先复核');
@@ -343,47 +554,76 @@ export function investigate(context: Context, action: Action, input = '') {
         throw new Problem('stale_input', '规则仍有未核后果或缺少状态格');
       }
       if (!proposed.length) throw new Problem('invalid_arguments', '没有可准备的候选');
-      const preview = views([...records.values()], null);
-      const prepared = context.io.knowledge.patch(target, previous, proposed, task.sources.map(source => source.root).filter(Boolean));
-      context.io.state.savePreparation(history, prepared);
+      if (!eligible.length) throw new Problem('stale_input', '本次变更的证据或依赖未闭合，请查看评审的拟准备范围');
+      const selectedIds = new Set(eligible.map(change => change.id));
+      const selectedChange = ({ id }: { id: string }) => selectedIds.has(id);
+      const preview = views(records, null);
+      const selectedDecisions = policy(records, { at: action.at, values }, target.commit ?? 'empty');
+      const prepared = context.io.knowledge.patch(target, current, eligible, task.sources.map(source => source.root).filter(Boolean));
+      prepared.conventionInput = conventionPreparationInput(steps.map(step => step.next), conventionUses);
+      prepared.key = digest(canonical([prepared.key, prepared.conventionInput]));
+      if (conventionUses.length) prepared.conventionUses = conventionUses;
+      if (delivery) {
+        prepared.coverage = { ...delivery, held: [...held].sort() };
+        prepared.key = digest(canonical([prepared.key, delivery.fingerprint, prepared.coverage.held]));
+      } else if (held.size) {
+        prepared.held = [...held].sort();
+        prepared.key = digest(canonical([prepared.key, prepared.held]));
+      }
+      context.io.state.savePreparation(loaded, prepared);
+      context.io.captureUseCheck?.({ kind: 'prepared', task: task.task, key: prepared.key, official: current,
+        eligible, records, held: [...held], replacements });
       return {
-        workspace: task.workspace, task: task.task, result: 'prepared', ...prepared, changes,
-        preview, gaps: [...report.gaps, ...changes.pending], next: '提交既有评审流程',
+        workspace: task.workspace, task: task.task, result: 'prepared', ...prepared,
+        changes: held.size ? { ...changes, added: changes.added.filter(selectedChange), modified: changes.modified.filter(selectedChange),
+          deviations: selectedDecisions.deviations } : changes,
+        preview, decisions: selectedDecisions, gaps: [...report.gaps, ...changes.pending,
+          ...(held.size || delivery?.pending.length ? ['部分内容仍待核对，请查看准备回执'] : [])],
+        preparation: { eligible: eligible.map(row => row.id), held: [...held].sort(), limits },
+        sourceChecks: report.sourceChecks?.counts, next: '提交既有评审流程',
       };
     }
-    return {
-      ...summary, ...report, next: gaps.length || additional.length ? null : summary.next,
+    let trial: object = { state: 'unavailable' };
+    const trialTarget = task.knowledge.root && task.knowledge.id && task.knowledge.ref;
+    const contents = !action.review?.section && !context.io.trialBlocked && !gaps.length && !additional.length &&
+      (trialTarget || context.io.captureUseCheck) ? candidateContents(context, loaded, previous, changes) : undefined;
+    if (contents && trialTarget) {
+      trial = { state: contents.uncompiled ? 'unavailable' : contents.blocked.size || contents.pending ? 'limited' : 'readable',
+        revision: candidateViewRevision(contents), contentRevision: contents.contentRevision,
+        answered: context.io.state.trialReviewed?.(task.workspace, task.task, contents.contentRevision) ?? false };
+    }
+    const section = action.review?.section;
+    const write = context.io.state.write && authoringAvailable(context, loaded) &&
+      (!section || section === '/writeRevision' || section.startsWith('/writeReferences'))
+      ? writeSummary(authoringScope(context, loaded, previous, [...gaps, ...additional])) : undefined;
+    const currentFeedback = !section || section === '/current' || section.startsWith('/current/')
+      ? reviewFeedback(loaded, report, changes, [...gaps, ...additional], context.io.sources.read) : undefined;
+    const output = {
+      ...summary, ...report, ...write, current: currentFeedback, sourceCoverage: assessedCoverage && coverageDetails,
+      preparation: { eligible: eligible.map(row => row.id), held: [...held].sort(), limits },
+      next: gaps.length || additional.length ? null : summary.next,
       changes, comparison, decisions, baseline: task.knowledge.commit ?? null, official: target.commit ?? null,
       gaps: [...new Set([...report.gaps, ...changes.pending, ...decisions.pending])],
-      result: changes.conflicts.length || changes.pending.length || decisions.pending.length ? 'needs_more' : report.result,
+      result: changes.conflicts.length || changes.pending.length || decisions.pending.length || delivery?.pending.length
+        ? 'needs_more' : report.result,
     };
-  }
-  if (action.independent && action.command === 'resume') {
-    if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
-    const sources = summary.sources.map(source => ({
-      ...source, paths: task.scan?.ranges.filter(row => row.source === source.id).map(row => row.path) ?? [],
-    }));
-    const { item, input: version, revision } = summary.next!;
-    return {
-      workspace: task.workspace, task: task.task, result: 'waiting_for_analysis', goal: task.goal,
-      sources, next: { item, input: version, revision, question: task.goal },
-      gaps: task.sources.flatMap(source => source.limits ?? []),
-    };
-  }
-  if (action.uses) {
-    if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
-    const rows = [...(summary.inventory ?? []), ...(summary.candidate?.inventory ?? [])];
-    const members = uses(rows, action.uses);
-    const query = { uses: action.uses, members: members.map(row => row.id), snapshots: summary.sources.map(source => source.version) };
-    const step = context.io.state.record(task, {
-      id: digest(canonical([task.task, task.item, query])), source: '', path: '', query,
-    });
-    return { ...summary, result: 'ok', next: step.next, query: { ...query, members, ranges: summary.ranges } };
+    const revision = digest(canonical([task.workspace, task.task, task.guide, context.io.state.fingerprint(),
+      task.knowledge, target, action.at, values, [...gaps, ...additional], task.sources.map(source => [
+        source.id, sourceSnapshot(source), source.selection, source.managed?.scope,
+      ]), delivery?.fingerprint, context.check.mapping.authoring, context.ports?.authoring?.identity,
+      loaded.map(item => [item.task.item, item.observations.map(row => row.id),
+        item.submissions.map(row => [row.revision, digest(row.raw)])])]));
+    const response = reviewOutput(output, action.review ?? {}, revision);
+    if (section) return response;
+    context.io.captureUseCheck?.({ kind: 'reviewed', task: task.task, rows: loaded, official: previous, candidate: contents });
+    const writeReferences = 'writeReferences' in response ? response.writeReferences : write?.writeReferences.slice(0, 16)
+      .filter(reference => fitsJson(reference, 2048));
+    return { ...response, trial, writeRevision: write?.writeRevision, writeReferences,
+      writeReferencesTotal: write?.writeReferences.length };
   }
   if (action.command === 'resume' || action.command === 'status') {
-    const target = baseline(context);
     const adoptionStatus = action.command === 'status' && history.prepared
-      ? context.io.knowledge.adoption(history.prepared, target, context.io.knowledge.pages(target)) : undefined;
+      ? adoption(context, history) : undefined;
     return { ...summary, adoption: adoptionStatus, result: action.command === 'status' ? 'ok' : gaps.length ? 'paused' : 'waiting_for_analysis' };
   }
   const identity = { workspace: task.workspace, task: task.task, item: task.item };
@@ -393,13 +633,21 @@ export function investigate(context: Context, action: Action, input = '') {
     const content = revisions(submissions).result.get(entry.revision!)!;
     return {
       ...identity, result: 'ok', revision: entry.revision, input: content.input, content,
-      raw: entry.raw, dependencies: entry.dependencies, gaps: summary.gaps, next: summary.next,
+      raw: entry.raw, dependencies: entry.dependencies, gaps: summary.gaps,
+      next: summary.next && sourceReadNext(summary.next),
     };
   }
   if (action.command === 'submit') {
-    const proposal = validate(history, input);
+    const proposal = validate(history, input, batch => verifyReading(context.io.sources, history, batch));
+    requireCheckedUses(history, proposal.conventionUses, currentStep.next, context.io.conventions);
     const saved = context.io.state.submit(task, input, proposal, gaps);
-    const checked = saved.revision !== null && (rules(saved.candidate).length || saved.candidate?.cells?.length ||
+    if (context.io.captureUseCheck && saved.revision !== null && saved.revision === saved.next.revision) {
+      const before = saved.replay ? revisions(saved.history.submissions).result.get(saved.revision - 1) : currentStep.candidate;
+      if (canonical(candidateUseInput(before)) !== canonical(candidateUseInput(saved.candidate))) {
+        context.io.captureUseCheck({ kind: 'candidate-saved', task: task.task });
+      }
+    }
+    const checked = saved.revision !== null && (proposal.localDependencies?.length || rules(saved.candidate).length || saved.candidate?.cells?.length ||
       saved.candidate?.inventory?.length);
     const report = checked ? review([saved.history], gaps) : undefined;
     const hole = report?.checks.grid.holes[0];
@@ -407,7 +655,7 @@ export function investigate(context: Context, action: Action, input = '') {
     return {
       ...identity, result: saved.revision === null ? 'revision_conflict' :
         !saved.replay && rules(saved.candidate).length && report?.result === 'needs_more' ? 'needs_more' : 'accepted',
-      checks: report?.checks, plan: report?.plan,
+      checks: report?.checks, plan: report?.plan, sourceChecks: report?.sourceChecks?.counts,
       input: proposal.input, revision: saved.revision, replay: saved.replay,
       next: gaps.length ? null : next,
       gaps: [...new Set([...saved.gaps, ...gaps, ...report?.gaps ?? [],
@@ -415,24 +663,148 @@ export function investigate(context: Context, action: Action, input = '') {
     };
   }
   if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
-  const original = [...observations, ...locations(task)].find(value => value.id === action.evidence && value.digest);
+  if (action.command === 'read' && !action.independent && action.review?.section) {
+    return sourceReadEvidence(identity, currentStep.next, action.review);
+  }
+  const original = [...observations, ...locations(task), ...localReading([history]).locations]
+    .find(value => value.id === action.evidence && value.digest);
   if (action.evidence && !original) throw new Problem('invalid_arguments', '依据未在本项登记');
   const source = task.sources.find(entry => entry.id === (original?.source ?? action.source));
   if (!source) throw new Problem('out_of_scope', '来源未在本任务授权');
   const path = original?.path ?? relativePath(action.path!);
   if (!original && 'snapshot' in source) context.io.state.scan(task.workspace, task.task).include(source, path);
-  const { content, observation } = context.io.sources.read(task.task, source, path, original?.lines ?? action.lines);
+  const { content, observation, coverage } = context.io.sources.read(task.task, source, path, original?.lines ?? action.lines);
   if (original && observation.id !== original.id) throw new Problem('stale_input', '证据版本不一致');
-  const step = original ? advance(history) : context.io.state.record(task, observation);
+  const search = action.find && content !== undefined
+    ? findInSource(content, action.find, observation.lines, coverage?.remaining) : undefined;
+  const step = original || action.find ? currentStep : context.io.state.record(task, observation);
   const next = action.independent
     ? { item: task.item, revision: step.next.revision, input: step.next.input, question: task.goal }
-    : step.next;
+    : sourceReadNext(step.next);
   return {
     ...identity, result: content === undefined ? 'not_found' : 'ok', revision: step.next.revision,
-    input: step.next.input, next, gaps: action.independent ? [] : step.gaps, source: source.id,
+    input: step.next.input, next, ...(action.independent ? { gaps: [] } : sourceReadGaps(step.gaps)), source: source.id,
+    current: action.independent ? undefined :
+      sourceReadFeedback(source, observation, content, coverage, task.scan, observations, action.find),
     path: observation.path, lines: observation.lines, version: observation.version, digest: observation.digest,
-    evidence: content === undefined ? undefined : observation.id, content,
+    evidence: content === undefined || action.find ? undefined : observation.id,
+    content: action.find ? undefined : content, coverage, search,
     verified: content === undefined ? undefined : { source: source.id, path: observation.path, lines: observation.lines,
       version: observation.version, digest: observation.digest },
   };
+}
+
+function adoption(context: Context, history: History) {
+  const prepared = history.prepared!;
+  const byItem = Map.groupBy(prepared.conventionUses ?? [], use => use.item);
+  for (const [item, uses] of byItem) {
+    const current = item === history.task.item ? history :
+      context.io.state.histories(history.task.workspace, history.task.task, item)[0]!;
+    if (!checkedUses(current, uses, advance(current).next, context.io.conventions)) {
+      return { result: 'recheck', records: [] };
+    }
+  }
+  const target = baseline(context);
+  const status = context.io.knowledge.adoption(prepared, target, context.io.knowledge.pages(target));
+  if (!prepared.coverage || !context.io.coverage) return status;
+  const rows = context.io.state.histories(history.task.workspace, history.task.task, undefined, true);
+  const assessment = context.io.coverage(context.check, rows);
+  const original = new Map(prepared.coverage.checks.map(row => [row.id, row]));
+  const held = new Set(prepared.coverage.held);
+  return { ...status, coverage: { preparation: prepared.key, formal: assessment.formal,
+    restricted: assessment.restricted, retained: assessment.retained,
+    checks: assessment.items.filter(item => item.questions.length || item.disposition !== 'unresolved').map(item => {
+      const prior = original.get(item.id);
+      const withheld = item.candidate?.members.some(member => held.has(member.record));
+      const candidate = withheld ? 'held' : prior?.candidate;
+      const firstDifference = candidate && candidate !== 'unobserved'
+        ? candidate !== 'traced' ? 'candidate' : item.formal && item.formal.state !== 'traced' ? 'formal' : undefined
+        : undefined;
+      return { id: item.id, candidate, formal: item.formal, firstDifference,
+        recovered: !!firstDifference && item.formal?.state === 'traced', questions: item.questions };
+    }) } };
+}
+
+function resumeRaw(context: Context, history: History, step: ReturnType<typeof advance>, gaps: string[], options: ReviewOutput) {
+  if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
+  validateReviewOutput(options);
+  const { task } = history;
+  const store = context.io.state.scan(task.workspace, task.task);
+  const stored = task.scan?.items.some(work => work.item === task.item) ? store.surveyInput() : undefined;
+  const sources = stored?.sources ?? task.sources;
+  const ranges = stored?.ranges ?? task.scan?.ranges ?? [];
+  verifySurveyAccess(context, task, sources);
+  const material = independentMaterial(sourceSurvey(task.guide, sources, ranges), task.goal);
+  const { item, input, revision } = step.next;
+  const response = {
+    workspace: task.workspace, task: task.task, result: 'waiting_for_analysis', goal: task.goal,
+    next: { item, input, revision, question: task.goal },
+    investigation: task.scan?.items.find(row => row.item === item)?.investigation,
+    gaps: sources.flatMap(source => source.limits ?? []).slice(0, 8),
+  };
+  if (options.section) return { ...reviewOutput({ ...response, material }, options, step.next.input), ...response };
+  const listed = material.partitions.map(({ source: id, snapshot: version, members }) =>
+    ({ id, version, paths: members.map(row => row.path) }));
+  if (fitsJson([listed, material], 512 * 1024)) return { ...response, sources: listed, material };
+  return { ...response, material: {
+    question: task.goal, processing: task.guide, limited: true, section: '/material/partitions',
+  } };
+}
+
+function verifySurveyAccess(context: Context, task: Task, sources: Task['sources']) {
+  for (const [index, source] of sources.entries()) {
+    if ('snapshot' in source && source.files && !source.commit) {
+      context.io.sources.recheck(task, source, { phase: 'ready', source: index, cursor: 0 }, true);
+    }
+  }
+}
+
+function reverseQuery(context: Context, history: History, current: ReturnType<typeof advance>,
+    gaps: string[], name: string, options: ReviewOutput) {
+  if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
+  validateReviewOutput(options);
+  const { task } = history;
+  const store = context.io.state.scan(task.workspace, task.task);
+  const stored = task.scan?.items.some(work => work.item === task.item) ? store.surveyInput(name) : undefined;
+  const sources = stored?.sources ?? task.sources;
+  const ranges = stored?.ranges ?? task.scan?.ranges ?? [];
+  verifySurveyAccess(context, task, sources);
+  const local = [...stored?.local ?? task.scan?.localObservations ?? [], ...localReading([history]).observations];
+  const answer = sourceUses(sourceSurvey(task.guide, sources, ranges), stored?.rows ?? task.scan?.inventory ?? [], name, local);
+  const reading = (current.candidate?.inventory ?? []).filter(row => matchesUse(row, name));
+  const readings = new Map(reading.map(row => [row.id, row]));
+  const comparison = reading.length ? compare(task, reading, history.observations) : undefined;
+  const plans = new Map(comparison?.pairs.map(({ scan, read }) => [scan, readings.get(read)?.plan]));
+  const members = answer.members.map(row => plans.get(row.id) ? { ...row, plan: plans.get(row.id) } : row);
+  const query: NonNullable<History['observations'][number]['query']> = {
+    uses: name, members: answer.query.members.map(row => row.id), snapshots: answer.scope.map(part => part.snapshot),
+    coverage: answer.query.coverage === 'complete' ? 'complete' : 'limited', fingerprint: useFingerprint(answer.query),
+  };
+  const identity = { task: task.task, workspace: task.workspace, item: task.item, result: answer.status };
+  const details = { ...query, members, scope: answer.scope, unresolved: answer.unresolved, ranges, reading,
+    localMatches: answer.localMatches };
+  const sections = [
+    { section: '/query/members', total: members.length },
+    { section: '/query/scope', total: answer.scope.length },
+    { section: '/query/unresolved', total: answer.unresolved.length },
+    { section: '/query/ranges', total: ranges.length },
+    { section: '/query/reading', total: reading.length },
+    { section: '/query/localMatches', total: answer.localMatches.length },
+  ];
+  const brief = { uses: name, coverage: query.coverage, sections };
+  const revision = digest(canonical([identity, query.fingerprint, query.snapshots, current.next.revision,
+    reading, answer.localMatches.map(row => row.id)]));
+  const page = options.section ? reviewOutput({ ...identity, query: details }, options, revision) : undefined;
+  const saved = context.io.state.record(task, {
+    id: digest(canonical([task.task, task.item, query])), source: '', path: '', query,
+  });
+  if (!page) context.io.captureUseCheck?.({ kind: 'source-lookup', task: task.task, literal: name,
+    coverage: query.coverage!, members: members.length, localMatches: answer.localMatches.length });
+  const { evidence: _, ...next } = saved.next;
+  const response = { ...identity, next, gaps: saved.gaps.slice(0, 8) };
+  if (page) return { ...page, ...response, query: brief };
+  if (fitsJson(details, 512 * 1024)) return { ...response, query: details };
+  const partial = fitsJson([members, answer.scope, answer.unresolved, answer.localMatches], 256 * 1024)
+    ? { members, scope: answer.scope, unresolved: answer.unresolved, localMatches: answer.localMatches } : {};
+  return { ...response, query: { ...brief, ...partial, limited: true } };
 }

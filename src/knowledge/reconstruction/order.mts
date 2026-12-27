@@ -11,31 +11,31 @@ type Timing = {
 };
 
 const name = (row: Row) => row.version ? row.name + '.' + row.version : row.name;
-const final = (answer: Answer) => answer.effect.state === 'unchanged' ? answer.state : answer.effect.state;
-const identity = (row: Answer) => canonical([row.rule, row.branch, row.use]);
+const final = (answer: Answer) => !answer.effect.state || answer.effect.state === 'unchanged' ? answer.state : answer.effect.state;
+const identity = (row: Answer) => canonical([row.rule, row.branch, row.use, row.stage]);
 
 export function timing(inventory: Row[], branches: BranchRef[], answers: Answer[]) {
   const order: Timing[] = [];
   const questions: { ask: string; about: string; why: string; branch: string }[] = [];
   const messages = inventory.filter(row => row.kind === 'message');
   const index = new Map(answers.map(answer => [
-    canonical([answer.controls, answer.state, answer.event, answer.when, answer.use]), answer,
+    canonical([answer.controls, answer.state, answer.event, answer.when, answer.use, answer.stage]), answer,
   ]));
   function apply(row: Answer, state: string) {
-    return index.get(canonical([row.controls, state, row.event, row.when, row.use]));
+    return index.get(canonical([row.controls, state, row.event, row.when, row.use, row.stage]));
   }
   const asked = new Set<string>();
   for (const answer of answers) {
-    if (answer.effect.state === 'unchanged' || !answer.state || apply(answer, answer.effect.state)) continue;
-    const key = canonical([answer.controls, answer.event, answer.use]);
+    if (!answer.effect.state || answer.effect.state === 'unchanged' || !answer.state || apply(answer, answer.effect.state)) continue;
+    const key = canonical([answer.controls, answer.event, answer.use, answer.stage]);
     if (!asked.has(key)) {
       questions.push({ ask: '同样的请求再来一次会怎样', about: answer.event, why: '缺少重试后的结果', branch: answer.branch });
       asked.add(key);
     }
   }
   for (const { rule, branch } of branches) {
-    for (const sent of branch.effect.sends) {
-      const waiting = branch.effect.state;
+    for (const sent of branch.effect.sends ?? []) {
+      const waiting = branch.effect.state ?? 'unchanged';
       const request = messages.find(row => name(row) === sent && row.reply);
       const reply = request?.reply;
       const received = messages.find(row => name(row) === reply?.message && row.way === '接收');

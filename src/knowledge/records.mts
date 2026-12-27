@@ -1,5 +1,5 @@
-import type { Approval, Effect, Limit, Modality, Predicate, Window } from './model/semantics.mjs';
-export type Condition = { named: string[]; rest?: string; of?: string; unseen?: string[] };
+import type { Approval, Effect, Limit, Modality, Predicate, Scalar, Window } from './model/semantics.mjs';
+export type Condition = { named: Scalar[]; rest?: string; of?: string; unseen?: string[] };
 
 export type Identity = { namespace: string; key: string; period: string };
 export type Clause = {
@@ -40,4 +40,5 @@ export type Changes = {
   excluded: { subject: string; why: string }[]; pending: string[]; unknown: string[];
   decisions: unknown[]; affected: string[]; retest: string[]; conflicts: unknown[];
   deviations: unknown[];
+  blocked?: { record: string; member?: string; reason: 'pending' | 'conflict' }[];
 };

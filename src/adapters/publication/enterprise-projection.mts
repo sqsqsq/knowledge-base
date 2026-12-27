@@ -3,7 +3,8 @@ import type { Publication } from '../../publication/contracts.mjs';
 import { key } from '../../publication/lifecycle.mjs';
 import { allowedObjects } from '../../publication/plan.mjs';
 import { projectFormal } from '../../knowledge/projection/formal.mjs';
-import { identities, fieldId, localId } from '../../knowledge/projection/formal-identity.mjs';
+import { identities, clauseId, fieldId, localId } from '../../knowledge/projection/formal-identity.mjs';
+import { claimKey } from '../../knowledge/projection/clauses.mjs';
 import { objectType } from '../../knowledge/model/vocabulary.mjs';
 import { canonical } from '../../shared/values.mjs';
 import { legacyFieldKey, type FormalIdentity, type FormalMember, type FormalUse, type ProjectionEvent,
@@ -12,18 +13,36 @@ import { projectionFormat, type EnterpriseBinding, type ProjectionFile, type Pro
 import { eventKey, projectionFile } from '../../shared/projection-events.mjs';
 
 type ViewInput = Omit<ProjectionView, 'format' | 'revisions'>;
+type CoverageGap = Omit<Extract<ProjectionEvent, { kind: 'gap' }>, 'kind'>;
 const exact = /^([a-f0-9]{40}|[a-f0-9]{64})\/(.+?)(?:@\d+)?$/;
 
-function directory(records: readonly FormalMember[]): ProjectionSource {
+function directory(records: readonly FormalMember[], hidden?: ReadonlySet<string>): ProjectionSource {
+  const selected: FormalMember[] = [];
   const pages = new Map<string, FormalMember>();
   const ids = new Map<string, FormalIdentity>();
   const refs = new Map<string, FormalIdentity>();
   const usages = new Map<string, FormalUse[]>();
-  for (const row of records) {
+  for (const original of records) {
+    const record = original.record;
+    const filter = <T extends { id: string },>(items: T[] | undefined, member: (item: T) => string) =>
+      items?.filter(item => !hidden?.has(member(item)));
+    const local = (item: { id: string }) => localId(record.id, item.id);
+    const row = hidden?.size ? { ...original, record: {
+      ...record,
+      claims: filter(record.claims, item => clauseId(record, item)),
+      fields: filter(record.fields, item => fieldId(record, item)),
+      premises: filter(record.premises, local),
+      links: filter(record.links, local),
+      states: filter(record.states, local),
+      scenarios: filter(record.scenarios, item => item.id),
+      key: hidden.has(record.id + '.key') ? undefined : record.key,
+    } } : original;
+    selected.push(row);
     if (pages.has(row.record.id)) throw new Error('Duplicate member in the selected publication');
     pages.set(row.record.id, row);
-    for (const entry of identities(row.record, row.origin.revision)) {
-      const identity = { ...entry, visible: row.visible };
+    // Keep withheld identities for reference resolution without putting their payloads in the projection.
+    for (const entry of identities(original.record, original.origin.revision)) {
+      const identity = { ...entry, visible: row.visible && !hidden?.has(entry.id) };
       if (ids.has(identity.id) || refs.has(identity.ref)) throw new Error('Duplicate formal identity in the selected publication');
       ids.set(identity.id, identity);
       refs.set(identity.ref, identity);
@@ -65,7 +84,7 @@ function directory(records: readonly FormalMember[]): ProjectionSource {
     }
   }
   return {
-    members: () => records,
+    members: () => selected,
     lookup, owner,
     page: id => pages.get(id)?.visible ? pages.get(id)?.record : undefined,
     fields(ref, container) {
@@ -78,9 +97,15 @@ function directory(records: readonly FormalMember[]): ProjectionSource {
   };
 }
 
-export function projectAudience(view: ViewInput, members: readonly FormalMember[]): ProjectionFile {
+export function projectAudience(view: ViewInput, members: readonly FormalMember[],
+    gaps: readonly CoverageGap[] = [], hidden?: ReadonlySet<string>): ProjectionFile {
+  return projectRows(view, members, gaps, hidden);
+}
+
+function projectRows(view: ViewInput, members: readonly FormalMember[], gaps: readonly CoverageGap[],
+    hiddenClaims?: ReadonlySet<string>): ProjectionFile {
   const source = directory([...members].sort((a,b) =>
-    (a.origin.namespace + '/' + a.origin.path).localeCompare(b.origin.namespace + '/' + b.origin.path)));
+    (a.origin.namespace + '/' + a.origin.path).localeCompare(b.origin.namespace + '/' + b.origin.path)), hiddenClaims);
   const seen = new Set<string>();
   const proofs = new Map<string, boolean>();
   const state: ProjectionState = {
@@ -88,13 +113,20 @@ export function projectAudience(view: ViewInput, members: readonly FormalMember[
     noteProof: (id, visible) => { proofs.set(id, proofs.get(id) === true || visible); },
     proofUse: id => proofs.get(id),
   };
-  const restricted = view.restricted || members.some(row => !row.visible);
+  const restricted = view.restricted || !!hiddenClaims?.size || members.some(row => !row.visible);
   const events = new Map<string, ProjectionEvent>();
   for (const event of projectFormal(source, state, { restricted })) {
     const key = eventKey(event);
     const prior = events.get(key);
     if (prior && canonical(prior) !== canonical(event)) throw new Error('Conflicting projection events');
     events.set(key, event);
+  }
+  for (const { root, relation, direction, owner } of gaps) {
+    // A source investigation may report a gap at an already visible root. The unresolved
+    // endpoint and the source investigation details stay with the producer.
+    if (!seen.has(root) || !seen.has(owner)) continue;
+    const event = { kind: 'gap', root, relation, direction, owner } as const;
+    events.set(eventKey(event), event);
   }
   return projectionFile({ ...view, format: projectionFormat, restricted,
     revisions: [...new Set(members.filter(row => row.visible).map(row => row.origin.revision))].sort(),
@@ -103,21 +135,30 @@ export function projectAudience(view: ViewInput, members: readonly FormalMember[
 
 export function projectPublished(view: Manifest, configuration: Omit<ViewInput, 'target' | 'audience' | 'snapshot' | 'restricted'>,
     load: (object: string, revision: string) => FormalMember | undefined, concealed: readonly FormalMember[] = [],
-    withdrawn: readonly string[] = []) {
+    withdrawn: readonly string[] = [], gaps: readonly CoverageGap[] = []) {
   // The caller supplies the active (or explicitly registered historical) publication held in the authoritative ledger.
+  const withdrawnIds = new Set(withdrawn);
+  const hiddenClaims = new Set<string>();
   const rows = view.pages.filter(page => page.semantic).map(page => {
     const row = load(page.object,page.version);
     if (!row?.visible || row.record.id !== page.object || row.origin.revision !== page.version) {
       throw new Error('A published member cannot be read at its selected formal revision');
     }
+    if (withdrawnIds.size && identities(row.record, row.origin.revision)
+      .some(member => member.kind !== 'clause' && withdrawnIds.has(member.id))) return { ...row, visible: false };
+    // A carried page can still point to K before redaction. The page's sealed clause list survives restoration of authority.
+    const selected = page.clauses && new Set(page.clauses.map(claim => claim.id));
+    for (const claim of row.record.claims ?? []) {
+      const id = clauseId(row.record, claim);
+      const key = claimKey(row.record, claim);
+      if (withdrawnIds.has(id) || withdrawnIds.has(key) || selected && !selected.has(id)) hiddenClaims.add(id);
+    }
     return row;
   });
-  const hidden = new Set(withdrawn);
-  const selected = rows.map(row => hidden.size && identities(row.record,row.origin.revision).some(member => hidden.has(member.id))
-    ? { ...row, visible: false } : row);
   const privateRows = concealed.filter(row => !rows.some(publicRow => publicRow.record.id === row.record.id));
-  return projectAudience({ ...configuration, target: view.target, audience: view.audience,
-    snapshot: view.snapshot, restricted: !!view.limited }, [...selected, ...privateRows.map(row => ({ ...row, visible: false }))]);
+  return projectRows({ ...configuration, target: view.target, audience: view.audience,
+    snapshot: view.snapshot, restricted: !!view.limited }, [...rows, ...privateRows.map(row => ({ ...row, visible: false }))],
+    gaps, hiddenClaims);
 }
 
 export function bindPublished(publication: Publication, alias: string, principal: { tenant: string; reader: string },
@@ -132,7 +173,9 @@ export function bindPublished(publication: Publication, alias: string, principal
       ? [{ snapshot:item.promoted, observation:item.observation }] : []))).map(entry => [entry.snapshot,entry.observation]));
   if (!state.active) return;
   const views = state.versions.flatMap(manifest => {
-    if (state.blocked?.some(item => item === manifest.snapshot)) return [];
+    if (state.blocked?.some(item => item === manifest.snapshot) || target.authorizeRead && !target.authorizeRead({
+      action: 'read', target: target.id, audience: target.audience, manifest: manifest.snapshot,
+    })) return [];
     const observation = receipts.get(manifest.snapshot);
     if (observation?.projectionSnapshot !== manifest.snapshot || observation.exact !== 'visible' || !target.readback) return [];
     const view = readView({ target: target.id, audience: target.audience, snapshot: manifest.snapshot });

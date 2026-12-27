@@ -1,0 +1,161 @@
+import type { Checkpoint, Coverage, Intent, Obligation } from '../investigation/advance.mjs';
+import type { Inputs } from '../knowledge/model/semantics.mjs';
+import type { Difference, Page, RecordPage } from '../knowledge/records.mjs';
+import type { AcceptedReplacement } from '../knowledge/merge.mjs';
+import type { History } from '../app/production/item.mjs';
+import type { CandidateContents } from '../app/production/try-read-view.mjs';
+import type { ConventionTaskPin } from './convention-workspace.mjs';
+import type { FetchedV2, PointQuery, ReadStatus } from './reading.mjs';
+import type { TrialQuestion } from './try-read.mjs';
+
+export { useCheckV } from './workspace-version.mjs';
+export const useCheckProtocol = 'kb.use-check/1' as const;
+
+export type UseCheckTarget = { kind: 'candidate' } | { kind: 'prepared'; key: string };
+export type UseCheckSubject = UseCheckTarget | { kind: 'baseline' };
+export type UseCheckNote = { id: string; judgment: 'keep' | 'challenge' | 'defer'; reason: string; refs: string[] };
+export type UseCheckRequest = {
+  requestId: string;
+  at: string;
+  subject?: UseCheckTarget;
+  questions?: TrialQuestion[];
+  sources?: string[];
+  uses?: string[];
+  notes?: UseCheckNote[];
+  cursor?: string;
+};
+export type UseCheckSelection = Pick<UseCheckRequest, 'at' | 'subject'>;
+export type UseCheckPage = { section: string; cursor?: string; pageSize?: number };
+
+export type UseCheckPosition = { source: string; path: string; snapshot: string; version?: string; lines?: string; digest?: string };
+export type UseCheckPoint = Omit<PointQuery, 'uses' | 'knownInputs'> & { use?: string };
+export type UseCheckItem = {
+  id: string;
+  kind: 'source' | 'readback' | 'contract' | 'task';
+  basis: 'source' | 'candidate' | 'prepared' | 'author_check' | 'replay' | 'actual';
+  observation: 'present' | 'different' | 'missing' | 'incomplete' | 'unobserved';
+  support: 'literal' | 'computed' | 'unknown';
+  summary: string;
+  refs: string[];
+  point?: UseCheckPoint;
+  input?: Inputs;
+  position?: UseCheckPosition;
+  before?: unknown;
+  after?: unknown;
+  coverage?: Coverage;
+  questionId?: string;
+  outcome?: Obligation['outcome'];
+};
+export type UseCheckStop = 'complete' | 'actionable' | 'limited' | 'conflict' | 'waiting_decision' |
+  'cancelled' | 'budget' | 'stale_input' | 'unobserved';
+export type UseCheckNext = { kind: Intent['kind']; items: string[]; reason: string };
+export type UseCheckSummary = {
+  v: typeof useCheckProtocol;
+  subject?: UseCheckSubject['kind'];
+  at?: string;
+  stop: UseCheckStop;
+  coverage: Coverage;
+  counts?: { observed: number; compared: number; unresolved: number; remaining: number | null };
+  items?: UseCheckItem[];
+  next?: UseCheckNext[];
+  more: boolean;
+  nextCursor?: string;
+};
+
+// Stored identifiers are opaque to requests. Scope is derived from checked author permissions.
+export type UseCheckBinding = {
+  workspace: string; task: string; scope: string; subject: UseCheckSubject; revision: string;
+  questionScope?: string;
+};
+export type UseCheckReadback = {
+  questionId: string;
+  status: ReadStatus | 'stale_input';
+  materials: Extract<FetchedV2, { projection: 'record' }>[];
+  findings: unknown[];
+  gaps: string[];
+  next: Intent | null;
+};
+export type UseCheckObservation = {
+  question: TrialQuestion;
+  route: 'natural' | 'diagnostic' | 'readback';
+  refs: string[];
+  result: UseCheckReadback;
+  limit?: 'response_budget';
+};
+export type UseCheckOccurrence = {
+  ref: string; position: UseCheckPosition; memberRef?: string; point?: UseCheckPoint;
+  role?: 'positive' | 'background' | 'counterexample' | 'unknown';
+  input?: Inputs; actual?: unknown; knownAt?: string; eventAt?: string;
+};
+export type UseCheckSourceBatch = {
+  items: UseCheckItem[]; occurrences: UseCheckOccurrence[]; coverage: Coverage; cursor?: string;
+  pendingOrigins?: number[];
+};
+export type UseCheckOriginBinding = {
+  sourceRef: string;
+  position: UseCheckPosition & { version: string; lines: string; digest: string };
+  evidence: string;
+  memberRef: string;
+  point: UseCheckPoint;
+  role: NonNullable<UseCheckOccurrence['role']>;
+  // Existing typed input name to key in the original row. Values are obtained from S.
+  fields: Readonly<Record<string, string>>;
+  knownAt?: string;
+  eventAt?: string;
+};
+export type UseCheckFeedback = {
+  id: string; item?: string; version?: string; question?: TrialQuestion; point?: UseCheckPoint; input?: Inputs;
+  knownAt?: string; eventAt?: string; location?: string; refs?: string[];
+  projection?: { slot: string; value?: unknown; state: 'present' | 'missing' | 'unobserved' };
+  receipt?: string; coverage?: Coverage;
+  origin?: UseCheckOriginBinding;
+};
+type UseFeedbackQuery = { pin: ConventionTaskPin; refs?: readonly string[]; cursor?: string; pageSize: number };
+export type UseFeedbackPage = { items: UseCheckFeedback[]; coverage: Coverage; nextCursor?: string };
+export type UseFeedbackPort = { version: string; read(query: UseFeedbackQuery): UseFeedbackPage | undefined };
+
+export type UseCheckRun = {
+  summary: UseCheckSummary; items: UseCheckItem[]; checkpoint?: Checkpoint;
+  sourceCursor?: string; pendingQuestions?: TrialQuestion[];
+  view?: string; equivalents?: Record<string, string>; comparisons?: string[];
+  feedback?: UseCheckFeedbackProgress;
+  pendingSources?: string[];
+};
+export type UseCheckFeedbackKey = { id: string; stamp: string };
+export type UseCheckFeedbackProgress = {
+  version: string;
+  pending: UseCheckFeedbackKey[];
+  nextCursor?: string;
+  seenCursors: string[];
+};
+export type UseCheckAdvanceInput = {
+  binding: UseCheckBinding; at: string; input: string; items: UseCheckItem[];
+  remaining: number | null; previous?: UseCheckRun; notes?: readonly UseCheckNote[];
+  sourceCursor?: string; pendingQuestions?: TrialQuestion[];
+  feedback?: UseCheckFeedbackProgress;
+  pendingSources?: string[];
+};
+export type UseCheckEntry = {
+  key: string; at: string; input: string; requestId?: string; signature?: string;
+  run: UseCheckRun; questions: TrialQuestion[]; evidence: string[]; uses: string[];
+  feedback?: UseCheckFeedbackKey[];
+  originals?: UseCheckPosition[];
+};
+export type UseCheckGuard = { state: string; preceding?: string | null };
+export type UseCheckStore = {
+  capture(workspace: string, task: string, preparedKey?: string): string;
+  latest(binding: UseCheckBinding, at?: string): UseCheckEntry | undefined;
+  priorQuestions(binding: UseCheckBinding): TrialQuestion[];
+  authorQuestions?(workspace: string, task: string, scope: string, revision: string): TrialQuestion[];
+  request(binding: UseCheckBinding, requestId: string): (UseCheckEntry & { revision: string }) | undefined;
+  append(binding: UseCheckBinding, entry: UseCheckEntry, guard: UseCheckGuard): { entry: UseCheckEntry; replay: boolean };
+};
+
+// In-process inputs collected by ordinary production for its checked response.
+export type UseCheckCapture =
+  | { kind: 'scan-ready'; task: string }
+  | { kind: 'candidate-saved'; task: string }
+  | { kind: 'reviewed'; task: string; rows: History[]; official: Page[]; candidate?: CandidateContents }
+  | { kind: 'source-lookup'; task: string; literal: string; coverage: 'complete' | 'limited'; members: number; localMatches: number }
+  | { kind: 'prepared'; task: string; key: string; official: Page[]; eligible: Difference[]; records: RecordPage[];
+      held: readonly string[]; replacements: readonly AcceptedReplacement[] };

@@ -1,0 +1,4 @@
+{"决定":"approve","initialState":"PENDING","result":"HANDLED","assets":{"item-1":"OPEN"}}
+{"决定":"approve","initialState":"REJECTED","result":"IGNORED","assets":{"item-1":"REJECTED"}}
+{"决定":"reject","initialState":"NONE","result":"PENDING","assets":{"item-1":"REJECTED"}}
+{"决定":"approve","initialState":"NONE","result":"HANDLED","assets":{"item-1":"OPEN"}}

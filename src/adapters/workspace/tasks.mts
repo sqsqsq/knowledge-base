@@ -2,9 +2,12 @@ import { classifyStep } from '../../investigation/advance.mjs';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { advance, locations, Problem, type History, type Observation, type Task } from '../../investigation/item.mjs';
+import { advance, canonical, Problem, type History, type Observation, type Task, type validate } from '../../investigation/item.mjs';
 import type { Prepared } from '../knowledge.mjs';
 import { hydrateScan, scanCheckpoint, scanWork, startScan, type ScanPlan } from './scan-store.mjs';
+import { submissionDependencies, type WriteBatch, type WriteGroupReceipt, type WriteGuard,
+  type WriteReceipt, type WriteStore } from '../../app/production/write-store.mjs';
+import { retired } from './registration.mjs';
 
 const schema = `
   CREATE TABLE tasks (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, data TEXT NOT NULL);
@@ -63,13 +66,18 @@ function hasItems(db: DatabaseSync) {
   return !!db.prepare("SELECT 1 FROM pragma_table_info('observations') WHERE name='item'").get();
 }
 
-function get(db: DatabaseSync, workspace: string, id: string, item?: string, stored?: Task): History {
-  const row = db.prepare(stored ? 'SELECT workspace FROM tasks WHERE id=?' : 'SELECT workspace, data FROM tasks WHERE id=?').get(id);
+function taskRow(db: DatabaseSync, workspace: string, id: string, ownerOnly = false) {
+  const row = db.prepare(ownerOnly ? 'SELECT workspace FROM tasks WHERE id=?' : 'SELECT workspace, data FROM tasks WHERE id=?').get(id);
   if (!row) throw new Problem('invalid_arguments', '任务不存在');
   if (row.workspace !== workspace) throw new Problem('out_of_scope', '任务属于另一工作区');
+  return row;
+}
+
+function get(db: DatabaseSync, workspace: string, id: string, item?: string, stored?: Task, headOnly = false): History {
+  const row = taskRow(db, workspace, id, !!stored);
   const task: Task = stored ? { ...stored } : JSON.parse(row.data as string);
   const ready = !stored && scanCheckpoint(db, id)?.phase === 'ready';
-  const work = ready && item && item !== task.item ? scanWork(db, id, item) : undefined;
+  const work = ready && item && (headOnly || item !== task.item) ? scanWork(db, id, item) : undefined;
   if (task.workspace !== workspace || task.task !== id) throw new Problem('out_of_scope', '任务身份不一致');
   if (item && item !== task.item) {
     if (!work && !task.scan?.items.some(entry => entry.item === item)) throw new Problem('invalid_arguments', '工作项与任务不一致');
@@ -80,31 +88,42 @@ function get(db: DatabaseSync, workspace: string, id: string, item?: string, sto
   const params = multi ? [id, task.item] : [id];
   const observations = db.prepare('SELECT data FROM observations WHERE ' + filter + ' ORDER BY rowid').all(...params)
     .map(row => JSON.parse(row.data as string));
-  if (ready) hydrateScan(db, task, work, observations);
-  const submissions = db.prepare('SELECT revision, raw, dependencies FROM submissions WHERE ' + filter + ' ORDER BY rowid').all(...params)
+  if (headOnly && work) task.scan = { items: [work], inventory: [], facts: [], locations: [], ranges: [] };
+  else if (ready) hydrateScan(db, task, work, observations);
+  const submissions = headOnly ? [] : db.prepare('SELECT revision, raw, dependencies FROM submissions WHERE ' + filter + ' ORDER BY rowid').all(...params)
     .map(row => ({
       revision: row.revision as number | null, raw: row.raw as string,
       dependencies: JSON.parse(row.dependencies as string),
     }));
   const revisions = multi ? Object.fromEntries(db.prepare(
-    'SELECT item, max(revision) AS revision FROM submissions WHERE task=? AND revision IS NOT NULL GROUP BY item',
-  ).all(id).map(row => [row.item, row.revision])) : {};
-  const hasPrepares = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparations'").get();
+    'SELECT item, max(revision) AS revision FROM submissions WHERE ' + (headOnly ? filter : 'task=?') +
+    ' AND revision IS NOT NULL GROUP BY item',
+  ).all(...(headOnly ? params : [id])).map(row => [row.item, row.revision])) : {};
+  const hasPrepares = !headOnly && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='preparations'").get();
   const prepared = hasPrepares && db.prepare('SELECT data FROM preparations WHERE task=? ORDER BY rowid DESC LIMIT 1').get(id);
   return { task, observations, submissions, revisions,
     prepared: prepared ? JSON.parse(prepared.data as string) : undefined };
 }
 
-export function savePreparation(root: string, history: History, prepared: Prepared) {
+export function savePreparation(root: string, observed: History | History[], prepared: Prepared) {
+  const histories = [observed].flat();
+  const { task } = histories[0]!;
+  const steps = histories.map(row => advance(row).next);
   const db = open(root, true)!;
   try {
     transaction(db, () => {
-      const current = get(db, history.task.workspace, history.task.task, history.task.item, history.task);
-      if (JSON.stringify(current.revisions) !== JSON.stringify(history.revisions)) {
-        throw new Problem('stale_input', '准备期间工作项已更新');
+      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+      for (const [index, history] of histories.entries()) {
+        const current = get(db, task.workspace, task.task, history.task.item, history.task);
+        const expected = steps[index]!;
+        if (canonical(current.revisions) !== canonical(history.revisions) ||
+          advance({ ...current, submissions: [] }).next.input !== expected.input ||
+          current.submissions.filter(row => row.revision === null).length !== history.submissions.filter(row => row.revision === null).length) {
+          throw new Problem('stale_input', '准备期间工作项或证据已更新');
+        }
       }
       db.exec('CREATE TABLE IF NOT EXISTS preparations (task TEXT NOT NULL REFERENCES tasks(id), key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task,key))');
-      db.prepare('INSERT OR IGNORE INTO preparations VALUES (?,?,?)').run(history.task.task, prepared.key, JSON.stringify(prepared));
+      db.prepare('INSERT OR REPLACE INTO preparations VALUES (?,?,?)').run(task.task, prepared.key, JSON.stringify(prepared));
     });
   } finally {
     db.close();
@@ -139,7 +158,7 @@ export function histories(root: string, workspace: string, id?: string, item?: s
         for (const history of [...result]) {
           const list = db.prepare(`SELECT item FROM (
             SELECT item FROM submissions WHERE task=? UNION SELECT item FROM observations WHERE task=?
-          ) WHERE item<>?`).all(
+          ) WHERE item<>? ORDER BY item`).all(
             history.task.task, history.task.task, history.task.item,
           );
           for (const row of list) result.push(get(db, workspace, history.task.task, row.item as string, history.task));
@@ -156,6 +175,29 @@ export function histories(root: string, workspace: string, id?: string, item?: s
     // A crash can leave a hot journal. SQLite needs write access to roll it back.
     const sqliteReadonlyRollback = 776;
     if ((error as { errcode?: number }).errcode !== sqliteReadonlyRollback) throw error;
+    return read(true);
+  }
+}
+
+export function taskIds(root: string, workspace: string) {
+  function read(recover: boolean) {
+    const db = open(root, recover);
+    if (!db) return [];
+    try {
+      if (empty(db)) return [];
+      const partitioned = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_chunks'").get();
+      const large = partitioned ? `EXISTS (SELECT 1 FROM scan_chunks c WHERE c.task=t.id
+        GROUP BY c.task HAVING sum(length(CAST(c.data AS BLOB))) > ${16 * 1024 * 1024})` : '0';
+      return db.prepare(`SELECT id, ${large} AS large FROM tasks t WHERE workspace=? ORDER BY rowid`)
+        .all(workspace).map(row => ({ id: row.id as string, large: !!row.large }));
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    return read(false);
+  } catch (error) {
+    if ((error as { errcode?: number }).errcode !== 776) throw error;
     return read(true);
   }
 }
@@ -177,7 +219,7 @@ export function record(root: string, task: Task, observation: Observation) {
 }
 
 export function submit(
-  root: string, task: Task, raw: string, proposal: { input: string; revision: number; key: string }, gaps: string[],
+  root: string, task: Task, raw: string, proposal: ReturnType<typeof validate>, gaps: string[],
 ) {
   const db = open(root, true)!;
   try {
@@ -192,12 +234,129 @@ export function submit(
         throw new Problem('stale_input', '输入或预期修订已变化');
       }
       const revision = acceptance === 'ready' ? proposal.revision + 1 : null;
-      const dependencies = [...new Map([...locations(task), ...history.observations].map(entry => [entry.id, entry])).values()];
+      const dependencies = submissionDependencies(history, proposal.localDependencies);
       db.prepare('INSERT INTO submissions VALUES (?,?,?,?,?,?)').run(
         task.task, task.item, proposal.key, revision, raw, JSON.stringify(dependencies),
       );
       history.submissions.push({ revision, raw, dependencies });
       return { ...advance(history), revision, replay: false, history };
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function writeReceipt(db: DatabaseSync, task: string, request: string): WriteReceipt | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='write_receipts'").get()) return undefined;
+  const row = db.prepare('SELECT data FROM write_receipts WHERE task=? AND request=?').get(task, request);
+  return row && JSON.parse(row.data as string) as WriteReceipt;
+}
+
+export function readWrite(root: string, workspace: string, task: string, request: string) {
+  function read(recovery: boolean) {
+    const db = open(root, recovery);
+    if (!db) return undefined;
+    try {
+      db.exec('BEGIN');
+      if (empty(db)) return undefined;
+      taskRow(db, workspace, task, true);
+      return writeReceipt(db, task, request);
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    return read(false);
+  } catch (error) {
+    if ((error as { errcode?: number }).errcode !== 776) throw error;
+    return read(true);
+  }
+}
+
+export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteStore['commit']> {
+  const { workspace, task, request, at, input, scope, frame, access } = batch;
+  const db = open(root, true);
+  if (!db) throw new Problem('invalid_arguments', '任务不存在');
+  try {
+    return transaction(db, () => {
+      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+      taskRow(db, workspace, task, true);
+      const existing = writeReceipt(db, task, request);
+      if (existing) {
+        if (existing.scope !== scope) {
+          throw new Problem('out_of_scope', '编写回执超出当前授权范围');
+        }
+        if (existing.input !== input || existing.at !== at) throw new Problem('invalid_arguments', '请求号已经用于不同内容');
+        return { receipt: existing, replay: true };
+      }
+      const checkpoint = scanCheckpoint(db, task);
+      if (checkpoint && checkpoint.phase !== 'ready') throw new Problem('stale_input', '来源清点尚未完成');
+      const latest = new Map<string, WriteGuard>();
+      function current(item: string) {
+        const known = latest.get(item);
+        if (known) return known;
+        const row = get(db!, workspace, task, item, undefined, true);
+        const { next } = advance({ ...row, submissions: [] });
+        const step = { item, input: next.input, revision: row.revisions?.[item] ?? 0 };
+        latest.set(item, step);
+        return step;
+      }
+      function changed(expected: WriteGuard, now: WriteGuard) {
+        return expected.input !== now.input || expected.revision !== now.revision;
+      }
+      const groups = new Map<string, WriteGroupReceipt>();
+      const complete = new Set<string>();
+      const insert = db.prepare('INSERT INTO submissions VALUES (?,?,?,?,?,?)');
+      for (const group of batch.groups) {
+        const { id, items } = group;
+        if (groups.has(id)) throw new Problem('invalid_arguments', '编写组号重复');
+        const steps: WriteGuard[] = [];
+        if (items.some(item => item.status !== 'saved' && item.status !== 'unchanged')) {
+          groups.set(id, { id, items, steps, gaps: group.gaps });
+          continue;
+        }
+        if (group.requires?.some(parent => !complete.has(parent))) {
+          groups.set(id, { id, items: items.map(item => ({ ...item, ref: undefined, status: 'blocked',
+            reason: '前序变更未保存' })), steps });
+          continue;
+        }
+        const stale = group.guards.map(expected => ({ expected, current: current(expected.item) }))
+          .filter(pair => changed(pair.expected, pair.current));
+        if (stale.length) {
+          const changed = new Set(stale.map(pair => pair.expected.item));
+          const named = items.some(item => item.item !== undefined && changed.has(item.item));
+          groups.set(id, { id, steps, stale, items: items.map((item, index) => {
+            const affected = named ? !!item.item && changed.has(item.item) : index === 0;
+            return { ...item, ref: undefined, status: affected ? 'stale_input' : 'blocked',
+              reason: affected ? '工作项的材料或修订已变化' : '同组的其他变更已过期' };
+          }) });
+          continue;
+        }
+        const byItem = new Map(group.guards.map(guard => [guard.item, guard]));
+        const submitted = new Set<string>();
+        for (const { item, raw, proposal, dependencies } of group.submissions) {
+          const guard = byItem.get(item);
+          if (!guard || guard.input !== proposal.input || guard.revision !== proposal.revision || submitted.has(item)) {
+            throw new Problem('invalid_arguments', '编写组的提交与已核工作项不一致');
+          }
+          submitted.add(item);
+          const step = { ...guard, revision: guard.revision + 1 };
+          insert.run(task, item, proposal.key, step.revision, raw, JSON.stringify(dependencies));
+          steps.push(step);
+          latest.set(item, step);
+        }
+        groups.set(id, { id, items, steps, gaps: group.gaps });
+        complete.add(id);
+      }
+      const receipt = { request, at, input, scope, frame, access,
+        groups: [...groups.values()], observed: [...latest.values()] };
+      db.exec(`CREATE TABLE IF NOT EXISTS write_receipts (
+        task TEXT NOT NULL REFERENCES tasks(id), request TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task,request)
+      )`);
+      const data = JSON.stringify(receipt);
+      db.prepare('INSERT INTO write_receipts VALUES (?,?,?)').run(task, request, data);
+      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+      return { receipt: JSON.parse(data) as WriteReceipt, replay: false };
     });
   } finally {
     db.close();

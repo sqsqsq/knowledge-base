@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import type { Frame, Values } from './rules.mjs';
 import type { Row, Fact } from './inventory.mjs';
+import type { Scalar } from '../model/semantics.mjs';
 
 const load = createRequire(import.meta.url);
 type Card = { id: string; title: string; reasons: string[] };
@@ -73,7 +74,7 @@ export function calculations(frame: Frame) {
     });
     return check('coverage', observations, {}, frame.subject);
   }
-  function matrix(subject: string, points: Record<string, string>[], rows: MatrixRow[]) {
+  function matrix(subject: string, points: Record<string, Scalar>[], rows: MatrixRow[]) {
     return check('matrix', rows.map(row => ({ ref: row.id, locator: row.id, data: row })), { points }, subject);
   }
   function follow(finding: Finding, note?: { text: string; refs: string[] }) {

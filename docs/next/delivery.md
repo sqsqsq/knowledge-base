@@ -40,14 +40,16 @@ knowledge-base/
 ```text
 kb-workspace.zip                     通用工作区
 ├─ kb.cmd、AGENTS.md、使用说明.md
-├─ .agents/kb/guide.md               生产与查询共用指引
+├─ .agents/kb/                      共用指引 guide.md 与调查提议 conventions.md
 ├─ .claude/、.codex/、.dsh/、.pi/     宿主入口，按宿主加载方式验证
 └─ kit/
    ├─ version.json                   工作区发行信息
    ├─ api/workspace.mjs              受管工作区装配入口
    ├─ api/access.mjs                 共用的读侧入口
    ├─ api/index.mjs                  正式语义投影入口
+   ├─ api/conventions.mjs 等        技术约定、受管装配与来源覆盖入口
    ├─ cli/kb-index.cmd               封存索引的受管构建命令
+   ├─ cli/kb-conventions.mjs         本地技术约定提议与试查
    └─ 运行闭包、规则、第三方依赖及许可
 
 kb-access.zip                        通用只读工具
@@ -63,6 +65,12 @@ kb-access.zip                        通用只读工具
 [学习打包脚本](../../scripts/package-tutor.mjs)另有 `kb-tutor.zip` 指引模板和 `kb-tutor-demo.zip` 体验材料。前者按需接已有只读工具，后者只用于演示。旧工作区和只读体验 ZIP、评审手册、研发源码包都不列入正式运行依赖。题解和评测反例不能作为默认输入随包安装。
 
 **制品判定。** 以此次构建回执的 `archive` 路径、ZIP 的 SHA-256 及两包相同的来源指纹核对制品。两份正式 ZIP 输出到 `dist/releases/<软件版本>-<来源指纹>/`。此前留下的 `dist` 根同名 ZIP 或散装工作区可继续保留，用本轮回执避免误取。实际解压、版本记录及入口验证按[本轮归档的验收](../development.md#本轮归档的验收)执行。
+
+### 新版解包入口与兼容
+
+按配对归档解压到两个独立目录。核软件版本、角色、实际来源指纹和运行时。0.2.0 的工作区根用 `kb.cmd status --json` 确认空状态，用[使用说明](../../skills/workspace/使用说明.md)登记获准来源，原位读证、分页评审和准备差异。工作区有 `kit/cli/kb-index.cmd` 和以 Node.js 24 运行的 `kit/cli/kb-conventions.mjs`，共同指引在 `.agents/kb/`。企业适配从同一个安装的 `kit/api/` 和随包声明引入。独立只读根运行 `kb-access.cmd` 或导入 `kit/api/access.mjs`，只挂载获准的封存读取或可信企业绑定。详见[新版公开契约](contracts.md#新版逻辑契约)。
+
+已使用的 W 先按[迁移预检](../contracts/interfaces.md#工作区迁移)核版本、历史授权和唯一写端。可用的旧包用于历史复查或兼容回退。从旧 W 读结果、安装中的 R、当前 K 及已启用 M 分别核对。受管来源、实际企业组合和套件任务的登记由其原责任系统复核。只读数据可按授权重建或切回仍可用快照，旧游标遇到授权或索引口径变化时重新查询。
 
 ## ③ 内网集成开发仓
 
@@ -91,7 +99,7 @@ knowledge-base-enterprise/
 └─ deployment/               按受众安装、升级与恢复
 ```
 
-`upstream/` 可仅为构建输入，不要求把 ZIP 提交到企业 Git。企业适配通过受管装配进入，禁止从待扫描业务仓或模型建议发现并执行插件。生产侧的装配、固定版本与覆盖回执见[受管生产端口](production-ports.md)。内网业务对象、术语实例、规则与已采纳的条件进 K。只有受管的新语义及其兼容解释才由扩展声明。专业套件的实际提交、审批与接收代码仍在其原工程。
+`upstream/` 可仅为构建输入，不要求把 ZIP 提交到企业 Git。企业适配通过受管装配进入，禁止从待扫描业务仓或模型建议发现并执行插件。v3.1 将可复用的识别规则、调查指引和独立判据分别交由现有 frameworks、guidance 和相应测试流程维护。assembly 锁定实际组合 R，需保密的材料继续就地验证，按[提议、装配与影响契约](technical-conventions.md)对账。生产侧的装配、固定版本与覆盖回执见[受管生产端口](production-ports.md)。内网业务对象、术语实例、规则与已采纳的条件进 K。只有受管的新语义及其兼容解释才由扩展声明。专业套件的实际提交、审批与接收代码仍在其原工程。
 
 **改动归属示例。** 私有消息注解改版，优先修改框架适配及相应真实对照。某机构的业务例外改变，修改获准决定和 K。通用程序把“发起请求”和“实际送达”混为一项，修通用语义与校验。专业套件在最后组装时删掉已取回的条件，改专业流程并重验实物。
 

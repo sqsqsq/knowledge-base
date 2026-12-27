@@ -7,10 +7,10 @@ import { selection, type Ports } from '../../app/ports.mjs';
 import { blobs, head } from '../git.mjs';
 import { relativePath } from './material.mjs';
 import { openManaged, managedRead } from './managed.mjs';
-import type { Member } from '../../ports/source.mjs';
+import { maxParseBytes as maxFile, maxVerifiableBytes, oversizedMember, unverifiableMember, type Member } from '../../ports/source.mjs';
 export type { Member } from '../../ports/source.mjs';
 
-export const maxFile = 2 * 1024 * 1024;
+export { maxFile };
 export { maxBatchBytes, maxBatchMembers } from '../../ports/source.mjs';
 const supported = /\.(?:js|cjs|mjs|ts|py|md|markdown)$/i;
 
@@ -37,7 +37,7 @@ export function skipped(path: string, reason: string): Member {
 
 export function versionedMember(entry: TreeEntry): Member {
   if (!entry.regular) return skipped(entry.path, '链接或子模块未读取');
-  if (entry.size > maxFile) return skipped(entry.path, '文件超过 2 MiB');
+  if (entry.size > maxFile) return { ...skipped(entry.path, oversizedMember), key: entry.object };
   return { path: relativePath(entry.path), key: entry.object, size: entry.size };
 }
 
@@ -57,7 +57,7 @@ function directoryBytes(source: SourceVersion, path: string) {
     if (!entry || entry.isSymbolicLink()) throw new Problem('stale_input', '原成员已移除或变为链接');
   }
   const before = lstatSync(current);
-  if (!before.isFile() || before.size > maxFile) throw new Problem('stale_input', '原成员不再是可读取的普通文件');
+  if (!before.isFile() || before.size > maxVerifiableBytes) throw new Problem('stale_input', '原成员已变化');
   const bytes = readFileSync(bounds(source, path));
   const after = lstatSync(current);
   if (before.size !== after.size || bytes.length !== after.size || before.ino !== after.ino ||
@@ -67,7 +67,9 @@ function directoryBytes(source: SourceVersion, path: string) {
   return bytes;
 }
 
-export function* directoryMembers(source: SourceVersion, boundary = ''): Generator<Member> {
+export type DirectoryMember = Member & { permissionDenied?: true };
+
+export function* directoryMembers(source: SourceVersion, boundary = '', checkAccess = false): Generator<DirectoryMember> {
   if (realpathSync.native(source.root) !== source.root) throw new Problem('out_of_scope', '来源实际位置已变化');
   const allowed = source.selection && new Set(source.selection.paths);
   const folders = new Set<string>();
@@ -75,14 +77,19 @@ export function* directoryMembers(source: SourceVersion, boundary = ''): Generat
     const parts = name.split('/');
     for (let index = 1; index < parts.length; index++) folders.add(parts.slice(0, index).join('/'));
   }
-  function* visit(prefix: string): Generator<Member> {
+  function unread(path: string, why: string, error: unknown): DirectoryMember {
+    const member = skipped(path, why);
+    const code = (error as NodeJS.ErrnoException).code;
+    return checkAccess && (code === 'EACCES' || code === 'EPERM') ? { ...member, permissionDenied: true } : member;
+  }
+  function* visit(prefix: string): Generator<DirectoryMember> {
     let entries;
     try {
       if (prefix) bounds(source, prefix.slice(0, -1));
       entries = readdirSync(join(source.root, prefix), { withFileTypes: true });
     } catch (error) {
       if (!prefix || error instanceof Problem) throw error;
-      yield skipped(prefix, '子目录无法列出，以下成员未核');
+      yield unread(prefix, '子目录无法列出，以下成员未核', error);
       return;
     }
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -96,16 +103,17 @@ export function* directoryMembers(source: SourceVersion, boundary = ''): Generat
         if (boundary && compareMembers(path, boundary) <= 0) continue;
         try {
           const info = lstatSync(join(source.root, path));
-          if (info.size > maxFile) {
-            yield skipped(path, '文件超过 2 MiB');
+          if (info.size > maxVerifiableBytes) {
+            yield skipped(path, unverifiableMember);
             continue;
           }
           const bytes = directoryBytes(source, path);
-          yield { path, key: digest(bytes), size: bytes.length };
+          yield bytes.length > maxFile ? { ...skipped(path, oversizedMember), key: digest(bytes) } :
+            { path, key: digest(bytes), size: bytes.length };
         } catch (error) {
           if (error instanceof Problem) throw error;
           if (!(error as NodeJS.ErrnoException).code) throw error;
-          yield skipped(path, '建任务时未读取');
+          yield unread(path, '建任务时未读取', error);
         }
       } else yield skipped(path, '非常规文件未读取');
     }
@@ -126,18 +134,39 @@ export function compareMembers(a: string, b: string) {
 export const canParse = (path: string, ports?: Ports) => supported.test(path) || !!ports?.facts;
 
 export function readMembers(source: SourceVersion, members: Member[], ports?: Ports) {
-  const ready = members.filter(member => member.key && canParse(member.path, ports));
-  if (source.managed) return new Map(ready.map(member => {
-    if (!member.remote) throw new Problem('stale_input', '未固定原位读取位置');
-    return [member.path, Buffer.from(managedRead(ports?.sourceProvider, source, member.remote))] as const;
-  }));
-  if (source.commit) return blobs(source.root, ready.map(member =>
-    ({ path: member.path, object: member.key!, size: member.size, regular: true })));
-  const result = new Map<string, Buffer>();
-  for (const member of ready) {
-    const bytes = directoryBytes(source, member.path);
-    if (digest(bytes) !== member.key) throw new Problem('stale_input', '普通文件版本已变化，请重新固定来源');
-    result.set(member.path, bytes);
+  const ready = members.filter(member => member.key && !member.skipped);
+  const contents = new Map<string, Buffer>();
+  const gaps = new Map<string, string>();
+  if (source.commit) {
+    function readGit(batch: Member[]) {
+      try {
+        for (const [path, bytes] of blobs(source.root, batch.map(member =>
+          ({ path: member.path, object: member.key!, size: member.size, regular: true })))) contents.set(path, bytes);
+      } catch {
+        if (batch.length === 1) gaps.set(batch[0]!.path, 'Git 对象不可读');
+        else {
+          const middle = Math.floor(batch.length / 2);
+          readGit(batch.slice(0, middle));
+          readGit(batch.slice(middle));
+        }
+      }
+    }
+    if (ready.length) readGit(ready);
+  } else for (const member of ready) {
+    try {
+      if (source.managed) {
+        if (!member.remote) throw new Problem('stale_input', '未固定原位读取位置');
+        contents.set(member.path, Buffer.from(managedRead(ports?.sourceProvider, source, member.remote)));
+      } else {
+        const bytes = directoryBytes(source, member.path);
+        if (digest(bytes) !== member.key) throw new Problem('stale_input', '普通文件版本已变化，请重新固定来源');
+        contents.set(member.path, bytes);
+      }
+    } catch (error) {
+      if (error instanceof Problem && error.result !== 'unavailable') throw error;
+      if (!(error instanceof Problem) && !(error as NodeJS.ErrnoException).code) throw error;
+      gaps.set(member.path, error instanceof Problem ? error.message : '成员原文当前不可读');
+    }
   }
-  return result;
+  return { contents, gaps };
 }

@@ -47,6 +47,115 @@ const config = { format: 1, sources: [{ id: 'catalog', kind: 'managed' }] };
 const command = ['build', '--source', 'catalog', '--goal-file', '-'];
 const goal = '领取展品的处理范围';
 
+test('managed local observations supplement private program and compare with independent pinned reading', () => {
+  const call = installation('局部观察');
+  const profile = { local: true };
+  assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config), profile).result.result, 'applied');
+  const task = call(command, goal, profile).result;
+  assert.deepEqual(task.inventory.filter(row => row.kind === 'exit' && row.path === 'feed.flow').map(row => row.returns),
+    ['WAIT', 'READY']);
+  assert.ok(task.inventory.some(row => row.kind === 'use' && row.uses === 'dispatch'));
+  assert.equal(task.localObservations[0].fact.kind, 'registration');
+  assert.equal(task.localObservations[0].by, 'managed');
+  const item = task.items.find(row => row.investigation?.kind === 'observation').item;
+  const independent = call(['resume', task.task, '--item', item, '--independent'], '', profile).result;
+  assert.equal(independent.localObservations, undefined);
+  const path = ['read', task.task, '--item', item, '--source', 'catalog', '--path', 'feed.flow', '--lines', '1-1', '--independent'];
+  const original = call(path, '', { ...profile, current: 'updated' }).result;
+  assert.equal(original.content, 'route pack');
+  const { at, fact } = task.localObservations[0];
+  const body = { workspace: task.workspace, task: task.task, item, input: original.input, revision: original.revision,
+    localObservations: { observationV: 1, observations: [{ at, fact }] } };
+  const submit = ['submit', task.task, '--item', item, '--file', '-'];
+  const stale = structuredClone(body);
+  stale.localObservations.observations[0].at.snapshot = 'updated';
+  assert.equal(call(submit, JSON.stringify(stale), profile).error, 'stale_input');
+  const saved = call(submit, JSON.stringify(body), profile).result;
+  assert.equal(saved.revision, 1);
+  const report = call(['review', task.task], '', profile).result;
+  assert.equal(report.sourceChecks.comparison[0].state, 'matched');
+  assert.equal(report.sourceChecks.reading.observations[0].by, 'read');
+  assert.equal(call(['resume', task.task, '--item', item, '--uses', 'dispatch'], '', { ...profile, deniedPath: 'feed.flow' })
+    .error, 'out_of_scope');
+});
+
+test('stored review pages reject narrowed managed scope and stale fixed members', () => {
+  const call = installation('受管分段读权');
+  assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config)).result.result, 'applied');
+  const task = call(command, goal).result;
+  for (const section of ['/facts', '/locations', '/ranges']) {
+    const args = ['review', task.task, '--section', section, '--page-size', '1'];
+    const first = call(args, '', { current: 'updated' }).result.review;
+    assert.ok(first.nextCursor);
+    const resume = [...args, '--cursor', first.nextCursor];
+    assert.equal(call(resume, '', { current: 'updated' }).result.review.records[0].key, '1');
+    for (const profile of [{ scope: 'narrowed' }, { unlistedPath: 'feed.flow' }, { deniedPath: 'feed.flow' }]) {
+      assert.equal(call(args, '', profile).error, 'out_of_scope');
+      assert.equal(call(resume, '', profile).error, 'out_of_scope');
+    }
+    assert.equal(call(resume, '', { changedPath: 'feed.flow' }).error, 'stale_input');
+  }
+});
+
+test('managed member withdrawal blocks task output and expanded queries, with healthy items still readable', () => {
+  const call = installation('受管成员失权');
+  assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config)).result.result, 'applied');
+  const task = call(command, goal, { example: 'linked' }).result;
+  const target = task.inventory.find(row => row.path === 'feed.flow' && row.kind === 'entry');
+  assert.ok(task.inventory.some(row => row.path === 'caller.js' && row.matches?.includes(target.id)));
+  function itemAt(path) {
+    const row = task.inventory.find(row => row.path === path && row.kind === 'exit');
+    return task.items.find(item => item.rows.includes(row.id)).item;
+  }
+  const healthy = itemAt('note.md');
+  const linked = itemAt('caller.js');
+  const profile = { example: 'linked', deniedPath: 'feed.flow' };
+  assert.ok(call(['resume', task.task, '--uses', 'dispatch'], '', { example: 'linked' }).result.query.members.length);
+  for (const args of [
+    ['review', task.task], ['review', task.task, '--section', '/inventory'],
+    ['review', task.task, '--section', '/items'], ['status', task.task], ['resume', task.task, '--item', linked],
+    ['resume', task.task, '--uses', 'dispatch'], ['resume', task.task, '--uses', 'dispatch', '--item', healthy],
+    ['resume', task.task, '--independent', '--item', healthy],
+  ]) assert.equal(call(args, '', profile).error, 'out_of_scope', args.join(' '));
+  const receipt = call(['resume', task.task, '--item', healthy], '', profile);
+  assert.equal(receipt.error, undefined);
+  assert.ok(receipt.result.inventory.some(row => row.path === 'note.md'));
+  assert.ok(!JSON.stringify(receipt.result).includes('feed.flow'));
+});
+
+test('recorded managed member unavailability keeps healthy members usable without bypassing read verification', () => {
+  const call = installation('受管成员已有缺口');
+  const example = { example: 'availability' };
+  const unavailable = { ...example, readFailure: { path: 'b.md', status: 'unavailable' } };
+  assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config), unavailable).result.result, 'applied');
+  const task = call(command, goal, unavailable).result;
+  assert.equal(task.result, 'waiting_for_analysis');
+  assert.equal(task.ranges.find(range => range.path === 'b.md').raw, 'unavailable');
+  const row = task.inventory.find(entry => entry.kind === 'exit' && entry.path === 'a.js');
+  const item = task.items.find(work => work.rows.includes(row.id)).item;
+  for (const scope of [[], ['--item', item]]) {
+    const query = call(['resume', task.task, ...scope, '--uses', 'dispatch'], '', unavailable);
+    assert.equal(query.result?.result, 'needs_more', query.error);
+    assert.equal(query.result.query.coverage, 'limited');
+    assert.deepEqual(query.result.query.members.map(member => member.path), ['a.js']);
+  }
+  const independent = call(['resume', task.task, '--item', item, '--independent'], '', unavailable);
+  assert.ok(independent.result.material.partitions[0].members.some(member => member.path === 'b.md' && member.raw === 'unavailable'));
+  for (const section of ['/facts', '/locations', '/ranges']) {
+    const page = call(['review', task.task, '--section', section], '', unavailable);
+    assert.equal(page.result?.result, 'ok', page.error);
+    assert.ok(page.result.review.records.some(record => record.value.path === 'a.js'));
+    if (section === '/ranges') assert.ok(page.result.review.records.some(record => record.value.path === 'b.md' &&
+      record.value.raw === 'unavailable'));
+    else assert.ok(page.result.review.records.every(record => record.value.path !== 'b.md'));
+  }
+  const review = ['review', task.task, '--section', '/facts'];
+  assert.equal(call(review, '', { ...example, deniedPath: 'b.md' }).error, 'out_of_scope');
+  assert.equal(call(review, '', { ...example, readFailure: { path: 'b.md', status: 'version_mismatch' } }).error, 'stale_input');
+  assert.equal(call(review, '', { ...example, wrongBytesPath: 'b.md' }).error, 'unavailable');
+  assert.equal(call(review, '', { ...example, readFailure: { path: 'a.js', status: 'unavailable' } }).error, 'unavailable');
+});
+
 test('statically installed production ports enumerate and resume a managed snapshot in the same workspace', t => {
   const call = installation('接续工作区');
   assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config)).result.result, 'applied');
@@ -157,6 +266,15 @@ test('oversize managed members record coverage while ordinary changes remain usa
   assert.equal(call(['init', '--config-file', '-', '--apply'], JSON.stringify(config), initial).result.result, 'applied');
   const before = call(command, goal, initial).result;
   assert.ok(before.ranges.some(row => row.path === 'large.md' && row.status === 'partial'));
+  const readable = call(command, goal, initial).result;
+  const read = (task, lines = '1-1') => ['read', task.task, '--item', task.next.item,
+    '--source', 'catalog', '--path', 'large.md', '--lines', lines];
+  const fixed = call(read(readable), '', updated).result;
+  assert.equal(fixed.result, 'ok');
+  assert.equal(fixed.version, 'initial');
+  assert.equal(fixed.content, '# 冻结原文');
+  assert.equal(call(read(readable, '2-2'), '', updated).error, 'unavailable');
+  assert.equal(call(read(readable), '', { ...updated, denyHistory: true }).error, 'out_of_scope');
   const compare = extra => call([...command, '--previous', before.task], goal, { ...updated, ...extra });
   function verify(result) {
     assert.equal(result.error, undefined);
@@ -168,7 +286,9 @@ test('oversize managed members record coverage while ordinary changes remain usa
     assert.ok(latest.ranges.some(row => row.path === 'normal.md' && row.status === 'scanned'));
     assert.ok(latest.ranges.some(row => row.path === 'grow.md' && row.status === 'partial'));
     assert.ok(latest.ranges.some(row => row.path === 'shrink.md' && row.status === 'scanned'));
-    assert.equal(result.calls.some(([op, , path]) => op === 'read' && ['grow.md', 'large.md'].includes(path)), false);
+    const oversized = new Set(['initial:shrink.md', 'initial:large.md', 'updated:grow.md', 'updated:large.md']);
+    assert.equal(result.calls.some(([op, version, path]) => op === 'read' && oversized.has(version + ':' + path)), false);
+    assert.ok(result.calls.some(([op, version, path]) => op === 'read' && version === 'initial' && path === 'grow.md'));
     return diff;
   }
   const sealed = verify(compare());
@@ -187,6 +307,7 @@ test('oversize managed members record coverage while ordinary changes remain usa
     db.close();
   }
   const priorShape = verify(compare());
+  assert.equal(call(read(before), '', updated).error, 'unavailable');
   assert.equal(compare({ ghost: true }).error, 'unavailable');
   t.diagnostic(JSON.stringify({ sealed, earlierCheckpoint: priorShape, unlistedDiffBlocked: true }));
 });
@@ -228,7 +349,12 @@ test('a managed rename can reuse a path on either side while preserving explicit
         assert.equal(successor(old[outcome]), moved[outcome], outcome + ' must follow the explicit rename');
       }
       if (example === 'archive') {
-        assert.deepEqual(latest.incremental.added.slice().sort(), Object.values(itemsAt(latest, 'current.flow')).sort());
+        const replacement = latest.items.filter(item => item.investigation?.path === 'current.flow').map(item => item.item);
+        assert.deepEqual(latest.incremental.added.slice().sort(),
+          [...Object.values(itemsAt(latest, 'current.flow')), ...replacement].sort());
+        for (const item of before.items.filter(item => item.investigation?.path === oldPath)) {
+          assert.equal(latest.items.find(row => row.item === successor(item.item))?.investigation.path, movedPath);
+        }
       } else {
         const removed = itemsAt(before, 'current.flow');
         assert.deepEqual(Object.keys(removed).sort(), ['READY', 'WAIT']);

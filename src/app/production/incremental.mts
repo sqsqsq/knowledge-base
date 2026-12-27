@@ -1,4 +1,3 @@
-import { advance, type Query } from '../../investigation/advance.mjs';
 import { canonical, Problem, type History, type Task } from './item.mjs';
 import type { Row, Scan } from '../../knowledge/inventory.mjs';
 import type { Page } from '../../knowledge/records.mjs';
@@ -7,11 +6,12 @@ import { revisions } from '../../knowledge/revisions.mjs';
 import { evidenceSource, storedEvidence } from '../../knowledge/merge.mjs';
 import { sourceImpact } from './source-impact.mjs';
 import type { SourceDifference } from './io.mjs';
+import { matchesUseTarget } from '../../knowledge/reconstruction/flow.mjs';
+import { compareSurvey, matchesUse, sourceUses } from '../../knowledge/reconstruction/source-survey.mjs';
+import { sourceSurvey, useFingerprint } from './survey.mjs';
 
 export function uses(rows: Row[], name: string) {
-  return rows.filter(row => row.kind === 'use' && row.uses === name ||
-    row.kind === 'event' && row.on === name ||
-    row.kind === 'message' && [row.name, row.name + '.' + row.version].includes(name));
+  return rows.filter(row => matchesUse(row, name));
 }
 
 type Artifact = { id: string; state: 'active' | 'completed'; refs: string[]; owner: string;
@@ -37,21 +37,23 @@ function index(source: Scan) {
   const rows = new Map(source.inventory.map(row => [row.id, row]));
   const tests = new Map(source.facts.map(fact => [fact.id, fact.test]));
   const proofs = new Map(source.locations.map(ref => [ref.id, ref]));
-  const items = source.items.map(work => {
-    const related = work.rows.map(id => rows.get(id)!);
-    const exit = related.find(row => row.kind === 'exit')!;
+  const items = source.items.flatMap(work => {
+    if (work.investigation) return [];
+    const related = work.rows.flatMap(id => rows.has(id) ? [rows.get(id)!] : []);
+    const exit = related.find(row => row.kind === 'exit');
+    if (!exit) return [];
     const conditions = exit.when?.map(([guard, yes]) => [tests.get(guard), yes]);
     const decision = { conditions, returns: exit.returns, effects: exit.effects, status: exit.status,
       did: exit.did, exceptions: exit.exceptions, negations: exit.negations };
     const subject = canonical([exit.source, exit.entry, exit.clause]);
     const proof = work.evidence.map(id => proofs.get(id)!);
-    return { work, related, exit, subject, decision, proof };
+    return [{ work, related, exit, subject, decision, proof }];
   });
   return items;
 }
 
 type Tracked = { item: string; currentItem?: string; uses: string; before: string[]; after: string[];
-  changed: boolean; complete: boolean; evidence: string[]; unresolved: string[]; basis: string[] };
+  changed: boolean; complete: boolean; evidence: string[]; unresolved: string[]; basis: string[]; fingerprint: string };
 
 function anchor(ref: { source?: string; location?: string; digest?: string }) {
   return canonical([ref.source, ref.location, ref.digest]);
@@ -59,12 +61,12 @@ function anchor(ref: { source?: string; location?: string; digest?: string }) {
 
 function previousQueries(histories: History[], task: Task, mapping: Map<string, string>): Tracked[] {
   const previous = histories[0]!.task;
-  const tracked = new Map<string, { item: string; uses: string; members: string[]; unresolved?: string[]; basis?: string[] }>();
+  const tracked = new Map<string, { item: string; uses: string; members: string[]; fingerprint?: string; basis?: string[] }>();
   if (previous.goal === task.goal && previous.sources.every(source => task.sources.some(entry => entry.id === source.id))) {
     for (const query of previous.incremental?.queries ?? []) {
       if (!query.currentItem) continue;
       tracked.set(canonical([query.currentItem, query.uses]), {
-        item: query.currentItem, uses: query.uses, members: query.after, unresolved: query.unresolved, basis: query.basis,
+        item: query.currentItem, uses: query.uses, members: query.after, fingerprint: query.fingerprint, basis: query.basis,
       });
     }
   }
@@ -79,32 +81,85 @@ function previousQueries(histories: History[], task: Task, mapping: Map<string, 
     }
     tracked.set(key, { item, ...entry.query, basis: [...basis] });
   }
-  const original = new Set(previous.scan!.inventory.map(row => row.id));
-  return [...tracked.values()].map(({ item, uses: name, members: before, unresolved: carried, basis }) => {
+  const survey = sourceSurvey(task.guide, task.sources, task.scan!.ranges);
+  const lookedUp = new Map<string, ReturnType<typeof sourceUses>>();
+  return [...tracked.values()].map(({ item, uses: name, members: before, fingerprint: prior, basis }) => {
     const currentItem = mapping.get(item);
-    const work = task.scan!.items.find(row => row.item === currentItem);
-    const rows = work ? task.scan!.inventory.filter(row => work.rows.includes(row.id)) :
-      currentItem === task.item ? task.scan!.inventory : [];
-    const results = uses(rows, name);
-    const after = results.map(row => row.id);
-    const unresolved = [...new Set([...carried ?? [], ...before.filter(id => !original.has(id))])];
-    const complete = !task.sources.some(source => source.managed && source.limits?.length) && !!currentItem && !unresolved.length && task.scan!.ranges.every(row => row.status === 'scanned');
-    const query = (ids: string[], scan: Scan, coverage: Query['coverage']): Query => ({
-      id: name, value: name, coverage, members: ids.map(id => {
-        const row = scan.inventory.find(value => value.id === id);
-        return { id, value: canonical(row ? { ...row, evidence: [] } : null) };
-      }),
-    });
-    const step = { item, input: name, revision: 0 };
-    const obligations = [{ id: item, claim: name, outcome: 'supported' as const, queries: [{ id: name, complete: true }] }];
-    const checkpoint = advance(undefined, { step, obligations,
-      queries: [query(before, previous.scan!, 'complete')] }).checkpoint;
-    const current = advance(checkpoint, { step, obligations,
-      queries: [query(after, task.scan!, complete ? 'complete' : 'limited')] });
-    const changed = current.reopened.length > 0;
-    return { item, currentItem, uses: name, before, after, changed, complete, unresolved, basis: basis ?? [],
-      evidence: results.flatMap(row => row.evidence) };
+    let answer = lookedUp.get(name);
+    if (!answer) {
+      answer = sourceUses(survey, task.scan!.inventory, name, task.scan!.localObservations);
+      lookedUp.set(name, answer);
+    }
+    const fingerprint = useFingerprint(answer.query);
+    return { item, currentItem, uses: name, before, after: answer.query.members.map(row => row.id),
+      fingerprint, changed: !currentItem || prior !== fingerprint, complete: answer.query.coverage === 'complete',
+      unresolved: answer.unresolved.map(row => row.source + '/' + row.path), basis: basis ?? [],
+      evidence: [...answer.members, ...answer.localMatches].flatMap(row => row.evidence) };
   });
+}
+
+function surveyWork(previous: Task, current: Task, histories: History[], changed: Set<string>,
+    differences: SourceDifference[], unlinked: Set<string>,
+    sameMember: (before: Pick<Row, 'source' | 'path'>, after: Pick<Row, 'source' | 'path'>) => boolean) {
+  const prior = sourceSurvey(previous.guide, previous.sources, previous.scan!.ranges);
+  const next = sourceSurvey(current.guide, current.sources, current.scan!.ranges);
+  const changes = compareSurvey(prior, next);
+  const oldItems = previous.scan!.items.filter(work => work.investigation);
+  const newItems = current.scan!.items.filter(work => work.investigation);
+  const byItem = new Map(newItems.map(work => [work.item, work]));
+  const key = (source: string, path: string) => canonical([source, path]);
+  const byPath = Map.groupBy(newItems, work => key(work.investigation!.source, work.investigation!.path));
+  const oldMembers = new Map(prior.partitions.flatMap(part => part.members.map(member => [key(member.source, member.path), member])));
+  const newMembers = new Map(next.partitions.flatMap(part => part.members.map(member => [key(member.source, member.path), member])));
+  const byVersion = Map.groupBy(changes.filter(row => row.kind === 'added' && row.after?.version), row =>
+    canonical([row.source, row.after!.version]));
+  const removed = Map.groupBy(changes.filter(row => row.kind === 'removed' && row.before?.version), row =>
+    canonical([row.source, row.before!.version]));
+  const renamed = new Map(differences.flatMap(diff => diff.changes.filter(row => row.kind === 'renamed' && row.before && row.after)
+    .map(row => [key(diff.source, row.before!), row.after!] as const)));
+  const partial = new Set(differences.filter(diff => diff.status === 'partial').map(diff => diff.source));
+  const rechecked = new Set(changes.filter(row => row.path).map(row => key(row.source, row.path!)));
+  const uncertain = new Set(changes.filter(row => row.kind === 'unknown' && !row.path).map(row => row.source));
+  const used = new Set<string>();
+  const history = new Map(histories.map(entry => [entry.task.item, entry]));
+  const localAt = (task: Task) => Map.groupBy(task.scan!.localObservations ?? [], row => row.site);
+  const oldLocal = localAt(previous);
+  const newLocal = localAt(current);
+  const localValue = (list: ReturnType<typeof localAt>, site?: string) => (site && list.get(site) || [])
+    .map(row => canonical([row.fact, row.premises, row.limits, row.method])).sort();
+  const work = oldItems.map(entry => {
+    const { kind, source, path, site } = entry.investigation!;
+    const address = key(source, path);
+    const before = oldMembers.get(address);
+    const blob = canonical([source, before?.version]);
+    const matchedRename = renamed.get(address) ?? (removed.get(blob)?.length === 1 && byVersion.get(blob)?.length === 1 ?
+      byVersion.get(blob)![0]!.path : undefined);
+    const available = (work: typeof entry | undefined) =>
+      work && !used.has(work.item) && work.investigation!.kind === kind && sameMember(entry.investigation!, work.investigation!);
+    const alternatives = matchedRename ? byPath.get(key(source, matchedRename))?.filter(available) : undefined;
+    const direct = byItem.get(entry.item);
+    const match = unlinked.has(source) ? undefined :
+      available(direct) ? direct : alternatives?.length === 1 ? alternatives[0] : undefined;
+    if (match) used.add(match.item);
+    const destination = match?.investigation?.path;
+    const after = destination ? newMembers.get(key(source, destination)) : undefined;
+    const reasons = [];
+    if (!match && (uncertain.has(source) || unlinked.has(source))) reasons.push('原文范围或前驱未核实');
+    else if (!match) reasons.push('原调查位置未找到或已产生新的调查项');
+    if (partial.has(source)) reasons.push('受管来源差异未查全');
+    if (match && destination !== path) reasons.push('证据位置变化');
+    if (rechecked.has(address) || changed.has(source + '/' + path)) reasons.push('原文版本、范围或处理变化');
+    if (kind === 'observation' && match &&
+        canonical(localValue(oldLocal, site)) !== canonical(localValue(newLocal, match.investigation?.site))) {
+      reasons.push('局部观察或前提变化');
+    }
+    if (history.get(entry.item)?.observations.some(obs => changed.has(obs.source + '/' + obs.path))) reasons.push('独立取证变化');
+    return { previous: entry.item, item: match?.item, revision: history.get(entry.item)?.revisions?.[entry.item] ?? 0,
+      before: { investigation: entry.investigation!, raw: before?.raw, returns: undefined },
+      after: match && { investigation: match.investigation!, raw: after?.raw, returns: undefined },
+      evidence: entry.evidence, currentEvidence: match?.evidence, reasons, result: reasons.length ? '重查' : '没发现影响' };
+  });
+  return { work, changes, added: newItems.filter(item => !used.has(item.item)).map(item => item.item) };
 }
 
 function files(task: Task) {
@@ -198,7 +253,7 @@ export function incremental(histories: History[], task: Task, reused: string[], 
   }));
   const previousSources = new Map(previous.sources.map(source => [source.id, source]));
   const currentSources = new Map(task.sources.map(source => [source.id, source]));
-  function sameManagedMember(old: Row, next: Row) {
+  function sameManagedMember(old: Pick<Row, 'source' | 'path'>, next: Pick<Row, 'source' | 'path'>) {
     const before = previousSources.get(old.source!);
     const after = currentSources.get(old.source!);
     if (!before?.managed && !after?.managed) return true;
@@ -216,9 +271,9 @@ export function incremental(histories: History[], task: Task, reused: string[], 
   const used = new Set<string>();
   const sourcesChanged = sourceImpact(previous, task, unlinkedSources);
   const fieldEvidence = new Set<string>();
-  const callers = (scan: Scan, target: Row) => scan.inventory.filter(row => row.kind === 'use' &&
-    row.uses === target.entry?.split('/').at(-1)).map(row => [row.id, row.result, row.flows]);
-  const work = old.map(source => {
+  const callers = (scan: Scan, target: Row) => scan.inventory
+    .filter(row => matchesUseTarget(row, target.entry?.split('/').at(-1))).map(row => [row.id, row.result, row.flows]);
+  const exits = old.map(source => {
     const { exit, subject, decision, proof } = source;
     const item = source.work.item;
     const history = histories.find(entry => entry.task.item === item);
@@ -265,6 +320,8 @@ export function incremental(histories: History[], task: Task, reused: string[], 
       before: decision, after: match?.decision, evidence: proof.map(row => row.id),
       currentEvidence: match?.proof.map(row => row.id), reasons, result: reasons.length ? '重查' : '没发现影响' };
   });
+  const survey = surveyWork(previous, task, histories, changed, sourceDifferences, unlinkedSources, sameManagedMember);
+  const work = [...exits, ...survey.work];
   const mapping = new Map([[previous.item, task.item]]);
   for (const row of work) if (row.item) mapping.set(row.previous, row.item);
   const queries = previousQueries(histories, task, mapping);
@@ -274,9 +331,10 @@ export function incremental(histories: History[], task: Task, reused: string[], 
       row.result = '重查';
     }
   }
-  const added = next.filter(item => !used.has(item.work.item)).map(item => item.work.item);
+  const added = [...next.filter(item => !used.has(item.work.item)).map(item => item.work.item), ...survey.added];
   const recheck = new Set([...fieldEvidence, ...work.filter(row => row.reasons.some(reason =>
-    ['连接成员变化', '调用方变化', '反查成员变化', '状态域变化'].includes(reason))).flatMap(row => row.evidence)]);
+    ['连接成员变化', '调用方变化', '反查成员变化', '状态域变化', '局部观察或前提变化',
+      '原文版本、范围或处理变化', '原文范围或前驱未核实'].includes(reason))).flatMap(row => row.evidence)]);
   for (const query of queries.filter(query => query.changed)) for (const basis of query.basis) recheck.add(basis);
   const impact = affected(histories, previousPages, pages, changed, recheck);
   const known = new Set([...previousPages, ...pages].flatMap(({ record }) =>
@@ -309,6 +367,7 @@ export function incremental(histories: History[], task: Task, reused: string[], 
   }));
   return {
     previous: previous.task, previousInput, reused, changed: [...changed], work, added, queries, affected: impact, feedback,
+    surveyChanges: survey.changes,
     fieldRoutes: sourcesChanged.fieldRoutes, unlinkedSources: sourcesChanged.unlinkedSources,
     ...(sourceDifferences.length ? { sourceDifferences } : {}),
     processing: { previous: previous.guide, current: task.guide },

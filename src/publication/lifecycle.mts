@@ -3,6 +3,7 @@ import { canonical, digest, Problem } from '../shared/values.mjs';
 import { assemble as assemblePage } from '../access/fragments.mjs';
 import type { Manifest, Page, Piece, Platform } from '../ports/legacy-reading.mjs';
 import type { ReadbackRequest, SearchReadback } from '../ports/publication.mjs';
+import { checkProjection } from './projection-readback.mjs';
 import { allowedObjects, blocked, canonicalScope, index, contents, inFlight, NeedsPublicationContext, plan, projection, signature, superseded } from './plan.mjs';
 import type { Candidate, ChangeRequest, Content, Delivery, FormalPublicationSource, FormalReader, Group, LedgerSelection,
   Observation, Plan, Publication, PublicationSelection, Receipt, Request, State, Target } from './contracts.mjs';
@@ -21,6 +22,9 @@ function locate(port: Publication, alias: string) {
   const target = port.target(alias);
   if (!target?.id || !target.audience || !['copy', 'replace'].includes(target.mode)) {
     throw new Problem('out_of_scope', '当前组合未授权目标或受众');
+  }
+  if (target.coverageGaps && (!target.prepareReadback || !target.readback?.projection)) {
+    throw new Problem('unavailable', '来源覆盖发布缺少实际投影核对入口');
   }
   return target;
 }
@@ -88,7 +92,7 @@ function confirms(input: ReadbackRequest, receipt: SearchReadback | 'denied' | u
     canonical([...receipt.removed].sort()) === canonical([...input.removed].sort());
 }
 
-function checkChannels(target: Target, query: ReadbackRequest): Observation {
+function checkChannels(target: Target, query: ReadbackRequest, withdrawn: string[], previousSnapshot = query.baseline): Observation {
   const { readback } = target;
   const observation: Observation = { baseline: query.baseline, exact: readback ? 'unverified' : 'legacy',
     search: readback ? 'unverified' : 'not_required' };
@@ -97,9 +101,14 @@ function checkChannels(target: Target, query: ReadbackRequest): Observation {
     const result = readback.exact(query);
     if (result && result !== 'denied' && confirms(query,result) && exactCoverage.every(item =>
       (result.coverage as string[]).includes(item))) {
-      observation.exact = 'visible';
-      observation.exactProof = result.proof;
-      observation.projectionSnapshot = result.projectionSnapshot;
+      const projection = readback.projection;
+      const digest = projection && checkProjection(projection, query, { allowed: allowedObjects(target), withdrawn }, previousSnapshot);
+      if (!projection || digest) {
+        observation.exact = 'visible';
+        observation.exactProof = result.proof;
+        observation.projectionSnapshot = result.projectionSnapshot;
+        if (digest) observation.projectionDigest = digest;
+      }
     }
   } catch { /* Unavailable exact readback leaves the group unverified. */ }
   try {
@@ -122,6 +131,12 @@ function carriedBlocks(state: State, group: Group, snapshot: string) {
   return [...ids].map(object => ({ snapshot,object,inherited: true as const }));
 }
 
+function readbackWithdrawals(state: State, snapshot: string | undefined, inherited: ReturnType<typeof carriedBlocks> = []) {
+  const restricted = (state.blocked ?? []).flatMap(row =>
+    typeof row !== 'string' && row.snapshot === snapshot ? [row.object] : []);
+  return [...new Set([...state.withdrawn, ...restricted, ...inherited.map(row => row.object)])];
+}
+
 function verifyGroup(target: Target, state: State, candidate: Candidate, item: Item, selected?: string, activation?: string) {
   if (paused(state,candidate,item)) return { checked: false, checks: [], reason: '当前回退状态已变化' };
   const objects = item.group.pages.filter(page => !selected || page.object === selected);
@@ -133,7 +148,10 @@ function verifyGroup(target: Target, state: State, candidate: Candidate, item: I
   const permitted = allowedObjects(target);
   if (active ? item.group.pages.some(page => !active.some(row => row.object === page.object && row.digest === page.digest)) :
       item.group.pages.some(page => page.includes.some(id => state.withdrawn.includes(id) ||
-        permitted && !permitted.includes(id.split('/')[0]!))) || candidate.plan.scope !== canonicalScope(target, state)) {
+        permitted && !permitted.includes(id.split('/')[0]!)) ||
+        page.coverageVersion !== (target.coverageVersions && Object.hasOwn(target.coverageVersions, page.object)
+          ? target.coverageVersions[page.object] : undefined)) ||
+      candidate.plan.scope !== canonicalScope(target, state)) {
     return { checked: false, checks: [], reason: '当前查看范围受限' };
   }
   const baseline = state.active?.snapshot ?? null;
@@ -145,18 +163,32 @@ function verifyGroup(target: Target, state: State, candidate: Candidate, item: I
   const readable = !target.authorizeRead || target.authorizeRead({ action: 'read', target: target.id,
     audience: target.audience, manifest: candidate.id, objects: item.group.objects });
   if (superseded(state,candidate,item)) return { checked: false, checks: [], reason: '已有更新意图' };
+  const inherited = projectionSnapshot && !item.promoted ? carriedBlocks(state,item.group,projectionSnapshot) : [];
+  const withdrawn = readbackWithdrawals(state, projectionSnapshot, inherited);
   if (readable && projectionSnapshot && !item.promoted) {
     try {
       if (!target.readback) throw new Error('Missing exact publication reader');
-      const inherited = carriedBlocks(state,item.group,projectionSnapshot);
       const draft = { ...view, snapshot: projectionSnapshot, limited: candidate.plan.limited };
       const pages = validPages(draft,target,{ ...state, blocked: [...state.blocked ?? [],...inherited] });
-      target.prepareReadback!({ view: { ...draft, pages, limited: draft.limited || pages.length !== view.pages.length },
+      const selectedView = { ...draft, pages, limited: draft.limited || pages.length !== view.pages.length };
+      const coverageGaps = target.coverageGaps?.({ ...query, view: selectedView });
+      if (target.coverageGaps && !Array.isArray(coverageGaps)) throw new Error('Coverage receipt unavailable');
+      target.prepareReadback!({ view: selectedView,
         candidate: candidate.id, baseline, group: item.group.id,
-        withdrawn: [...new Set([...state.withdrawn,...inherited.map(row => row.object)])] });
+        withdrawn, coverageGaps });
+      if (coverageGaps?.length) {
+        const expected = target.readback.projection?.expected({ target: target.id, audience: target.audience,
+          snapshot: projectionSnapshot });
+        if (!expected) throw new Error('Missing coverage projection');
+        const members = new Set(expected.events.flatMap(event => event.kind === 'member' ? [event.value.member.id] : []));
+        const gaps = new Set(expected.events.flatMap(event => event.kind === 'gap' ? [canonical(event)] : []));
+        if (coverageGaps.some(gap => members.has(gap.root) && members.has(gap.owner) &&
+          !gaps.has(canonical({ kind: 'gap', ...gap })))) throw new Error('Missing coverage gap');
+      }
     } catch { return { checked: false, checks: [], reason: '候选精确视图尚未核实' }; }
   }
-  const observation = readable ? checkChannels(target, query) : undefined;
+  const previousSnapshot = item.promoted ? item.observation?.baseline ?? null : baseline;
+  const observation = readable ? checkChannels(target, query, withdrawn, previousSnapshot) : undefined;
   const checks = objects.map(page => ({ object: page.object,
     status: !readable ? 'denied' : target.readback ? (observation?.exact === 'visible' ? 'visible' : 'unverified')
       : readBack(target, view, page) }));
@@ -267,8 +299,12 @@ export function publish(port: Publication, source: FormalPublicationSource, requ
   const calculate = (previous?: FormalReader) => {
     const input = source.at(revision,previous,target.partition);
     const supplied = affectedPages(port,target,state,revision,rollback);
-    const native = input.affected(target,state,rollback,supplied);
-    const affected = native ?? supplied;
+    const existing = new Map(contents(state.active).map(page => [page.object, page.coverageVersion]));
+    const versions = new Map(Object.entries(target.coverageVersions ?? {}));
+    const updated = [...new Set([...existing.keys(), ...versions.keys()])].filter(id => existing.get(id) !== versions.get(id));
+    const expanded = new Set([...supplied ?? [], ...updated]);
+    const native = input.affected(target,state,rollback,expanded);
+    const affected = native ?? (supplied && expanded);
     const prepared = input.projectionInput(native);
     try {
       return { ...plan(target,revision,prepared.records,state,request.items,rollback,affected,prepared.stamps,
@@ -412,7 +448,8 @@ export function verify(port: Publication, request: PublicationSelection) {
       if (legacyView) return pages.map(page => ({ object: page.object, status: readBack(target, legacyView, page) }));
       const observation = checkChannels(target,{ target: target.id, audience: target.audience,
         candidate: view.snapshot, baseline: view.snapshot, group, revision: request.revision!,
-        members: pages.map(pageIdentity), removed: [], projectionSnapshot: target.prepareReadback ? view.snapshot : undefined });
+        members: pages.map(pageIdentity), removed: [], projectionSnapshot: target.prepareReadback ? view.snapshot : undefined },
+        readbackWithdrawals(state, view.snapshot));
       const status = observation.exact === 'visible' &&
         (target.readback?.commitment !== 'both' || observation.search === 'visible') ? 'visible' : 'unverified';
       return pages.map(page => ({ object: page.object, status }));

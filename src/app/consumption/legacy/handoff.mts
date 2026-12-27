@@ -13,6 +13,7 @@ const { comparison } = load('../../../rules/comparison.mjs') as {
 };
 export type Report = ReturnType<typeof report>;
 type Finding = { where: string; why: string; before?: unknown; after?: unknown };
+export type HandoffAudit = { observed: Set<string>; differences: Map<Finding, string> };
 export function report() {
   return {
     result: 'needs_more', usable: false, lost: [] as Finding[], changed: [] as Finding[], closed: [] as Finding[],
@@ -53,12 +54,15 @@ function expiry(check: Report, binding: Binding | undefined, id: string | undefi
   if (decision?.kind === 'temporary') check.reopen.push({ where, why: decision.until + ' 到期重开' });
 }
 
-function compareItems(original: Issue[], received: Issue[], check: Report, binding?: Binding) {
+function compareItems(original: Issue[], received: Issue[], check: Report, binding: Binding | undefined,
+    observe: (kind: string, id: string) => () => void) {
   for (const before of original) {
+    const finish = observe('item', before.id);
     const parts = received.filter(row => row.id === before.id && covers(row.scope, before.scope, binding));
     const covered = new Set(parts.flatMap(row => portions(row.scope, binding)));
     if (!parts.length || portions(before.scope, binding).some(id => !covered.has(id))) {
       check.lost.push({ where: before.id, why: '事项或原范围缺失' });
+      finish();
       continue;
     }
     for (const item of parts) {
@@ -91,6 +95,7 @@ function compareItems(original: Issue[], received: Issue[], check: Report, bindi
         check.changed.push({ where, why: '依据、理由、选项或未决内容变化' });
       }
     }
+    finish();
   }
   for (const item of received) {
     if (item.disposition !== 'pending' && !original.some(row => row.id === item.id && covers(item.scope, row.scope, binding))) {
@@ -99,8 +104,20 @@ function compareItems(original: Issue[], received: Issue[], check: Report, bindi
   }
 }
 
-export function compare(original: Registration, actual: Registration, check: Report, binding?: Binding) {
+export function compare(original: Registration, actual: Registration, check: Report, binding?: Binding, audit?: HandoffAudit) {
+  const buckets = [check.lost, check.changed, check.closed, check.switched, check.extra];
+  function observe(kind: string, id: string) {
+    if (!audit) return () => {};
+    const offsets = buckets.map(rows => rows.length);
+    return () => {
+      const key = canonical([kind, id]);
+      const findings = buckets.flatMap((rows, index) => rows.slice(offsets[index]));
+      if (!findings.length) audit.observed.add(key);
+      for (const finding of findings) audit.differences.set(finding, key);
+    };
+  }
   for (const row of original.scope) {
+    const finish = observe('scope', row.use);
     const current = actual.scope.find(item => item.use === row.use);
     const where = row.use;
     if (!current || row.owner !== current.owner) check.lost.push({ where, why: '用途或责任人缺失' });
@@ -111,17 +128,23 @@ export function compare(original: Registration, actual: Registration, check: Rep
     } else if (row.state === current.state && row.reason !== current.reason) {
       check.changed.push({ where, why: '用途理由改变' });
     } else if (current.decision) expiry(check, binding, current.decision, where);
+    finish();
   }
   for (const row of actual.scope) if (!original.scope.some(item => item.use === row.use)) {
     check.extra.push({ where: row.use, why: '新增用途需重新核实' });
   }
-  for (const row of original.changes) if (!actual.changes.some(item => same(item, row))) {
-    check.lost.push({ where: row.item, why: '改动清单未保留' });
+  for (const row of original.changes) {
+    const finish = observe('change', row.item);
+    if (!actual.changes.some(item => same(item, row))) check.lost.push({ where: row.item, why: '改动清单未保留' });
+    finish();
   }
   for (const row of actual.changes) if (!original.changes.some(item => same(item, row))) {
+    const finish = observe('change', row.item);
     check.extra.push({ where: row.item, why: '新增或改变的改动项' });
+    finish();
   }
-  compareItems(original.items, actual.items, check, binding);
+  compareItems(original.items, actual.items, check, binding, observe);
+  if (audit) for (const key of audit.differences.values()) audit.observed.delete(key);
 }
 
 export type Downstream = {

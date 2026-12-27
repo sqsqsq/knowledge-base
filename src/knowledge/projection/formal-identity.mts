@@ -1,9 +1,45 @@
 import type { Clause, Field, RecordPage } from '../records.mjs';
-import type { FormalIdentity } from '../../ports/projection.mjs';
+import { legacyFieldKey, type FormalIdentity } from '../../ports/projection.mjs';
 
 export const localId = (page: string, id: string) => page + '/' + id;
 export const clauseId = (record: RecordPage, clause: Clause) => localId(record.id, clause.id);
-export const fieldId = (record: RecordPage, field: Field) => record.id + '/fields/' + field.id;
+export const fieldId = (record: Pick<RecordPage, 'id'>, field: Pick<Field, 'id'>) => record.id + '/fields/' + field.id;
+
+export function fieldReferences(records: Iterable<RecordPage>) {
+  type Address = { page: string; id: string };
+  const scoped = new Map<string, Address[]>();
+  const bare = new Map<string, Address[]>();
+  const explicitDependencies = new Map<string, Set<string>>();
+  const declared = new Set<string>();
+  function register(index: Map<string, Address[]>, key: string, address: Address) {
+    const found = index.get(key);
+    if (found) found.push(address);
+    else index.set(key, [address]);
+  }
+  for (const record of records) {
+    explicitDependencies.set(record.id, new Set(record.claims?.flatMap(clause => clause.depends_on ?? [])));
+    for (const identity of identities(record, '')) declared.add(identity.id);
+    for (const field of record.fields ?? []) {
+      const id = fieldId(record, field);
+      const address = { page: record.id, id };
+      register(scoped, id, address);
+      register(scoped, localId(record.id, field.id), address);
+      register(scoped, legacyFieldKey(record.id, field.name), address);
+      register(bare, field.id, address);
+    }
+  }
+  return (from: string, reference: string): readonly Address[] => {
+    const exact = scoped.get(reference);
+    if (exact) return exact;
+    const local = localId(from, reference);
+    // Bare field IDs are a compatibility form for depends_on, after formal member lookup.
+    if (!explicitDependencies.get(from)?.has(reference) || declared.has(reference) || declared.has(local)) return [];
+    const own = scoped.get(local);
+    if (own) return own;
+    const shorthand = bare.get(reference);
+    return shorthand?.length === 1 ? shorthand : [];
+  };
+}
 
 export function identities(record: RecordPage, revision: string): Omit<FormalIdentity, 'visible'>[] {
   function row(id: string, kind: FormalIdentity['kind'], rev?: number): Omit<FormalIdentity, 'visible'> {

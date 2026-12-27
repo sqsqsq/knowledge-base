@@ -1,5 +1,7 @@
 import type { EvidenceLocation, Expression, Span } from './model.mjs';
 import type { Condition } from '../records.mjs';
+import type { Effect } from '../model/semantics.mjs';
+import type { Values } from './rules.mjs';
 export type { Condition } from '../records.mjs';
 
 export type Kind = 'entry' | 'exit' | 'state' | 'event' | 'use' | 'message' | 'gap';
@@ -15,16 +17,22 @@ export type Row = {
   reply?: { message: string; keys?: string[]; key?: string; event?: string }; correlation?: string[]; version?: string; where?: string; why?: string;
   affects?: string; when?: [string, boolean][]; flows?: string[]; matches?: string[];
   operation?: string; effect?: string; readsBeforeWrite?: boolean; target?: string;
+  scope?: string; stateless?: string; event?: string; forEvent?: string; exitWhen?: Values; exitState?: string[];
+  observedEffect?: Effect;
 };
 export type Fact = Span & {
   id: string; op: string; source: string; path: string; entry: string; text: string;
   evidence: string[]; when: [string, boolean][]; test?: string; predicate?: Expression; assignedName?: string;
 };
 export type Work = { item: string; question: string; rows: string[]; evidence: string[];
+  investigation?: { kind: 'raw' | 'unmatched' | 'observation'; source: string; path: string; site?: string };
   advice?: { claims: import('../revisions.mjs').Claim[]; guidance: { text: string; evidence: string[] }[]; limitation?: string } };
-export type Range = { source: string; snapshot: string; path: string; status: string };
+export type Range = { source: string; snapshot: string; path: string; status: string;
+  raw?: import('./source-survey.mjs').RawSurvey; localLimits?: string[];
+};
 export type Scan = {
   inventory: Row[]; facts: Fact[]; locations: EvidenceLocation[]; ranges: Range[]; items: Work[];
+  localObservations?: import('./local-observations.mjs').LocalObservation[];
   transfers?: import('./transfer.mjs').Transfer[];
 };
 export type Document = {

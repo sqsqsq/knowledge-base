@@ -1,7 +1,7 @@
 import { canonical, digest } from '../shared/values.mjs';
 import { comparisonRefs, unversionedRef } from '../knowledge/projection/formal-identity.mjs';
 import { tokens, normalized } from '../shared/search-terms.mjs';
-import type { ProjectionQuery, PublishedView, QueryProjection, SearchCandidates } from '../ports/enterprise-reading.mjs';
+import type { ProjectionQuery, ProjectionView, PublishedView, QueryProjection, SearchCandidates } from '../ports/enterprise-reading.mjs';
 import type { ProjectionEvent, ProjectedMember } from '../ports/projection.mjs';
 import type { EdgeV2, FetchedV2, ItemsV2, MemberV2, RequestV2, RuleV2, Slice } from '../ports/reading.mjs';
 
@@ -27,6 +27,11 @@ function page<T>(rows: Entry<T>[], after: string, count: number | undefined, gap
 
 export function enterpriseIndex(view: PublishedView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
   const { exact: exactChannel, search: searchChannel, commitment, withdrawn: withheld, ...metadata } = view;
+  return projectionIndex(metadata, access, backend, candidates && (request =>
+    searchChannel === 'verified' ? candidates(request) : undefined));
+}
+
+export function projectionIndex(view: ProjectionView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
   const key = { target: view.target, audience: view.audience, snapshot: view.snapshot };
   const withdrawn = new Set(access.withdrawn);
   const allowed = access.allowed && new Set(access.allowed);
@@ -34,7 +39,7 @@ export function enterpriseIndex(view: PublishedView, access: Scope, backend: Que
   const members = new Map<string, ProjectedMember | undefined>();
   let incomplete = false;
   const listGaps = () => incomplete ? [missing] : [];
-  const viewKey = canonical(metadata);
+  const viewKey = canonical(view);
   function selection(query: ProjectionQuery['select']) {
     const slice = backend({ ...key, access, select: query });
     if (slice && canonical(slice.view) !== viewKey) throw new ProjectionMismatch();
@@ -129,7 +134,7 @@ export function enterpriseIndex(view: PublishedView, access: Scope, backend: Que
     const terms = tokens(request.question).slice(0, 32);
     let rows: ProjectedMember[];
     if (candidates) {
-      const result = searchChannel === 'verified' && candidates({ ...key, question: request.question, types: request.filters?.types });
+      const result = candidates({ ...key, question: request.question, types: request.filters?.types });
       rows = result && result.target === key.target && result.audience === key.audience && result.snapshot === key.snapshot
         ? catalog(result.refs).filter(row => result.refs.includes(row.member.id) || result.refs.includes(row.member.ref)) : [];
     } else rows = terms.length ? visible(found(select({ kind: 'search', terms, types: request.filters?.types }))) : [];
@@ -156,7 +161,7 @@ export function enterpriseIndex(view: PublishedView, access: Scope, backend: Que
       baseVisible(members.get(row.edge.from)) && baseVisible(members.get(row.owner)) &&
       accessVisible(row.accesses) && accessVisible(members.get(row.owner)!.accesses));
     const gap = keep(events, 'gap').some(row => row.direction === direction && roots.includes(row.root) &&
-      (!relation || row.relation === relation) && accessVisible([row.owner]));
+      (!relation || row.relation === relation) && !!lookup(row.owner));
     return { rows: valid.sort((a, b) => order(a.key, b.key)), gap };
   }
   function neighbors(request: RequestV2<'neighbors'>, after: string): Slice<EdgeV2> {
@@ -280,7 +285,7 @@ export function enterpriseIndex(view: PublishedView, access: Scope, backend: Que
     select({ kind: 'inspect' });
     return !incomplete;
   }
-  return { metadata, restricted, lookup, member: (row: MemberV2 & { row: ProjectedMember }) => row.row.member,
+  return { metadata: view, restricted, lookup, member: (row: MemberV2 & { row: ProjectedMember }) => row.row.member,
     search, resolve, neighbors, rulesFor, fetch, incoming, comparable, clauseSemantics, available, impactFields, withheldField,
     hasReadGaps: () => incomplete, close: () => {} };
 }

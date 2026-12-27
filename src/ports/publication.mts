@@ -1,3 +1,8 @@
+import type { ProjectionFile, ProjectionKey, QueryProjection } from './enterprise-reading.mjs';
+import type { ProjectionEvent } from './projection.mjs';
+
+export type PublicationCoverageGap = Omit<Extract<ProjectionEvent, { kind: 'gap' }>, 'kind'>;
+
 export type ContentIdentity = { object: string; revision: string; digest: string; parts: number };
 export type ReadbackRequest = {
   target: string;
@@ -42,4 +47,9 @@ export type PublicationReadback = {
   commitment: 'independent' | 'both';
   exact: (request: ReadbackRequest) => ExactReadback | 'denied' | undefined;
   search?: (request: ReadbackRequest) => SearchReadback | 'denied' | undefined;
+  projection?: {
+    // Expected output of prepareReadback, obtained independently of the service being checked.
+    expected: (key: ProjectionKey) => ProjectionFile | undefined;
+    query: QueryProjection;
+  };
 };

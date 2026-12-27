@@ -2,6 +2,7 @@ import { normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import { decide } from '../../knowledge/judgment/decide.mjs';
 import { comparisonRefs, unversionedRef as stableRef } from '../../knowledge/projection/formal-identity.mjs';
 import { canonical } from '../../shared/values.mjs';
+import { compareKnownAt } from '../../shared/reading-time.mjs';
 import type { ProjectedPayload, ProjectedRule } from '../../ports/projection.mjs';
 import type { DifferenceV2, EdgeV2, ImpactV2, MemberV2, RequestV2, RuleV2, Slice, VersionV2 } from '../../ports/reading.mjs';
 
@@ -30,11 +31,15 @@ export function history<Row extends { id: string }>(request: RequestV2<'history'
   const size = request.pageSize ?? 25;
   let limit = false;
   let next: string | undefined;
-  for (const entry of [...snapshots].sort((a, b) => order(a.knownAt + a.snapshot, b.knownAt + b.snapshot))) {
-    const key = entry.knownAt + entry.snapshot;
+  const ordered = [...snapshots].sort((a, b) => compareKnownAt(a, b) || order(a.snapshot, b.snapshot));
+  const key = (entry: Snapshot) => canonical([Date.parse(entry.knownAt), entry.snapshot]);
+  const offset = after ? ordered.findIndex(entry => key(entry) === after) : -1;
+  if (after && offset < 0) return { items, gaps: [], stale: true };
+  const from = request.range.from === undefined ? -Infinity : Date.parse(request.range.from);
+  const until = request.range.until === undefined ? Infinity : Date.parse(request.range.until);
+  for (const entry of ordered.slice(offset + 1)) {
     const date = Date.parse(entry.knownAt);
-    if (order(key, after) <= 0 || request.range.from && date < Date.parse(request.range.from) ||
-        request.range.until && date >= Date.parse(request.range.until)) continue;
+    if (date < from || date >= until) continue;
     const index = open(entry);
     if (!index) {
       limit = true;
@@ -47,7 +52,7 @@ export function history<Row extends { id: string }>(request: RequestV2<'history'
       if (!row) continue;
       if (items.length === size) return { items, next, gaps: limit ? [inaccessible] : [] };
       items.push({ snapshot: entry.snapshot, lineage: index.metadata.lineage, knownAt: entry.knownAt, member: index.member(row) });
-      next = key;
+      next = key(entry);
     } finally {
       index.close();
     }

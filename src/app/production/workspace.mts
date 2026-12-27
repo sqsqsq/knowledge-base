@@ -1,13 +1,18 @@
 import { parseInput, parseSaved, type Configuration, type Registration } from '../configuration.mjs';
-import { investigate, listTasks, type Action } from './tasks.mjs';
-import { Problem } from '../../shared/values.mjs';
+import { authoringIdentity, exploreTaskSources, investigate, listTasks, loadWriteScope, type Action, type Context } from './tasks.mjs';
+import type { ExplorationAuthority } from './exploration.mjs';
+import { canonical, Problem } from '../../shared/values.mjs';
 import { choices } from '../../access/judge.mjs';
 import type { Ports } from '../../ports/workspace.mjs';
 import type { Inspection, Production } from './io.mjs';
+import { draftWrite, recoverWrite, writeTask } from './write-service.mjs';
+import type { WriteDraftQuery } from '../../ports/authoring.mjs';
+import type { WriteOutputOptions } from './write-output.mjs';
+import { useCheckV, type UseCheckPage } from '../../ports/use-check.mjs';
 
 
 export type Migration = { from: string; identity: string; apply: boolean; stopped: boolean; rollback: boolean };
-export type WorkspaceAction = Action & { apply: boolean; migration?: Migration };
+export type WorkspaceAction = Action & { apply: boolean; migration?: Migration; useCheck?: boolean; useCheckPage?: UseCheckPage };
 type Knowledge = { id: string; root: string; ref: string; commit: string };
 type Selection = { target: string; revision?: string; manifest?: string; items: string[]; preview?: boolean };
 type Operation = { result: string; [key: string]: unknown };
@@ -24,6 +29,23 @@ export type WorkspaceRuntime = {
   verify?: (selection: Selection) => Operation;
 };
 
+export function workspaceContext(runtime: WorkspaceRuntime): Context {
+  if (runtime.retired()) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+  const saved = runtime.load();
+  if (saved === undefined) throw new Problem('invalid_arguments', '请先登记工作区');
+  const current = parseSaved(saved);
+  return { current, check: runtime.inspect(current), version: runtime.version, io: runtime.production, ports: runtime.ports };
+}
+
+export function workspaceWrite(runtime: WorkspaceRuntime, task: string, input: unknown, recover?: string, draft?: WriteDraftQuery,
+    output?: WriteOutputOptions) {
+  const store = runtime.production.state.write;
+  if (!store) throw new Problem('unavailable', '当前工作区未接入编写存储');
+  const load = (items?: readonly string[]) => loadWriteScope(workspaceContext(runtime), task, items);
+  if (draft) return draftWrite(load(draft.item ? [draft.item] : []), draft);
+  return recover === undefined ? writeTask(store, load, input, output) : recoverWrite(store, load, recover, output);
+}
+
 function changes({ sameRoot }: WorkspaceRuntime, current: Registration | undefined, mapping: Configuration) {
   for (const old of current?.sources ?? []) {
     const candidate = mapping.sources.find(source => source.id === old.id);
@@ -39,19 +61,25 @@ function changes({ sameRoot }: WorkspaceRuntime, current: Registration | undefin
     create: !current,
     sources: mapping.sources.filter(source => !current?.sources.some(old => source.id === old.id)),
     knowledge: current?.knowledge ? null : mapping.knowledge ?? null,
+    authoring: mapping.authoring === undefined || canonical(mapping.authoring) === canonical(current?.authoring) ?
+      undefined : mapping.authoring,
   };
 }
 
-export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, input?: string) {
+export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, input?: string, originalAuthority?: ExplorationAuthority) {
   const { version, ports, production } = runtime;
   const details = {
-    version, runtime: runtime.runtime, capabilities: ['init', 'status', 'doctor', 'build', 'resume', 'read', 'submit', 'review', 'prepare', 'ask', 'judge', 'migrate'],
-    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified',
+    version, runtime: runtime.runtime, capabilities: ['init', 'status', 'doctor', 'build', 'resume', 'read', 'submit',
+      ...(production.state.write ? ['write'] : []), 'try-read', 'review', 'prepare', 'ask', 'judge', 'migrate'],
+    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified', useCheckV,
   };
   const { command, apply } = action;
   if (command === 'migrate' && action.migration) return runtime.migrate(action.migration);
   if (runtime.retired()) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
   if (command === 'judge' && !action.task) return { result: 'ok', ...choices() };
+  if (command === 'write' && action.task) {
+    return workspaceWrite(runtime, action.task, input ?? '', action.recover, action.writeDraft, action.writeOutput);
+  }
   if ((command === 'publish' || command === 'verify') && !runtime.publish) {
     throw new Problem('unavailable', '尚未接入受管发布端');
   }
@@ -63,6 +91,9 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
       if (!list) throw new Problem('invalid_arguments', '请先登记工作区');
       const empty = { result: 'not_initialized', gaps: [], next: 'init' };
       return command === 'doctor' ? { ...empty, ...details, tasks: [] } : empty;
+    }
+    if (command === 'resume' && action.task && action.independent && action.requestFile === '-') {
+      return exploreTaskSources({ current, version, ports, io: production }, runtime.inspect, action.task, input ?? '', originalAuthority);
     }
     const check = runtime.inspect(current);
     const context = { current, check, version, ports, io: production };
@@ -82,7 +113,8 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     if (!list) return investigate(context, action, input);
     const { sources, knowledge, gaps } = check;
     const tasks = listTasks(context);
-    return { ...details, workspace: current.workspace, result: 'ok', sources, knowledge, gaps, tasks, next: 'doctor' };
+    return { ...details, workspace: current.workspace, result: 'ok', sources, knowledge, gaps, tasks,
+      ...(command === 'doctor' && { authoring: { identity: authoringIdentity(context) ?? null } }), next: 'doctor' };
   }
 
   let proposed: Configuration;
@@ -103,7 +135,7 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     return { ...report, result: 'configuration_conflict', gaps: ['既有来源或知识目标被移除或改写'], next: '请保留原登记并核对新增项' };
   }
   if (!apply) return { ...report, result: 'preview', changes: plan, next: '请核对范围后明确授权应用' };
-  if (!plan.create && !plan.sources.length && !plan.knowledge) {
+  if (!plan.create && !plan.sources.length && !plan.knowledge && plan.authoring === undefined) {
     return { ...report, result: 'unchanged', changes: plan, next: 'doctor' };
   }
   const identity = current?.workspace ?? production.state.newId();
@@ -111,6 +143,7 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     format: 1, workspace: identity,
     sources: [...(current?.sources ?? []), ...plan.sources],
     knowledge: current?.knowledge ?? plan.knowledge ?? undefined,
+    authoring: plan.authoring === undefined ? current?.authoring : plan.authoring,
   };
   runtime.save(previous, JSON.stringify(registration, null, 2) + '\n');
   return { ...report, workspace: identity, result: 'applied', changes: plan, next: 'doctor' };

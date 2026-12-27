@@ -3,6 +3,7 @@ import { readFailure, validRead } from '../../access/reading.mjs';
 import { readCursor, sealScope } from '../../access/read-cursor.mjs';
 import type { EnterpriseBinding, PublishedView, QueryProjection, SearchCandidates } from '../../ports/enterprise-reading.mjs';
 import { readOps, type ReadStatus, type SendV2 } from '../../ports/reading.mjs';
+import { compareKnownAt } from '../../shared/reading-time.mjs';
 import { diff, history, impact } from './history.mjs';
 
 export function enterpriseReading(options: {
@@ -26,7 +27,7 @@ export function enterpriseReading(options: {
         (view.commitment === 'independent' || (!!options.search && view.commitment === 'both' && view.search === 'verified'));
       const at = request.op === 'open' && request.knownAt ? Date.parse(request.knownAt) : undefined;
       const current = at === undefined ? binding.current
-        : views.filter(view => Date.parse(view.knownAt) <= at).sort((a,b) => b.knownAt.localeCompare(a.knownAt))[0]?.snapshot;
+        : views.filter(view => Date.parse(view.knownAt) <= at).sort((a, b) => compareKnownAt(b, a))[0]?.snapshot;
       const selected = request.op === 'open' ? request.requestedSnapshot ?? current : request.snapshot;
       const entry = views.find(view => view.snapshot === selected);
       if (!entry || at !== undefined && Date.parse(entry.knownAt) > at) return fail('version_mismatch');
@@ -57,7 +58,7 @@ export function enterpriseReading(options: {
       };
       switch (request.op) {
         case 'open': return finish({ items: [{ semanticVersion: entry.semanticVersion, capabilities: [...readOps],
-          readableScope: scope, retained: { from: views.filter(eligible).map(view => view.knownAt).sort()[0] } }], gaps: [] });
+          readableScope: scope, retained: { from: views.filter(eligible).sort(compareKnownAt)[0]?.knownAt } }], gaps: [] });
         case 'resolve': return finish(index.resolve(request, after));
         case 'search': return finish(index.search(request, after));
         case 'neighbors': return finish(index.neighbors(request, after));

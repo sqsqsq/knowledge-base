@@ -56,7 +56,8 @@ function state(root: string, registration: Registration) {
         if (rows.length !== 1 || rows[0]!.quick_check !== 'ok') throw failure('状态库检查未通过');
         const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name);
         if (name === 'tasks.sqlite') {
-          const allowed = ['tasks', 'submissions', 'observations', 'preparations', ...scanTables];
+          const allowed = ['tasks', 'submissions', 'observations', 'preparations', 'convention_records',
+            'write_receipts', 'trial_keys', 'trial_records', ...scanTables];
           if (tables.some(table => !allowed.includes(String(table)))) throw failure('状态库格式不兼容');
         } else if (name === 'publication.sqlite') publicationFormat = inspectPublication(db);
         else if (inspectPublication(db) !== 1) throw failure('原发布台账备份格式不兼容');

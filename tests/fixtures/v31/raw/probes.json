@@ -1,0 +1,4 @@
+[
+  { "service": "pay", "operation": "enroll", "channel": "gray" },
+  { "service": "pay", "operation": "enroll", "channel": "ordinary" }
+]

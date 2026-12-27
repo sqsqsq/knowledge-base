@@ -10,6 +10,7 @@ import { packageAccess } from '../scripts/package-access.mjs';
 import { packageWorkspace } from '../scripts/package-workspace.mjs';
 import { prepare } from '../examples/enterprise-reading/prepare.mjs';
 import { compose } from '../examples/enterprise-reading/serve.mjs';
+import { bindingPublication } from './fixtures/binding-publication.mjs';
 
 const root = mkdtempSync(join(tmpdir(),'p6b-'));
 after(() => rmSync(root,{ recursive: true, force: true }));
@@ -32,6 +33,10 @@ const cleanK = await buildIndex({ root:demo.k,ref:'refs/heads/approved-k1',names
   target:'clean-k',audience:'staff',output:join(root,'offline','clean.sqlite') },'b'.repeat(64));
 const offlineApi = await import(pathToFileURL(join(offlineKit,'api/access.mjs')).href);
 const onlineApi = await import(pathToFileURL(join(onlineKit,'api/access.mjs')).href);
+
+test('a managed binding M checks parallel reasons, both directions, conditions and proofs before enablement', async () => {
+  await bindingPublication(join(root, 'binding-fixture'), writerKit, onlineApi);
+});
 
 // Replay the identical event stream through the real SQLite writer and read-only installation. No parallel fixture model.
 for (const { view, events } of demo.released) {
@@ -111,6 +116,42 @@ test('a standalone public V2 and P3 consume the same mixed M as the offline SQLi
   assert.ok(judgment.findings.some(row => row.rule.id === ruleId && row.state === 'unknown'));
   assert.ok(prepared.registration.rules.some(row => row.ref === k1 + '/' + ruleId));
   assert.equal(existsSync(join(onlineKit,'publication')),false);
+});
+
+test('managed time cutoffs compare authorized versions as instants across date and offset spellings', async t => {
+  const { projectionFile } = await import(pathToFileURL(join(writerKit,'shared/projection-events.mjs')).href);
+  const reader = demo.staffBinding.reader;
+  const versions = [[before, '2030-05-04T02:00:00+08:00'], [mixed, '2030-05-03T18:00:00.500Z']];
+  const files = [];
+  const views = versions.map(([entry, knownAt], index) => {
+    const file = join(root, 'time-projection-' + index + '.json');
+    writeFileSync(file, JSON.stringify(projectionFile({ ...entry.view, knownAt }, entry.events)));
+    files.push(file);
+    return { ...reader.views.find(view => view.snapshot === entry.view.snapshot), knownAt };
+  });
+  const config = join(root, 'time-managed.json');
+  writeFileSync(config, JSON.stringify({ ...demo.staffBinding, files, reader: { ...reader, current: views[1].snapshot, views } }));
+  await t.test('UTC cutoff selects the latest eligible instant despite literal order and reports the actual earliest view', () => {
+    const newer = isolated(request('open',{ purpose:'核对较后已知版本', knownAt:'2030-05-03T18:01:00Z' }),config);
+    assert.equal(newer.snapshot, views[1].snapshot);
+    assert.equal(newer.items[0].retained.from, views[0].knownAt);
+  });
+  await t.test('offset cutoffs match consumption and the bound audience still controls reads', () => {
+    const knownAt = '2030-05-04T02:00:00.100+08:00';
+    assert.equal(isolated(request('open',{ purpose:'核对偏移时点', knownAt }),config).snapshot, views[0].snapshot);
+    const { snapshot: _observed, ...prepare } = ordinary;
+    assert.equal(isolated({ ...prepare, knownAt, eventAt:'2026-02-01' },config).snapshot, views[0].snapshot);
+    assert.equal(isolated(request('open',{ purpose:'禁止读取外部目标', target:'foreign-time-target', knownAt }),config).status,'denied');
+  });
+  await t.test('the managed history cursor continues in instant order within the time range', () => {
+    const query = request('history',{ subject:ruleId, range:{ from:'2030-05-04T02:00:00+08:00' }, pageSize:1 },views[1].snapshot);
+    const first = isolated(query,config);
+    assert.deepEqual(first.items.map(row => row.snapshot), [views[0].snapshot]);
+    assert.ok(first.nextCursor);
+    const second = isolated({ ...query, cursor:first.nextCursor },config);
+    assert.deepEqual(second.items.map(row => row.snapshot), [views[1].snapshot]);
+    assert.equal(second.nextCursor,undefined);
+  });
 });
 
 test('the exact service binds scope, exact revisions and both publication commitments', async () => {

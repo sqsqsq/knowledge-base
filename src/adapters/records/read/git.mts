@@ -83,12 +83,13 @@ export function missingBlobs(root: string, objects: string[]) {
   return objects.filter((object, index) => !lines[index]?.startsWith(object + ' blob '));
 }
 
-export function readBlob(root: string, commit: string, path: string) {
+export function readBlob(root: string, commit: string, path: string, checkSize?: (size: number) => void) {
   const { bytes } = gitAt(root);
-  const row = bytes(['--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', path])!;
+  const row = bytes(['--literal-pathspecs', 'ls-tree', '-zl', '--full-tree', commit, '--', path])!;
   if (!row.length) return undefined;
-  const entry = /^(100644|100755) blob ([0-9a-f]+)\t([^\0]+)\0$/.exec(row.toString('utf8'));
-  if (!entry || entry[3] !== path) return null;
+  const entry = /^(100644|100755) blob ([0-9a-f]+) +(\d+)\t([^\0]+)\0$/.exec(row.toString('utf8'));
+  if (!entry || entry[4] !== path) return null;
+  checkSize?.(Number(entry[3]));
   return bytes(['cat-file', 'blob', entry[2]!]);
 }
 

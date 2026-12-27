@@ -46,3 +46,27 @@ run(['build', '--source', 'catalog', '--goal-file', '-'], '核对领取展品的
 `api/production-runtime.mts` 装配本机工作区存取、原位读取、默认语法及正式知识适配。`app/production` 使用这些实际操作接口推进任务。下层端口不接受 SQLite 连接、文件系统句柄或随材料传入的回调。准备补丁与受管发布使用从登记取得的真实 K 根及固定引用。发布、回读和切换依旧按[发布契约](publication.md)分别核对。
 
 跨进程接续、空与部分、失权、缺历史、改名、私有框架和旧路径筛选的完整组合见 [实际工作区包用例](../../tests/production-ports.test.mjs)。该用例使用独立合成材料和静态装配。
+
+## 局部观察和原文调查
+
+0.2.0 在现有 `assemble(root, ports)` 上新增由安装方绑定的 `Ports.localObservations`。未启用时保留原路径，包括 `facts` 返回有效 `Program` 时接管整份文件，返回 `undefined` 时走默认解析。局部能力可补充 Program、默认结构清点或直接通读结果。局部观察不擦除既有分支、出口或其他取材留下的事实。新版通读提交使用同一观察表示，以便复算键、字段方向和条件。旧格式继续接收，无法无损转换的旧描述仍按文本观察处理。
+
+| 操作 | 最少输入 | 输出及校验 |
+|---|---|---|
+| 枚举原始范围 | 来源授权、固定修订、运行单元、分区和成员登记 | 记录每个算入范围的文件、文档或声明，以及未列举的边界。区分已解析、原文可读、未识别或动态未解、生成物、编码受限、超限、失权、历史缺失、读取失败和已核空集。自动解析的选择不能收窄获准原文清单 |
+| 补充结构和局部事实 | 当前分区、固定材料或获准位置、处理器版本、能力和已有原位引用 | 返回发生点及可回读定位、观察种类、原始值、前提、可见范围、观察方法、出处链和未解限制。支持类和方法、注解与配置、注册声明及其读写、局部条件与效果、符号及字段传递、消息生产和消费。允许多个原位引用，无需伪造完整语法树 |
+| 复查字段、键与条件 | 各段已核观察、源和目的角色、方向、版本及分支 | 保存调用值、声明键、有效键、接收值和结果各自的证据。字段关系至少保留原输入、转换或缺省、输出、未达及有损分支。消息保留方向、版本、关联字段和回执条件。缺少有据前驱时可返回局部事实和候选，禁止唯一逆推 |
+| 生成与提交独立通读 | 原始分区及明确调查问题。允许从零出口文件、未解析类、未匹配端或效果选取 | 提交局部观察、引用和限制。检验定位、版本、处理与授权边界。首次独立通读由宿主隔离候选、旧指引与命中片段。第二轮可提供差异。分别记录已给材料、实际已读位置和解释 |
+
+本机 Git、目录和受管来源都遵守同一可读边界。`sourceV: 1` 继续有效，受管 `read` 仍返回固定成员的完整 UTF-8 文本，W 根据已核成员分段。字面查找报告查询、实际文件与命中集合，选择和忽略范围须可核。日志、注释、测试、生成物的观察标明角色。原生语法、受管符号索引、协议和配置元数据按实际能力提供线索，先复用已有输入。多种工具若共用一份筛选结果或生成链，保留相关性。禁止从材料指定可执行扩展或执行来源项目。
+
+局部观察在生产侧与原调查和证据版本一起保存。[来源核对要求](production.md#来源核对要求)使用实际观察和查询范围，不接受回调自报完整、审批或发布资格。遇到未知的关键观察类型，保留可用原文和限制，停止依赖该类型的推断。实现接缝见[工作区端口](../../src/ports/workspace.mts)、[扫描编排](../../src/app/production/scan.mts)和[通读提交](../../src/app/production/item.mts)。
+
+### 装配和提交的字段
+
+- 安装方在 `Ports.localObservations` 设置 `observationV: 1`、非空 `version` 和同步 `observe(input)`。输入同 `facts`，有 `source, snapshot, path, text, processing`。返回 `{observationV: 1, observations, limits?}` 或 `undefined`。从随包 `kit/ports/workspace.d.mts` 核对 `LocalObservationBatch`。装配处理方法改变时更新其版本，已有任务重查受影响的处理证据。
+- 每项 `observations` 含 `at: {source, path, snapshot, line, end, column}` 和 `fact`。行、列从 1 起。可附 `premises, limits, material, basis`。额外定位用 `basis: [{role, at}]`，每处也须在实际获准材料内。种类为 `symbol`（类、方法、注解）、`registration`（声明、查找和配置）、`field`（传递、变换、缺省、未达或未知）、`message`、`use`、`effect`。原生与各路观察保留出处。
+- 直接通读先用 `resume <任务> --item <项> --independent`。只发原始问题、范围和版本。大范围以 `--section /material/partitions` 和 `review.nextCursor` 续取。按其成员用 `read <任务> --item <项> --source <编号> --path <路径> --independent` 读取原文，可加行段和字面定位。将批次填入现有 `submit` 候选文件的 `localObservations`，沿用 `workspace, task, item, input, revision`。每处须由本工作项已读行段支持。错版须重读，超界拒绝，无法表示的事实保留限制。旧 `inventory` 提交方式继续有效。复核 `localComparison`、评审 `sourceChecks`。
+- 已获准的反查用 `resume <任务> [--item <项>] --uses <操作或符号>`。响应的 `query` 有 `coverage`、命中、范围和未解。`complete` 且为空表示本次已核静态范围无命中。`limited` 时 `result` 为 `needs_more`，即使没有命中也保留未查清范围。大结果从 `query.sections` 选 `/query/members`、`/query/scope`、`/query/unresolved` 或其他提供的段，保持任务、项、查询和页大小，用 `review.nextCursor` 接续。反查作为该项的观察进入原任务，换版后由增量查询重核。[静态反查专项](../../tests/call-use-coverage.test.mjs)核调用被识别为消息时仍保留原调用点，成员调用的短名尚未获证时视为受限，未求值的参数默认表达式单列。可以证明范围已查空的旧任务在发现这些变化后要重开。
+
+合成输入及典型响应见[正式工作区使用说明](../../skills/workspace/使用说明.md)和[受管生产测试](../../tests/production-ports.test.mjs)。零出口、陌生文本和部分来源先查[独立范围用例](../../tests/source-survey-workspace.test.mjs)。
