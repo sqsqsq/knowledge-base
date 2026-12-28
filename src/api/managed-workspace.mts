@@ -22,7 +22,7 @@ import { assembleWorkspaceConventions, type WorkspaceConventionReceipt } from '.
 import { conventionsV, recognizeConventions, summarizeConventionEvidence } from './conventions.mjs';
 import { productionRuntime } from './production-runtime.mjs';
 import { parseCommand } from './workspace-request.mjs';
-import { assemble, bindLauncher, workspaceResponse } from './workspace.mjs';
+import { assemble, bindLauncher, workspaceResponse, workspaceResponseWithUseCheck } from './workspace.mjs';
 import { trialStore } from '../adapters/workspace/try-read-store.mjs';
 import { candidateContents } from '../app/production/try-read-view.mjs';
 import { parseTrial, runTrial, trialAuthorScope, trialFailure, trialFirstAnswer } from './try-read.mjs';
@@ -235,22 +235,33 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
       if (uses.length) await checks(allowed, uses, true);
     }
     const original = await host.grant(pin, 'investigate');
+    const canRead = original?.actor === grant.actor && !!original.scope;
+    const originalItems = canRead && (!predecessorOnly || !items) ? (await Promise.all(allowed.slice(1)
+      .filter(row => row.observations.some(observation => !observation.query && observation.digest))
+      .map(async row => {
+        try {
+          const entry = await host.grant(taskPin(row), 'investigate');
+          return entry?.actor === grant.actor && entry.scope ? { item: row.task.item, scope: entry.scope } : undefined;
+        } catch (error) {
+          if (!(error instanceof Problem)) throw error;
+          return undefined;
+        }
+      }))).filter(entry => entry !== undefined) : undefined;
     if (reviewed ? store.capture(pin.workspace, task) !== inspected :
         !equal(authorCheckRows(runtime, task).rows.map(taskHistoryPin), rows.map(taskHistoryPin))) throw stale();
-    const canRead = original?.actor === grant.actor && !!original.scope;
     let predecessor: AuthorCheckAccess['predecessor'];
     const earlier = first.task.incremental?.previous;
     if (!predecessorOnly && !reviewed && earlier) {
       try {
         const prior = await checkAuthority(earlier, undefined, true);
         if (prior.actor === grant.actor && !prior.items && !items) predecessor = { task: earlier, scope: prior.scope,
-          questionAuthority: prior.questionAuthority };
+          questionAuthority: prior.questionAuthority, original: prior.original, originalItems: prior.originalItems };
       } catch (error) {
         if (!(error instanceof Problem)) throw error;
       }
     }
     return { scope: canonicalDigest([authority.binding, [...authority.access].sort(), canRead ? original.scope : null]),
-      original: canRead, managed: true, actor: grant.actor, predecessor, items,
+      original: canRead, managed: true, actor: grant.actor, predecessor, items, originalItems,
       questionAuthority: items ? undefined : canonicalDigest([trialAuthorScope(grant), canRead ? original.scope : null]),
       trialScope: items ? undefined : trialAuthorScope(grant) };
   }
@@ -266,9 +277,9 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     return { workspace: frame.binding.workspace, task, result: 'ok', useCheck: saveAuthorCheck(frame, computed) };
   }
 
-  async function withManagedUseCheck<T>(action: WorkspaceAction, result: T, capture?: UseCheckCapture) {
+  async function withManagedUseCheck<T extends object>(action: WorkspaceAction, result: T, capture?: UseCheckCapture) {
     const reading = readUseCheck(action, result);
-    if (reading) return { ...result, useCheck: reading };
+    if (reading) return workspaceResponseWithUseCheck(result, reading);
     const work = automaticUseCheck(action, result, capture);
     if (!work) return result;
     const response = result as Record<string, unknown>;
@@ -281,11 +292,11 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
         prepared && { kind: 'prepared', key: prepared.key }, prepared, capture?.kind === 'scan-ready', reviewed);
       const observed = automaticCheckResult(frame, work, response);
       if (!observed) return result;
-      if (!('entry' in observed)) return { ...result, useCheck: observed };
+      if (!('entry' in observed)) return workspaceResponseWithUseCheck(result, observed);
       if (!equal(await checkAuthority(work.task, receipt), access)) throw denied();
-      return { ...result, useCheck: saveAuthorCheck(frame, observed) };
+      return workspaceResponseWithUseCheck(result, saveAuthorCheck(frame, observed));
     } catch (error) {
-      return { ...result, useCheck: limitCheck(error) };
+      return workspaceResponseWithUseCheck(result, limitCheck(error));
     }
   }
 
@@ -330,8 +341,9 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
   }
 
   async function run(args: string[], input = '') {
-    const action = parseCommand(args);
+    const action = parseCommand(args, 'managed');
     if (action.workspace && directory(action.workspace) !== base || action.knowledge) throw denied();
+    if (action.handoff) throw new Problem('out_of_scope', '跨稿交接须取得双方当前披露授权');
     if (action.command === 'ask') return legacy(args, input);
     if (action.command === 'write' && action.task) return managedWrite(action.task, input, action.recover, action.writeDraft, action.writeOutput);
     if (action.command === 'try-read' && action.task) {

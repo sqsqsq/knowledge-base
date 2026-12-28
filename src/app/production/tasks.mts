@@ -1,15 +1,15 @@
 import { views } from '../../knowledge/format.mjs';
 import { policy } from '../../knowledge/policy.mjs';
-import { advance, compare, localReading, locations, validate, type History, type Task } from './item.mjs';
+import { advance, compare, historySteps, localReading, locations, validate, type History, type Observation, type Task } from './item.mjs';
 import { canonical, digest, Problem } from '../../shared/values.mjs';
 import { runScan } from './scan-plan.mjs';
 import { unlinkedRevisions } from './source-impact.mjs';
 import { review } from './review.mjs';
 import { exploreSources, parseExploration, type ExplorationAuthority } from './exploration.mjs';
 import { reviewFeedback, sourceReadEvidence, sourceReadFeedback, sourceReadGaps, sourceReadNext } from './exploration-feedback.mjs';
-import { fitsJson, reviewOutput, scanReviewOutput, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
+import { fitsJson, reviewOutput, reviewPage, scanReviewOutput, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
 import { revisions, rules, type Candidate } from '../../knowledge/revisions.mjs';
-import { incremental, feedback } from './incremental.mjs';
+import { comparisonScan, incremental, feedback } from './incremental.mjs';
 import { independentMaterial, matchesUse, sourceUses } from '../../knowledge/reconstruction/source-survey.mjs';
 import { compareLocalObservations } from '../../knowledge/reconstruction/local-observations.mjs';
 import { findInSource, sourceSurvey, useFingerprint, verifyReading } from './survey.mjs';
@@ -18,7 +18,8 @@ import type { Registration } from '../configuration.mjs';
 import type { Ports } from '../../ports/workspace.mjs';
 
 import { relativePath, sourceSnapshot } from '../../ports/source.mjs';
-import type { Inspection, Production, ReviewField, ScanPlan } from './io.mjs';
+import type { Scan } from '../../knowledge/inventory.mjs';
+import type { Inspection, Production, ReviewField, ScanPlan, ScopedRead } from './io.mjs';
 import { checkedUses, conventionPreparationInput, requireCheckedUses } from './convention-use.mjs';
 import { coverageDelivery, preparationSelection } from './coverage-delivery.mjs';
 import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
@@ -218,7 +219,8 @@ export function loadWriteScope(context: Context, task: string, requested?: reado
   return authoringScope(context, rows, context.io.knowledge.pages(rows[0]!.task.knowledge), gaps);
 }
 
-function overview(history: History, gaps: string[], step = advance(history), withComparison = true) {
+function overview(history: History, gaps: string[], step = advance(history), withComparison = true,
+    incremental = history.task.incremental) {
   const { task, observations, submissions } = history;
   const { root: _, ...knowledge } = task.knowledge;
   const sources = task.sources.map(source => ({
@@ -247,7 +249,7 @@ function overview(history: History, gaps: string[], step = advance(history), wit
       compareLocalObservations(task.scan?.localObservations ?? [], reading.observations) : undefined,
     transfers: work ? undefined : task.scan?.transfers,
     comparison: withComparison ? compare(task, step.candidate?.inventory, observations) : undefined,
-    incremental: work ? undefined : task.incremental,
+    incremental: work ? undefined : incremental,
     incrementalLimit: task.priorSources?.length && !task.incremental ? '前驱资料受查看范围限制' : undefined,
   };
 }
@@ -257,16 +259,17 @@ export function listTasks(context: Context) {
   return context.io.state.taskIds(workspace).map(({ id, large }) => {
     try {
       if (large) {
-        const brief = context.io.state.scan(workspace, id).reviewRows('ranges', task => {
+        const ready = context.io.state.scan(workspace, id).readySummary();
+        if (ready) {
+          const { task, item } = ready;
           const { root: _, ...knowledge } = task.knowledge;
           reviewTarget(context, task);
           for (const source of task.sources) {
             if (!context.io.sources.check(source, true)) throw new Problem('stale_input', '固定的来源提交不可用');
           }
           return { task: id, goal: task.goal, knowledge, next: null, result: 'ready',
-            gaps: ['完整任务需分段复核'], nextReview: 'review --summary' };
-        });
-        if (brief) return brief;
+            gaps: ['完整任务需分段复核'], nextReview: item ? 'review --section /items' : 'review --section /ranges' };
+        }
       }
       const history = context.io.state.histories(workspace, id)[0]!;
       if (!history.task.scan && context.io.state.scan(workspace, id).pending()) {
@@ -325,10 +328,18 @@ function previousScan(context: Context, task: Task, plan: ScanPlan) {
       earlier = undefined;
     }
   }
-  return { prior, earlier, gaps, unavailable, unlinked: unlinkedRevisions(earlier, task, context.io.sources.linked) };
+  const unlinked = unlinkedRevisions(earlier, task, context.io.sources.linked);
+  const store = earlier && context.io.state.scan(earlier.workspace, earlier.task);
+  // Validation above uses the original authorized work and source view. Keep only its history
+  // and source headers while the successor links, and fetch reused members by their partition.
+  if (earlier && store?.readySummary()) {
+    return { prior: prior.map(row => ({ ...row, task: { ...row.task, scan: undefined } })),
+      earlier: { ...earlier, scan: undefined }, store, gaps, unavailable, unlinked };
+  }
+  return { prior: earlier ? prior : [], earlier, store: undefined, gaps, unavailable, unlinked };
 }
 
-function finishScan(context: Context, task: Task, plan: ScanPlan,
+function finishScan(context: Context, task: Task, store: ReturnType<Production['state']['scan']>, plan: ScanPlan,
     predecessor: ReturnType<typeof previousScan>, reused: string[]) {
   const { earlier, prior, gaps } = predecessor;
   if (earlier) {
@@ -347,31 +358,93 @@ function finishScan(context: Context, task: Task, plan: ScanPlan,
       }
     }
     const differences = context.io.sources.differences(earlier.sources, task.sources);
-    task.incremental = incremental(prior, task, reused, previousPages, pages, artifacts, gaps, versions, predecessor.unlinked, differences);
+    const containsEvidence = pages.some(({ record }) => record.type === 'Evidence');
+    const withQueries = !!earlier.incremental?.queries?.length || prior.some(row => row.observations.some(entry => entry.query));
+    const before = predecessor.store?.project(parts => comparisonScan(parts, containsEvidence, false)) ?? earlier.scan;
+    const after = store.project(parts => comparisonScan(parts, false, withQueries));
+    task.incremental = incremental([{ ...prior[0]!, task: { ...earlier, scan: before } }, ...prior.slice(1)],
+      { ...task, scan: after }, reused, previousPages, pages, artifacts, gaps, versions, predecessor.unlinked, differences);
   }
+}
+
+function largeReady(context: Context, id: string) {
+  const workspace = context.current.workspace;
+  if (context.io.state.taskIds(workspace, id)[0]?.large) return context.io.state.scan(workspace, id).readySummary();
+}
+
+function comparisonForOutput(context: Context, task: Task) {
+  if (!task.incremental || task.incremental.work !== undefined) return task.incremental;
+  const work = context.io.state.scan(task.workspace, task.task).comparison((_task, _revision, _count, rows) => {
+    const work: NonNullable<NonNullable<Task['incremental']>['work']> = [];
+    rows({ source: 0, chunk: 0, offset: 0 }, value => {
+      work.push(value as typeof work[number]);
+      return true;
+    });
+    return work;
+  });
+  return work ? { ...task.incremental, work } : task.incremental;
+}
+
+function readyOverview(context: Context, brief: NonNullable<ReturnType<typeof largeReady>>,
+    command: 'build' | 'resume' | 'status') {
+  const { task, progress, item, itemCount } = brief;
+  const history = item && context.io.state.histories(task.workspace, task.task, item)[0];
+  const gaps = command === 'build' ? [] : verify(context, history || { task, observations: [], submissions: [] });
+  if (command !== 'build') for (const [source, fixed] of task.sources.entries()) {
+    try {
+      context.io.sources.recheck(task, fixed, { phase: 'ready', source, cursor: 0 }, true, { allowUnavailableMembers: true });
+    } catch (error) {
+      if (!(error instanceof Problem && error.result === 'stale_input')) throw error;
+      gaps.push(error.message);
+    }
+  }
+  const step = history && advance(history);
+  const { root: _, ...knowledge } = task.knowledge;
+  return {
+    task: task.task, workspace: task.workspace, goal: task.goal, knowledge, progress, itemCount,
+    sources: task.sources.map(source => ({ id: source.id, kind: source.kind, commit: source.commit,
+      version: sourceSnapshot(source), selection: source.selection?.version })),
+    result: command === 'status' ? 'ok' : gaps.length ? 'paused' : 'waiting_for_analysis',
+    next: gaps.length ? null : step ? sourceReadNext(step.next) : undefined,
+    locations: history ? locations(history.task).slice(0, 8) : undefined,
+    adoption: command === 'status' && history && history.prepared ? adoption(context, history) : undefined,
+    limited: true, gaps: [...new Set(gaps), '清点与关联已完成，可分段查看工作项或来源范围'],
+    nextReview: item ? 'review --section /items' : 'review --section /ranges',
+  };
 }
 
 function advanceScan(context: Context, task: Task, precursor?: ReturnType<typeof previousScan>) {
   const store = context.io.state.scan(task.workspace, task.task);
   const job = store.pending();
   if (!job) {
+    const brief = largeReady(context, task.task);
+    if (brief) return readyOverview(context, brief, 'resume');
     const done = context.io.state.histories(task.workspace, task.task)[0]!;
-    return { ...overview(done, verify(context, done)), result: 'waiting_for_analysis' };
+    const gaps = verify(context, done);
+    return { ...overview(done, gaps, undefined, true, comparisonForOutput(context, done.task)), result: 'waiting_for_analysis' };
   }
   scanGuard(context, job.task, true);
   const previous = precursor ?? previousScan(context, job.task, job.plan);
   const earlier = previous.earlier && { ...previous.earlier,
     sources: previous.earlier.sources.filter(source => !previous.unlinked.has(source.id) && !previous.unavailable.has(source.id)) };
+  const previousStore = previous.store;
+  const ordinals = new Map(previous.earlier?.sources.map((source, index) => [source.id, index]));
   runScan(context.io, job.task, store, job.state, earlier,
     () => scanGuard(context, job.task), (fixed, reused) => {
       scanGuard(context, fixed, true);
-      finishScan(context, fixed, job.plan, previous, reused);
-    }, context.ports);
+      finishScan(context, fixed, store, job.plan, previous, reused);
+    }, context.ports, previousStore && ((source, paths) => previousStore.memberScan(ordinals.get(source)!, paths)));
+  const brief = largeReady(context, task.task);
+  if (brief) {
+    context.io.captureUseCheck?.({ kind: 'scan-ready', task: task.task });
+    return readyOverview(context, brief, 'build');
+  }
   const done = context.io.state.histories(task.workspace, task.task)[0]!;
   const step = advance(done);
   const initial = review([done], [], false, [], step);
   if (done.task.scan) context.io.captureUseCheck?.({ kind: 'scan-ready', task: done.task.task });
-  return { ...overview(done, [], step), plan: initial.plan, checks: initial.checks, result: 'waiting_for_analysis' };
+  return { ...overview(done, [], step, true, comparisonForOutput(context, done.task)),
+    plan: initial.plan, checks: initial.checks, result: 'waiting_for_analysis' };
 }
 
 function scanOverview(context: Context, task: Task) {
@@ -432,7 +505,36 @@ function reviewConditions(input: string) {
   }
 }
 
-const storedReviewFields = new Set(['/facts', '/locations', '/ranges', '/localObservations']);
+const storedReviewFields = new Set(['/facts', '/locations', '/ranges', '/localObservations', '/items']);
+
+function pagedComparison(context: Context, id: string, action: Action, input: string,
+    options: ReviewOutput & { section: string }) {
+  const values = reviewConditions(input);
+  const scan = context.io.state.scan(context.current.workspace, id);
+  const path = '/incremental/work';
+  return scan.comparison((task, state, count, rows) => {
+    const target = reviewTarget(context, task);
+    for (const [index, source] of task.sources.entries()) {
+      if (!context.io.sources.check(source, true)) throw new Problem('stale_input', '固定的来源提交不可用');
+      context.io.sources.recheck(task, source, { phase: 'ready', source: index, cursor: 0 }, true);
+    }
+    const revision = digest(canonical([task.workspace, task.task, task.guide, context.io.state.fingerprint(),
+      task.knowledge, target, action.at, values, task.sources, state]));
+    if (options.section === path) return scanReviewOutput(task.workspace, task.task, options, revision, rows);
+    const details = new Map([[path, { section: path, kind: 'array', total: count }]]);
+    let work: unknown = null;
+    if (options.section.startsWith(path + '/')) {
+      const ordinal = options.section.slice(path.length + 1).split('/')[0]!;
+      if (!/^(?:0|[1-9]\d*)$/.test(ordinal) || Number(ordinal) >= count) throw new Problem('invalid_arguments', '评审分段不存在');
+      rows({ source: 0, chunk: Number(ordinal), offset: 0 }, value => {
+        work = { [ordinal]: value };
+        return false;
+      });
+    }
+    return reviewPage({ workspace: task.workspace, task: task.task, result: 'ok',
+      incremental: { ...task.incremental, work } }, options, revision, details);
+  });
+}
 
 function candidateUseInput(candidate: Candidate | undefined) {
   const claims = candidate?.claims?.filter(shareableClaim) ?? [];
@@ -446,6 +548,10 @@ export function investigate(context: Context, action: Action, input = '') {
     validateReviewOutput(action.review ?? {});
     const section = action.review?.section;
     const root = section?.split('/').slice(0, 2).join('/');
+    if (action.task && !action.item && section && root === '/incremental') {
+      const page = pagedComparison(context, action.task, action, input, { ...action.review, section });
+      if (page) return page;
+    }
     if (action.task && !action.item && root && storedReviewFields.has(root)) {
       const values = reviewConditions(input);
       const scan = context.io.state.scan(context.current.workspace, action.task);
@@ -463,8 +569,16 @@ export function investigate(context: Context, action: Action, input = '') {
       if (page) return page;
     }
   }
+  if (action.task && !action.item && !action.uses && !action.independent &&
+      (action.command === 'status' || action.command === 'resume')) {
+    const brief = largeReady(context, action.task);
+    if (brief) return readyOverview(context, brief, action.command);
+  }
   const aggregate = action.command === 'review' || action.command === 'prepare';
-  const loaded = context.io.state.histories(context.current.workspace, action.task, action.item ?? action.result, aggregate);
+  const scopedRead: ScopedRead | undefined = action.command === 'read' && action.item && !action.result &&
+    !action.independent && !action.find && !action.review?.section ?
+    { source: action.source, path: action.path?.replaceAll('\\', '/'), evidence: action.evidence } : undefined;
+  const loaded = context.io.state.histories(context.current.workspace, action.task, action.item ?? action.result, aggregate, scopedRead);
   const [history] = loaded;
   if (!history) throw new Problem('invalid_arguments', '任务不存在');
   const { task, observations, submissions } = history;
@@ -477,10 +591,15 @@ export function investigate(context: Context, action: Action, input = '') {
     throw new Problem('invalid_arguments', '工作项与任务不一致');
   }
   const gaps = verify(context, history);
-  const currentStep = advance(history);
+  if (action.command === 'read' && !action.result) return readOriginal(context, action, history, gaps, scopedRead);
+  const calculation = action.command === 'review' ? historySteps() : undefined;
+  const currentStep = calculation?.advance(history) ?? advance(history);
   if (action.uses) return reverseQuery(context, history, currentStep, gaps, action.uses, action.review ?? {});
   if (action.independent && action.command === 'resume') return resumeRaw(context, history, currentStep, gaps, action.review ?? {});
-  const summary = overview(history, gaps, currentStep, !aggregate);
+  const completeReport = !action.item && (action.command === 'status' || action.command === 'resume' ||
+    action.command === 'review' && !action.review?.section && !action.review?.summary && !largeReady(context, task.task));
+  const summary = overview(history, gaps, currentStep, !aggregate,
+    completeReport ? comparisonForOutput(context, task) : task.incremental);
   if (action.command === 'judge') {
     if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
     let request;
@@ -595,7 +714,7 @@ export function investigate(context: Context, action: Action, input = '') {
     const section = action.review?.section;
     const write = context.io.state.write && authoringAvailable(context, loaded) &&
       (!section || section === '/writeRevision' || section.startsWith('/writeReferences'))
-      ? writeSummary(authoringScope(context, loaded, previous, [...gaps, ...additional])) : undefined;
+      ? writeSummary(authoringScope(context, loaded, previous, [...gaps, ...additional]), calculation) : undefined;
     const currentFeedback = !section || section === '/current' || section.startsWith('/current/')
       ? reviewFeedback(loaded, report, changes, [...gaps, ...additional], context.io.sources.read) : undefined;
     const output = {
@@ -613,7 +732,11 @@ export function investigate(context: Context, action: Action, input = '') {
       ]), delivery?.fingerprint, context.check.mapping.authoring, context.ports?.authoring?.identity,
       loaded.map(item => [item.task.item, item.observations.map(row => row.id),
         item.submissions.map(row => [row.revision, digest(row.raw)])])]));
-    const response = reviewOutput(output, action.review ?? {}, revision);
+    const response = reviewOutput(output, action.review ?? {}, revision, () => {
+      if (!summary.incremental || summary.incremental.work !== undefined) return [];
+      return context.io.state.scan(task.workspace, task.task).comparison((_task, _revision, total) =>
+        [{ section: '/incremental/work', kind: 'array', total }]) ?? [];
+    });
     if (section) return response;
     context.io.captureUseCheck?.({ kind: 'reviewed', task: task.task, rows: loaded, official: previous, candidate: contents });
     const writeReferences = 'writeReferences' in response ? response.writeReferences : write?.writeReferences.slice(0, 16)
@@ -662,9 +785,16 @@ export function investigate(context: Context, action: Action, input = '') {
         ...(saved.revision === null ? ['竞争候选已保留，未覆盖当前修订'] : [])])],
     };
   }
+  return readOriginal(context, action, history, gaps, scopedRead, currentStep);
+}
+
+function readOriginal(context: Context, action: Action, history: History, gaps: string[], scopedRead?: ScopedRead,
+    currentStep?: ReturnType<typeof advance>) {
+  const { task, observations } = history;
+  const identity = { workspace: task.workspace, task: task.task, item: task.item };
   if (gaps.length) throw new Problem('stale_input', gaps.join('；'));
   if (action.command === 'read' && !action.independent && action.review?.section) {
-    return sourceReadEvidence(identity, currentStep.next, action.review);
+    return sourceReadEvidence(identity, (currentStep ?? advance(history)).next, action.review);
   }
   const original = [...observations, ...locations(task), ...localReading([history]).locations]
     .find(value => value.id === action.evidence && value.digest);
@@ -672,12 +802,24 @@ export function investigate(context: Context, action: Action, input = '') {
   const source = task.sources.find(entry => entry.id === (original?.source ?? action.source));
   if (!source) throw new Problem('out_of_scope', '来源未在本任务授权');
   const path = original?.path ?? relativePath(action.path!);
+  // A read without registration keeps the input from before any scoped member is included.
+  const existing = original || action.find ? currentStep ?? advance(history) : undefined;
   if (!original && 'snapshot' in source) context.io.state.scan(task.workspace, task.task).include(source, path);
   const { content, observation, coverage } = context.io.sources.read(task.task, source, path, original?.lines ?? action.lines);
   if (original && observation.id !== original.id) throw new Problem('stale_input', '证据版本不一致');
   const search = action.find && content !== undefined
     ? findInSource(content, action.find, observation.lines, coverage?.remaining) : undefined;
-  const step = original || action.find ? currentStep : context.io.state.record(task, observation);
+  let feedbackScan = task.scan;
+  if (scopedRead) {
+    const snapshot = sourceSnapshot(source);
+    const cached = scopedRead.scan === undefined ? task.scan : scopedRead.scan;
+    feedbackScan = readFeedbackScan(cached, observation, snapshot);
+    if (!feedbackScan && scopedRead.scan !== undefined && content !== undefined && observation.digest && observation.version) {
+      const positioned = context.io.state.scan(task.workspace, task.task).readContext(observation);
+      feedbackScan = readFeedbackScan(positioned, observation, snapshot);
+    }
+  }
+  const step = existing ?? context.io.state.record(task, observation);
   const next = action.independent
     ? { item: task.item, revision: step.next.revision, input: step.next.input, question: task.goal }
     : sourceReadNext(step.next);
@@ -685,13 +827,37 @@ export function investigate(context: Context, action: Action, input = '') {
     ...identity, result: content === undefined ? 'not_found' : 'ok', revision: step.next.revision,
     input: step.next.input, next, ...(action.independent ? { gaps: [] } : sourceReadGaps(step.gaps)), source: source.id,
     current: action.independent ? undefined :
-      sourceReadFeedback(source, observation, content, coverage, task.scan, observations, action.find),
+      sourceReadFeedback(source, observation, content, coverage, feedbackScan, observations, action.find),
     path: observation.path, lines: observation.lines, version: observation.version, digest: observation.digest,
     evidence: content === undefined || action.find ? undefined : observation.id,
     content: action.find ? undefined : content, coverage, search,
     verified: content === undefined ? undefined : { source: source.id, path: observation.path, lines: observation.lines,
       version: observation.version, digest: observation.digest },
   };
+}
+
+export function readFeedbackScan(scan: Scan | null | undefined, at: Observation, snapshot: string) {
+  if (!scan || !at.digest) return;
+  const sameFile = (value: { source?: string; path?: string }) => value.source === at.source && value.path === at.path;
+  const range = scan.ranges.find(value => sameFile(value) && value.snapshot === snapshot);
+  if (!range) return;
+  const [first = 1, last = Infinity] = at.lines?.split('-').map(Number) ?? [];
+  const locations = scan.locations.filter(ref => {
+    const [from, to] = ref.lines?.split('-').map(Number) ?? [];
+    return sameFile(ref) && ref.version === at.version && from !== undefined && to !== undefined && from >= first && to <= last;
+  });
+  const verified = new Set(locations.map(ref => ref.id));
+  const visible = (point: { evidence: string[] }) => point.evidence.length > 0 && point.evidence.every(id => verified.has(id));
+  const facts = scan.facts.filter(row => sameFile(row) && visible(row));
+  const guards = new Set(facts.filter(fact => fact.op === 'guard').map(fact => fact.id));
+  const inventory = scan.inventory.filter(row => sameFile(row) && visible(row)).map(row => {
+    if (!at.lines || row.kind !== 'exit') return row;
+    // The exit's evidence pins the return span. Its accumulated effects can use earlier statements.
+    const when = row.when?.filter(([guard]) => guards.has(guard));
+    if (Number(row.origin?.split(':')[0]) >= first && when?.length === row.when?.length) return row;
+    return { ...row, did: undefined, effects: undefined, when };
+  });
+  return { ranges: [range], items: [], locations, inventory, facts };
 }
 
 function adoption(context: Context, history: History) {

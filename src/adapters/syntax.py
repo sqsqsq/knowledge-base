@@ -144,6 +144,7 @@ def parse(text):
                         target=None if check else expr(node.target), yes=block(node.body), no=block(node.orelse))
         if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             return dict(**row, kind="region",
+                        catches=[span(h) for h in node.handlers],
                         regions=[block(node.body), *(handler(h) for h in node.handlers),
                                  block(node.orelse), block(node.finalbody)])
         if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -197,7 +198,9 @@ def parse(text):
                 name = qualify(scope, node.name)
                 if isinstance(node, functions):
                     pending = node
-                    save(procedures, node, **span(node), name=name, role=role, params=parameters(node), body=block(node.body))
+                    save(procedures, node, **span(node), name=name, role=role, params=parameters(node), body=block(node.body),
+                         positional=[arg.arg for arg in [*node.args.posonlyargs, *node.args.args]],
+                         keywords=[arg.arg for arg in [*node.args.args, *node.args.kwonlyargs]])
                     pending = None
                     parameter_defaults(node, name)
                 elif node.bases or node.keywords:
@@ -210,6 +213,7 @@ def parse(text):
                             not isinstance(child, ast.Pass) and not (
                                 isinstance(child, ast.Expr) and isinstance(child.value, ast.Constant))):
                         save(gaps, child, **span(child), why="类体初始化待核", affects=name)
+                        declaration(child, name)
                     discover(child, name, isinstance(node, ast.ClassDef))
                 return
             discover(node.body, name)
@@ -221,12 +225,35 @@ def parse(text):
         args = node.args
         return [arg.arg for arg in [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg] if arg]
 
+    declarations = []
+
+    def declaration(node, owner):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+        elif isinstance(node, ast.AnnAssign):
+            target = node.target
+        else:
+            return
+        if not isinstance(target, ast.Name) or node.value is None or node.end_lineno - node.lineno > 12:
+            return
+        values = [node.value]
+        if isinstance(node.value, ast.Call):
+            values.extend(node.value.args)
+            values.extend(arg.value for arg in node.value.keywords)
+        mentions = []
+        for value in values[:12]:
+            name = value.value if isinstance(value, ast.Constant) else value.id if isinstance(value, ast.Name) else None
+            if isinstance(name, str) and len(name) <= 96 and all(part.isidentifier() for part in name.split(".")):
+                mentions.append(name)
+        save(declarations, node, **span(node), owner=owner, name=target.id, mentions=mentions)
+
     tree = ast.parse(text)
     try:
         for node in tree.body:
             if not isinstance(node, (ast.ClassDef, *functions, ast.Import, ast.ImportFrom)) and not (
                     isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
                 save(gaps, node, **span(node), why="顶层语句未解析")
+                declaration(node, "")
             discover(node)
     except (AnalysisLimit, RecursionError) as limit:
         failed = limit.node if isinstance(limit, AnalysisLimit) else pending or node
@@ -234,7 +261,7 @@ def parse(text):
         at = span(failed)
         at["end"] = tree.body[-1].end_lineno
         gaps.append(dict(**at, why=why + "，剩余原文待查"))
-    return dict(procedures=procedures, gaps=gaps)
+    return dict(procedures=procedures, gaps=gaps, declarations=declarations)
 
 
 def encode_file(text):

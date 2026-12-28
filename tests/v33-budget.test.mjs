@@ -222,11 +222,11 @@ async function pagingSdk() {
     // tested independently of whether feedback alone makes a cursor resumable.
     writeFileSync(join(fixture.publicRoot, 'zz-directory.md'), '# 交付台目录\n核对值班区和凭单。\n');
     const { assemble } = await kit('api/workspace');
-    pagingFixture = { fixture, assemble };
+    pagingFixture = { fixture, assemble, kit };
   }
   let available = [];
   const requests = [];
-  const { fixture, assemble } = pagingFixture;
+  const { fixture, assemble, kit } = pagingFixture;
   const sdk = assemble(fixture.w, { version: 'budget-paging-test', useFeedback: {
     version: 'authorized-local-feedback',
     read({ refs, cursor, pageSize }) {
@@ -243,7 +243,7 @@ async function pagingSdk() {
     format: 1, knowledge: { id: 'shared', root: fixture.k, ref: 'refs/heads/main' },
     sources: [{ id: 'office', kind: 'directory', root: fixture.publicRoot }],
   });
-  return { run, requests, setFeedback(rows) { available = rows; } };
+  return { run, requests, kit, setFeedback(rows) { available = rows; } };
 }
 
 function authorBatch(run, task, body) {
@@ -349,4 +349,101 @@ test('an actual reading is observed equally on the first and seventeenth feedbac
     observed.push(actual.map(row => ({ refs: row.refs, observation: row.observation, projection: row.after.projection })));
   }
   assert.deepEqual(observed[0], observed[1]);
+});
+
+test('adding a question before the last authorized feedback page preserves a resumable traversal', async () => {
+  const { run, setFeedback, requests } = await pagingSdk();
+  const { task, next, useCheck } = run(['build', '--source', 'office', '--goal-file', '-'], prompt);
+  const original = question('first-feedback-question', prompt, { '值班区': zones[0] });
+  const ordinary = run(['try-read', task, '--request-file', '-'], ask('original-feedback-question', [original]));
+  assert.equal(hits(ordinary.results[0]).length, 1);
+  const fillers = Array.from({ length: 47 }, (_, i) => ({
+    id: 'registered-use-' + (i + 1), item: next.item, coverage: 'complete',
+  }));
+  setFeedback([...fillers, { id: 'last-registered-use', item: next.item, receipt: 'receipt-from-the-last-page',
+    version: ordinary.revision, question: original, input: original.inputs, point: { controls: control, use, event, stage },
+    location: '交付回执返回槽', coverage: 'complete', projection: { slot: 'returns', state: 'present', value: '已留单' } }]);
+  const first = authorBatch(run, task, { at: useCheck.at, requestId: 'first-feedback-page', questions: [original] });
+  const second = authorBatch(run, task, { at: first.at, requestId: 'second-feedback-page', cursor: first.nextCursor });
+  assert.ok(second.nextCursor);
+  const added = authorBatch(run, task, { at: second.at, requestId: 'add-question-before-last-page',
+    questions: [question('another-author-question', '异常时怎样保留交付记录？')] });
+  const from = requests.length;
+  const completed = continueBatches(run, task, added, 'continue-new-question');
+  assert.equal(completed.counts.remaining, 0);
+  assert.ok(requests.slice(from).some(row => row.cursor === '32'));
+  assert.ok(reviewItems(run, task).some(row => row.basis === 'actual' && row.refs.includes('receipt-from-the-last-page')));
+});
+
+test('changed pending feedback can restart without reusing its old explicit cursor', async () => {
+  const { run, setFeedback, kit } = await pagingSdk();
+  const { storedEvidence } = await kit('knowledge/merge');
+  const start = run(['build', '--source', 'office', '--goal-file', '-'], prompt);
+  const { task, next: { item } } = start;
+  const check = ['try-read', task, '--check'];
+  const feedback = Array.from({ length: 10 }, (_, i) => {
+    const lines = (i + 1) + '-' + (i + 1);
+    const result = run(['read', task, '--item', item, '--source', 'office', '--path', 'office.txt', '--lines', lines]);
+    return { id: 'bound-' + (i + 1), item, question: question('origin-' + (i + 1), prompt),
+      origin: { sourceRef: result.evidence, position: result.current.at,
+        evidence: storedEvidence({ id: result.evidence, ...result.verified }).id, memberRef: 'rule.delivery-page/recorded',
+        point: { controls: control, use, event, stage }, role: 'positive', fields: { '值班区': '值班区' }, eventAt: '2026-06-01' } };
+  });
+  const fillers = Array.from({ length: 16 }, (_, i) => ({
+    id: 'first-page-use-' + (i + 1), item, coverage: 'complete',
+  }));
+  setFeedback([...fillers, ...feedback]);
+  const firstPage = run(check).useCheck;
+  const first = authorBatch(run, task, { at: firstPage.at, cursor: firstPage.nextCursor, requestId: 'enter-pending-page' });
+  assert.ok(first.nextCursor);
+  assert.ok(!reviewItems(run, task).some(row => row.after?.feedbackId === 'bound-9'));
+  const changed = feedback[8];
+  const refreshed = [...fillers, ...feedback.slice(0, 8), { ...changed, origin: { ...changed.origin, eventAt: '2026-07-01' } }];
+  setFeedback([...refreshed, feedback[9]]);
+  assert.throws(() => run([...check, '--request-file', '-'], {
+    at: first.at, cursor: first.nextCursor, requestId: 'old-feedback-cursor',
+  }), { result: 'stale_input' });
+  setFeedback(refreshed);
+  const fresh = run(check).useCheck;
+  assert.notEqual(fresh.at, first.at);
+  const completed = continueBatches(run, task, fresh, 'continue-current-feedback');
+  assert.equal(completed.counts.remaining, 0);
+  const items = reviewItems(run, task);
+  assert.ok(items.some(row => row.after?.feedbackId === 'bound-9' && row.after.eventAt === '2026-07-01'));
+  assert.ok(items.some(row => row.id === 'feedback-scope' && row.refs.length === 0));
+  assert.ok(!JSON.stringify(items).includes('bound-10'));
+  assert.deepEqual(run(check).useCheck, completed);
+});
+
+test('later-page feedback changes reopen a running or completed check with the same first page', async () => {
+  const { run, setFeedback, requests } = await pagingSdk();
+  const rows = Array.from({ length: 48 }, (_, i) => ({ id: 'tracked-use-' + (i + 1), coverage: 'complete' }));
+  setFeedback(rows);
+  const { task, useCheck: first } = run(['build', '--source', 'office', '--goal-file', '-'], prompt);
+  const check = ['try-read', task, '--check'];
+  assert.ok(first.nextCursor);
+  const second = run(check).useCheck;
+  assert.equal(second.at, first.at);
+  assert.ok(second.nextCursor);
+  const from = requests.length;
+  rows[19] = { ...rows[19], location: '更正后的使用位置' };
+  const changed = run(check).useCheck;
+  assert.notEqual(changed.at, second.at);
+  assert.throws(() => run([...check, '--request-file', '-'], {
+    at: second.at, cursor: second.nextCursor, requestId: 'expired-page-two',
+  }), { result: 'stale_input' });
+  const completed = continueBatches(run, task, changed, 'refresh-later-page');
+  assert.equal(completed.counts.remaining, 0);
+  assert.deepEqual(run(check).useCheck, completed);
+  assert.ok(requests.slice(from).some(row => row.cursor === '32'));
+
+  setFeedback(rows.filter(row => row.id !== 'tracked-use-20'));
+  const removed = run(check).useCheck;
+  assert.notEqual(removed.at, completed.at);
+  const terminal = continueBatches(run, task, removed, 'finish-after-withdrawal');
+  assert.equal(terminal.counts.remaining, 0);
+  assert.deepEqual(run(check).useCheck, terminal);
+  const items = reviewItems(run, task);
+  assert.ok(items.some(row => row.id === 'feedback-scope' && row.refs.length === 0));
+  assert.ok(!JSON.stringify(items).includes('tracked-use-20'));
 });

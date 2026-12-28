@@ -3,15 +3,20 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
 import { packageWorkspace } from '../scripts/package-workspace.mjs';
 import { fieldRoute, gateG1, gateG2, policyP1, policyP2, receiver } from './fixtures/p5w-field-versions.mjs';
 
-const base = mkdtempSync(join(tmpdir(), 'kb-p5w-'));
-after(() => rmSync(base, { recursive: true, force: true }));
+const temp = resolve(tmpdir());
+const base = mkdtempSync(join(temp, 'kb-p5w-'));
+after(() => {
+  const local = relative(temp, resolve(base));
+  assert.ok(local.startsWith('kb-p5w-') && !local.includes(sep) && !isAbsolute(local));
+  rmSync(base, { recursive: true, force: true, maxRetries: 3 });
+});
 const archive = packageWorkspace(join(base, '包'));
 const cwd = join(base, '调用 方');
 const hooks = join(base, '空 hooks');
@@ -224,6 +229,15 @@ test('P5W derives cross-source value alternatives, failure paths and early exits
   const observed = call(['read', first.task, '--item', first.next.item, '--evidence', evidence]);
   assert.ok(observed.content.includes('export function') || observed.content.includes('return') ||
     observed.content.includes('if'));
+  const receiverExit = first.inventory.find(row => row.source === '接收' && row.kind === 'exit' && row.returns === 'NEW');
+  const receiverWork = first.items.find(work => work.rows.includes(receiverExit.id));
+  const upstreamRefs = new Set(original.traces.flatMap(trace => trace.visits.filter(visit => visit.step === 0)
+    .flatMap(visit => visit.evidence)));
+  const upstream = first.locations.find(ref => ref.source === '策略' && ref.digest && upstreamRefs.has(ref.id));
+  assert.ok(upstream);
+  const scoped = call(['read', first.task, '--item', receiverWork.item, '--evidence', upstream.id]);
+  assert.equal(scoped.digest, upstream.digest);
+  assert.equal(scoped.version, p1);
   assert.ok(summary(first).checks.exits.listed > 0);
   assert.ok(Array.isArray(summary(first).checks.order));
 
@@ -447,6 +461,88 @@ test('P5W never exposes staged links as a completed scan and rechecks ordinary i
   assert.equal(new Set(complete.items.map(row => row.item)).size, paths.length);
 });
 
+test('P5W a large ready scan gives a usable starting item and keeps the work items pageable', () => {
+  const parent = join(base, '大清点');
+  const notes = join(parent, '原件');
+  mkdirSync(notes, { recursive: true });
+  const paragraph = 'Collection records include the expected date, location, and contact. '.repeat(160);
+  const files = 72;
+  const clauses = 12;
+  for (let file = 0; file < files; file++) {
+    const body = Array.from({ length: clauses }, (_, index) => `Record ${file}-${index}. ${paragraph}`).join('\n\n');
+    writeFileSync(join(notes, `record-${String(file).padStart(2, '0')}.md`), '# Collection instructions\n\n' + body + '\n');
+  }
+  const { call } = workspace(parent, '工作区', [{ id: 'data', kind: 'directory', root: '../原件' }]);
+  const start = call(['build', '--source', 'data', '--goal-file', '-'], 'Check the collection instructions');
+  assert.equal(start.result, 'waiting_for_analysis');
+  assert.equal(start.progress.phase, 'ready');
+  assert.equal(start.progress.scanned, files);
+  assert.equal(start.itemCount, files * clauses);
+  assert.equal(start.limited, true);
+  assert.ok(start.useCheck);
+
+  const status = call(['status', start.task]);
+  assert.equal(call(['status']).tasks.find(task => task.task === start.task).nextReview, status.nextReview);
+  const resumed = call(['resume', start.task]);
+  for (const answer of [status, resumed]) {
+    assert.equal(answer.progress.revision, start.progress.revision);
+    assert.equal(answer.itemCount, start.itemCount);
+    assert.equal(answer.next.item, start.next.item);
+  }
+
+  const page = ['review', start.task, '--section', '/items', '--page-size', '2'];
+  const first = call(page).review;
+  assert.deepEqual(first.records.map(row => row.key), ['0', '1']);
+  assert.equal(first.records[0].value.item, start.next.item);
+  const second = call([...page, '--cursor', first.nextCursor]).review;
+  assert.deepEqual(second.records.map(row => row.key), ['2', '3']);
+  assert.ok(second.records.every(row => !first.records.some(previous => previous.value.item === row.value.item)));
+
+  const proof = start.locations.find(row => row.digest);
+  const read = ['read', start.task, '--item', start.next.item, '--evidence', proof.id];
+  const observed = call(read);
+  assert.equal(observed.evidence, proof.id);
+  assert.equal(observed.version, proof.version);
+  assert.equal(observed.digest, proof.digest);
+  assert.ok(observed.content.includes('Collection'));
+  writeFileSync(join(notes, proof.path), '# Changed collection instructions\n');
+  assert.equal(call(['status', start.task]).next, null);
+  assert.equal(call(read, undefined, 4).result, 'stale_input');
+});
+
+test('P5W scoped read hints can compare sibling outcomes inside the actual excerpt', () => {
+  const parent = join(base, '同一原文的两个结果');
+  const notes = join(parent, '原件');
+  mkdirSync(notes, { recursive: true });
+  writeFileSync(join(notes, 'route.mjs'), [
+    'export function route(record) {',
+    '  if (record.selfService) {',
+    '    record.destination = "locker";',
+    '    return "accepted";',
+    '  }',
+    '  record.destination = "desk";',
+    '  return "accepted";',
+    '}',
+  ].join('\n'));
+  const { root, call } = workspace(parent, '工作区', [{ id: 'data', kind: 'directory', root: '../原件' }]);
+  const build = call(['build', '--source', 'data', '--goal-file', '-'], 'Check the collection route');
+  const [left, right] = build.inventory.filter(row => row.kind === 'exit');
+  const item = build.items.find(work => work.rows.includes(left.id)).item;
+  const read = ['read', build.task, '--item', item, '--source', 'data', '--path', 'route.mjs'];
+  assert.equal(call([...read, '--lines', '1-5']).current.exits.total, 1);
+
+  const hook = new URL('./fixtures/p5w-read-counter.mjs', import.meta.url).href;
+  const run = spawnSync(process.execPath, ['--import', hook, join(root, 'kit/cli/kb.mjs'), root, ...read, '--json'],
+    { cwd, encoding: 'utf8', timeout: 60_000 });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const response = JSON.parse(run.stdout);
+  assert.equal(response.current.exits.total, 2);
+  assert.ok(!response.next.evidence.includes(right.evidence[0]));
+  assert.match(run.stderr, /P5W_READS \{"chunks":1,"writes":0\}/);
+  assert.equal(call([...read, '--independent']).current, undefined);
+});
+
 
 test('P5W concurrent appends keep independent checkpoints for the same predecessor', async t => {
   const parent = join(base, '同前驱并发');
@@ -456,8 +552,23 @@ test('P5W concurrent appends keep independent checkpoints for the same predecess
   const { root, call } = workspace(parent, '并发 工作区', [{ id: '资料', kind: 'directory', root: '../共同资料' }]);
   const first = call(['build', '--source', '资料', '--goal-file', '-'], '查验当前前提');
   writeFileSync(join(notes, members[0]), '# 原规则的变更\n\n条款 0　改为由实际负责人核查。\n');
+  const lockTrace = join(parent, 'predecessor-read.mjs');
+  writeFileSync(lockTrace, [
+    "import { DatabaseSync } from 'node:sqlite';",
+    "const reads = new Set();",
+    "const prepare = DatabaseSync.prototype.prepare;",
+    "DatabaseSync.prototype.prepare = function (sql) {",
+    "  if (sql.includes(\"json_remove(data, '$.scan', '$.incremental')\")) reads.add(this);",
+    "  if (sql.includes(\"json_array_length(data, '$.entry.questions')\")) {",
+    "    process.stderr.write('P5W_PREDECESSOR_READ ' + JSON.stringify({ open: reads.size }) + '\\n');",
+    "  }",
+    "  return prepare.call(this, sql);",
+    "};",
+    "const close = DatabaseSync.prototype.close;",
+    "DatabaseSync.prototype.close = function () { reads.delete(this); return close.call(this); };",
+  ].join('\n'));
   async function concurrent() {
-    const proc = spawn(process.execPath, [join(root, 'kit/cli/kb.mjs'), root,
+    const proc = spawn(process.execPath, ['--import', pathToFileURL(lockTrace).href, join(root, 'kit/cli/kb.mjs'), root,
       'build', '--previous', first.task, '--source', '资料', '--goal-file', '-', '--json'], { cwd, windowsHide: true });
     let out = '';
     let errors = '';
@@ -465,10 +576,19 @@ test('P5W concurrent appends keep independent checkpoints for the same predecess
     proc.stderr.setEncoding('utf8').on('data', data => { errors += data; });
     const status = once(proc, 'close');
     proc.stdin.end('查验当前前提');
-    assert.equal((await status)[0], 0, out + errors);
-    return JSON.parse(out);
+    const [exit] = await status;
+    return { exit, out, errors };
   }
-  const [left, right] = await Promise.all([concurrent(), concurrent()]);
+  const settled = await Promise.allSettled([concurrent(), concurrent()]);
+  const [left, right] = settled.map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    const { exit, out, errors } = result.value;
+    assert.equal(exit, 0, out + errors);
+    const trace = errors.split(/\r?\n/).filter(line => line.startsWith('P5W_PREDECESSOR_READ '));
+    assert.ok(trace.length > 0, errors);
+    assert.ok(trace.every(line => line === 'P5W_PREDECESSOR_READ {"open":0}'), errors);
+    return JSON.parse(out);
+  });
   assert.notEqual(left.task, right.task);
   for (const current of [left, right]) {
     assert.equal(current.result, 'waiting_for_analysis');

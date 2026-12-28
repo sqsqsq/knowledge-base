@@ -6,7 +6,7 @@ import { release } from './release.mjs';
 
 export function checkAccessKit(kit) {
   const production = [
-    /^(?:api|ports)\/(?:workspace|conventions\.|convention-)|^api\/index(?:-build)?\./,
+    /^(?:api|ports)\/(?:workspace|conventions\.|convention-)|^api\/(?:handoff-workspace|index(?:-build)?)\./,
     /(?:^|\/)(?:use-check|try-read)(?:[./-]|$)|^adapters\/providers\/candidate\./,
     /^publication\//,
     /^(?:api|ports|knowledge)\/convention-collaboration[/.]/,

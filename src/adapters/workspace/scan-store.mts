@@ -5,13 +5,16 @@ import { Problem } from '../../shared/values.mjs';
 import type { Observation, SourceVersion, Task } from '../../investigation/item.mjs';
 import type { Scan, Work } from '../../knowledge/inventory.mjs';
 import { matchesLocalUse, matchesUse } from '../../knowledge/reconstruction/source-survey.mjs';
-import type { Member, SourceReceipt } from '../../ports/source.mjs';
-import type { Checkpoint, ScanPlan, Chunk, Links, ReviewField, ReviewRows } from '../../app/production/io.mjs';
+import { relativePath, type Member, type SourceReceipt } from '../../ports/source.mjs';
+import type { Checkpoint, ScanPlan, Chunk, Links, ReviewField, ReviewRows, ScanParts, ScopedRead } from '../../app/production/io.mjs';
 export type { Checkpoint, ScanPlan, Chunk, Links } from '../../app/production/io.mjs';
 import { memberPath, sourceSnapshot } from '../sources/material.mjs';
 import { retired } from './registration.mjs';
 
-export const scanTables = ['scan_plans', 'scan_members', 'scan_chunks', 'scan_links', 'scan_work', 'scan_refs', 'scan_link_refs', 'scan_source_pages'];
+export const scanTables = ['scan_plans', 'scan_members', 'scan_chunks', 'scan_links', 'scan_work', 'scan_refs', 'scan_link_refs',
+  'scan_source_pages', 'scan_comparison_work'];
+const comparisonSchema = 'CREATE TABLE IF NOT EXISTS scan_comparison_work (task TEXT NOT NULL REFERENCES scan_plans(task), ' +
+  'ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, ordinal))';
 const schema = [
   'CREATE TABLE IF NOT EXISTS scan_plans (task TEXT PRIMARY KEY REFERENCES tasks(id), phase TEXT NOT NULL, ' +
     'source INTEGER NOT NULL, cursor INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)',
@@ -29,6 +32,7 @@ const schema = [
     'source INTEGER NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY(task, ref, source, ordinal))',
   'CREATE TABLE IF NOT EXISTS scan_link_refs (task TEXT NOT NULL REFERENCES scan_plans(task), ref TEXT NOT NULL, ' +
     'ordinal INTEGER NOT NULL, PRIMARY KEY(task, ref, ordinal))',
+  comparisonSchema,
 ].join(';\n');
 
 export function startScan(db: DatabaseSync, task: Task, plan: ScanPlan) {
@@ -42,12 +46,26 @@ export function scanCheckpoint(db: DatabaseSync, id: string) {
     (Checkpoint & { data: string; revision: number }) | undefined;
 }
 
+function progress(db: DatabaseSync, id: string, state: NonNullable<ReturnType<typeof scanCheckpoint>>) {
+  const chunks = db.prepare('SELECT coalesce(sum(members), 0) AS scanned, count(*) AS batches FROM scan_chunks WHERE task=?')
+    .get(id)!;
+  return { phase: state.phase, source: state.source, cursor: state.cursor, revision: state.revision,
+    listed: Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n),
+    scanned: Number(chunks.scanned), batches: Number(chunks.batches) };
+}
+
 function find(db: DatabaseSync, workspace: string, id: string) {
   const raw = db.prepare('SELECT workspace, data FROM tasks WHERE id=?').get(id);
   if (!raw || raw.workspace !== workspace) throw new Problem('out_of_scope', '任务不在当前工作区');
   const task: Task = JSON.parse(raw.data as string);
   if (task.workspace !== workspace || task.task !== id) throw new Problem('out_of_scope', '任务身份不一致');
   return task;
+}
+
+function viewRevision(db: DatabaseSync, id: string, revision: number) {
+  return [revision,
+    db.prepare('SELECT item,id FROM observations WHERE task=? ORDER BY item,id').all(id),
+    db.prepare('SELECT item,key,revision FROM submissions WHERE task=? ORDER BY item,key').all(id)];
 }
 
 
@@ -79,7 +97,16 @@ function addMember(source: SourceVersion, member: Member) {
   }
 }
 
-function scopedScan(db: DatabaseSync, task: Task, work: Work, observations: Observation[]) {
+function fileScan(chunk: Chunk, requested: { source?: string; path?: string }) {
+  const sameFile = (value: { source?: string; path?: string }) =>
+    value.source === requested.source && value.path === requested.path;
+  const range = chunk.ranges.find(sameFile);
+  if (!range) return;
+  return { ranges: [range], items: [], locations: chunk.locations.filter(sameFile),
+    inventory: chunk.inventory.filter(sameFile), facts: chunk.facts.filter(sameFile) };
+}
+
+function scopedScan(db: DatabaseSync, task: Task, work: Work, observations: Observation[], read?: ScopedRead) {
   const evidence = new Set(work.evidence);
   const rows = new Set(work.rows);
   const refs = JSON.stringify([...evidence, ...rows]);
@@ -89,8 +116,13 @@ function scopedScan(db: DatabaseSync, task: Task, work: Work, observations: Obse
     'JOIN scan_chunks AS c ON c.task=r.task AND c.source=r.source AND c.ordinal=r.ordinal ' +
     'WHERE r.task=? AND r.ref IN (SELECT value FROM json_each(?)) ORDER BY c.source,c.ordinal';
   const chunks = db.prepare(sql);
+  const manual = read?.evidence ? observations.find(ref => ref.id === read.evidence) : undefined;
   for (const row of chunks.iterate(task.task, refs)) {
     const chunk: Chunk = JSON.parse(row.data as string);
+    if (read && !read.scan) {
+      const requested = read.evidence ? manual ?? chunk.locations.find(ref => ref.id === read.evidence) : read;
+      if (requested) read.scan = fileScan(chunk, requested);
+    }
     scan.inventory.push(...chunk.inventory.filter(value => rows.has(value.id) || value.kind === 'gap' && inScope(value)));
     scan.locations.push(...chunk.locations.filter(value => evidence.has(value.id)));
     const local = chunk.localObservations?.filter(inScope);
@@ -98,6 +130,7 @@ function scopedScan(db: DatabaseSync, task: Task, work: Work, observations: Obse
     scan.facts.push(...chunk.facts.filter(inScope));
     scan.ranges.push(...chunk.ranges);
   }
+  if (read) read.scan ??= null;
   const visible = new Set([...scan.locations, ...scan.inventory].map(value => value.source + '/' + value.path));
   if (work.investigation) visible.add(work.investigation.source + '/' + work.investigation.path);
   scan.ranges = scan.ranges.filter(value => visible.has(value.source + '/' + value.path));
@@ -169,8 +202,8 @@ function collected(db: DatabaseSync, id: string) {
   return { scan, reused };
 }
 
-export function hydrateScan(db: DatabaseSync, task: Task, work?: Work, observations: Observation[] = []) {
-  if (work) return scopedScan(db, task, work, observations);
+export function hydrateScan(db: DatabaseSync, task: Task, work?: Work, observations: Observation[] = [], read?: ScopedRead) {
+  if (work) return scopedScan(db, task, work, observations, read);
   const { scan } = collected(db, task.task);
   const members = new Map(scan.inventory.map(row => [row.id, row]));
   for (const row of db.prepare('SELECT data FROM scan_links WHERE task=? ORDER BY ordinal').iterate(task.task)) {
@@ -245,12 +278,17 @@ export function openScan(root: string, workspace: string, id: string) {
     progress() {
       return use(false, db => {
         find(db, workspace, id);
-        const state = scanCheckpoint(db, id)!;
-        return { phase: state.phase, source: state.source, cursor: state.cursor, revision: state.revision,
-          listed: Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n),
-          scanned: Number(db.prepare('SELECT coalesce(sum(members), 0) AS n FROM scan_chunks WHERE task=?').get(id)!.n),
-          batches: Number(db.prepare('SELECT count(*) AS n FROM scan_chunks WHERE task=?').get(id)!.n),
-        };
+        return progress(db, id, scanCheckpoint(db, id)!);
+      });
+    },
+    readySummary() {
+      return use(false, db => {
+        const state = scanCheckpoint(db, id);
+        if (state?.phase !== 'ready') return;
+        const task = find(db, workspace, id);
+        const item = db.prepare('SELECT item FROM scan_work WHERE task=? ORDER BY ordinal LIMIT 1').get(id)?.item as string | undefined;
+        const itemCount = Number(db.prepare('SELECT count(*) AS n FROM scan_work WHERE task=?').get(id)!.n);
+        return { task, progress: progress(db, id, state), item, itemCount };
       });
     },
     manifest(source: number, fixed: SourceVersion) {
@@ -283,9 +321,90 @@ export function openScan(root: string, workspace: string, id: string) {
       use(false, db => {
         const task = find(db, workspace, id);
         const ordinal = task.sources.findIndex(row => row.id === source.id);
+        const member = memberPath(source, path);
+        if (Object.hasOwn(source.files ?? {}, member)) return;
         const row = db.prepare('SELECT data FROM scan_members WHERE task=? AND source=? AND path=?')
-          .get(id, ordinal, memberPath(source, path));
+          .get(id, ordinal, member);
         if (row) addMember(source, JSON.parse(row.data as string));
+      });
+    },
+    member(source: string, path: string) {
+      return use(false, db => {
+        if (scanCheckpoint(db, id)?.phase !== 'ready') return undefined;
+        const task = find(db, workspace, id);
+        const ordinal = task.sources.findIndex(row => row.id === source);
+        const fixed = task.sources[ordinal];
+        if (!fixed || relativePath(path) !== path || fixed.selection && !fixed.selection.paths.includes(path)) return undefined;
+        const row = db.prepare('SELECT data FROM scan_members WHERE task=? AND source=? AND path=?').get(id, ordinal, path);
+        return row ? JSON.parse(row.data as string) as Member : undefined;
+      });
+    },
+    memberScan(source: number, paths: string[]) {
+      return use(false, db => {
+        if (!db.prepare('SELECT 1 FROM tasks WHERE id=? AND workspace=?').get(id, workspace)) {
+          throw new Problem('out_of_scope', '任务不在当前工作区');
+        }
+        const requested = new Set(paths);
+        const scan: Scan = { inventory: [], facts: [], locations: [], ranges: [], items: [] };
+        const rows = db.prepare(`SELECT c.data FROM scan_chunks c WHERE c.task=? AND c.source=? AND c.ordinal IN (
+          SELECT (SELECT max(p.ordinal) FROM scan_chunks p WHERE p.task=m.task AND p.source=m.source AND p.ordinal<m.ordinal)
+          FROM scan_members m WHERE m.task=? AND m.source=? AND m.path IN (SELECT value FROM json_each(?))
+        ) ORDER BY c.ordinal`).iterate(id, source, id, source, JSON.stringify(paths));
+        for (const row of rows) {
+          const chunk = JSON.parse(row.data as string) as Chunk;
+          for (const range of chunk.ranges) if (requested.has(range.path)) scan.ranges.push(range);
+          for (const entry of chunk.inventory) if (entry.path && requested.has(entry.path)) scan.inventory.push(entry);
+          for (const fact of chunk.facts) if (requested.has(fact.path)) scan.facts.push(fact);
+          for (const position of chunk.locations) if (requested.has(position.path)) scan.locations.push(position);
+        }
+        return scan;
+      });
+    },
+    project<T>(read: (parts: ScanParts) => T) {
+      return use(false, db => {
+        find(db, workspace, id);
+        function* rows<T>(table: 'scan_chunks' | 'scan_links' | 'scan_work', order: string) {
+          for (const row of db.prepare(`SELECT data FROM ${table} WHERE task=? ORDER BY ${order}`).iterate(id)) {
+            yield JSON.parse(row.data as string) as T;
+          }
+        }
+        return read({ chunks: rows<Chunk>('scan_chunks', 'source, ordinal'), links: rows<Omit<Links, 'items'>>('scan_links', 'ordinal'),
+          work: rows<Work>('scan_work', 'ordinal') });
+      });
+    },
+    comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T) {
+      return use(false, db => {
+        const state = scanCheckpoint(db, id);
+        if (state?.phase !== 'ready') return undefined;
+        const task = find(db, workspace, id);
+        if (!task.incremental || task.incremental.work !== undefined) return undefined;
+        const count = Number(db.prepare('SELECT count(*) AS n FROM scan_comparison_work WHERE task=?').get(id)!.n);
+        return read(task, viewRevision(db, id, state.revision), count, ({ chunk }, visit) => {
+          const entries = db.prepare('SELECT ordinal,data FROM scan_comparison_work WHERE task=? AND ordinal>=? ORDER BY ordinal');
+          for (const row of entries.iterate(id, chunk)) {
+            if (!visit(JSON.parse(row.data as string), { source: 0, chunk: Number(row.ordinal), offset: 0 })) return;
+          }
+        });
+      });
+    },
+    readContext(at: Observation) {
+      return use(false, db => {
+        if (scanCheckpoint(db, id)?.phase !== 'ready') return;
+        const task = find(db, workspace, id);
+        const index = task.sources.findIndex(source => source.id === at.source);
+        const source = task.sources[index];
+        if (!source) return;
+        const row = db.prepare('SELECT ordinal,data FROM scan_members WHERE task=? AND source=? AND path=?')
+          .get(id, index, at.path);
+        if (!row) return;
+        const member = JSON.parse(row.data as string) as Member;
+        if ((source.managed?.revision ?? source.commit ?? member.key) !== at.version) return;
+        // Members are numbered from one. A chunk starts at the preceding zero-based cursor.
+        const ordinal = Number(row.ordinal);
+        const chunk = db.prepare('SELECT ordinal,members,data FROM scan_chunks WHERE task=? AND source=? AND ordinal<? ' +
+          'ORDER BY ordinal DESC LIMIT 1').get(id, index, ordinal);
+        if (!chunk || ordinal > Number(chunk.ordinal) + Number(chunk.members)) return;
+        return fileScan(JSON.parse(chunk.data as string) as Chunk, at);
       });
     },
     surveyInput(uses?: string) {
@@ -323,10 +442,18 @@ export function openScan(root: string, workspace: string, id: string) {
         const state = scanCheckpoint(db, id);
         if (state?.phase !== 'ready') return undefined;
         const task = find(db, workspace, id);
-        const revision = [state.revision,
-          db.prepare('SELECT item,id FROM observations WHERE task=? ORDER BY item,id').all(id),
-          db.prepare('SELECT item,key,revision FROM submissions WHERE task=? ORDER BY item,key').all(id)];
+        const revision = viewRevision(db, id, state.revision);
         return read(task, revision, (start, visit) => {
+          if (field === 'items') {
+            const statement = db.prepare(`SELECT w.ordinal, w.data, coalesce((SELECT max(s.revision) FROM submissions s
+              WHERE s.task=w.task AND s.item=w.item), 0) AS revision FROM scan_work w
+              WHERE w.task=? AND w.ordinal>=? ORDER BY w.ordinal`);
+            for (const item of statement.iterate(id, start.chunk)) {
+              const value = { ...JSON.parse(item.data as string) as Work, revision: Number(item.revision) };
+              if (!visit(value, { source: 0, chunk: Number(item.ordinal), offset: 0 })) return;
+            }
+            return;
+          }
           const statement = db.prepare('SELECT source, ordinal, data FROM scan_chunks WHERE task=? AND ' +
             '(source,ordinal)>=(?,?) ORDER BY source,ordinal');
           for (const chunk of statement.iterate(id, start.source, start.chunk)) {
@@ -365,11 +492,17 @@ export function openScan(root: string, workspace: string, id: string) {
       return next;
     },
     finish(state: Checkpoint, task: Task) {
-      const { scan: _, sources, ...metadata } = task;
+      const { scan: _, sources, incremental, ...metadata } = task;
       step(state, { ...state, phase: 'ready' }, (db, original) => {
         const headers = sources.map(({ files, skipped, limits, members, ...base }, index) =>
           ({ ...base, snapshot: sourceSnapshot({ ...base, files }), limits: original.sources[index]?.limits ?? [] }));
-        const data = JSON.stringify({ ...metadata, sources: headers });
+        const { work, ...comparison } = incremental ?? {};
+        if (work) {
+          db.exec(comparisonSchema);
+          const insert = db.prepare('INSERT INTO scan_comparison_work VALUES (?,?,?)');
+          for (const [ordinal, row] of work.entries()) insert.run(id, ordinal, JSON.stringify(row));
+        }
+        const data = JSON.stringify({ ...metadata, incremental: incremental && comparison, sources: headers });
         db.prepare('UPDATE tasks SET data=? WHERE id=? AND workspace=?').run(data, id, workspace);
       });
     },

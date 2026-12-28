@@ -1,5 +1,13 @@
 # 编写和订正
 
+按实际用途写下会改变结果的条件、例外、取值来源和后果，带能回读的依据。能准确表达的规则可以直接提交。若原式或适用前提暂时无法编译，可以按现有身份和证据写有范围的说明，并保留未接纳的意图及缺口。写后看回执和实际可见内容。
+
+预演或应用优先用 `write <任务> --request-file - --summary --json`。即使只有一个来源，原件或候选密集时也先取摘要。看有限的 `items`、`itemCounts`、`gapCount` 和本次附带的 `useCheck`。应用回执可用 `write <任务> --recover <请求号> --summary --json` 查回。确需前后正文、处置原因或待核项时再查[回执明细](#摘要与回执明细)。
+
+同一判断影响多个动作时，可按作用对象写明条件不满足时的各自后果。原式与实际去向已能说明时，可以直接写入。[清点与交叉核对](guide.md#清点与交叉核对)
+
+维护已有知识时，若当前安装支持用正式读口的精确引用定位目标，可在本次 `write` 预演中使用它。引用失效或有歧义时，用当前评审返回的可写引用再核所指成员。写入的依据仍取本次有效 `read` 证据或当前评审可用的依据引用。
+
 ## 从原件到第一条规则
 
 在已登记的来源 `desk` 中用一份练习材料 `loan.md`。沿工作区使用说明登记独立来源和空 K。需要在 K 建立新对象时，由工作区管理者安装适用的身份登记策略。
@@ -21,7 +29,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 .\kb.cmd review <任务> --summary --json
 ```
 
-用 `build` 返回的任务号和 `resume` 中的工作项运行两次 `read`，保存各自的 `evidence`。读取后再取 `review.writeRevision`。将下面的 `<任务>`、`<修订>`、`<依据1>` 和 `<依据2>` 换成实际值。组 `loan` 一起核对和保存，`@id` 指同组前面的意图。首轮用 `preview`，确认后用 `apply`。
+用 `build` 返回的任务号和 `resume` 中的工作项运行两次 `read`，保存各自的 `evidence`。读取后再取 `review.writeRevision`。将下面的 `<任务>`、`<修订>`、`<依据1>` 和 `<依据2>` 换成实际值。组 `loan` 一起核对和保存，`@id` 指同组前面的意图。首轮用 `preview`，确认后用 `apply`。此小样保留完整回包，便于直接查看后文的 `items` 与 `gaps`。
 
 ```powershell
 @'
@@ -144,7 +152,7 @@ group: bind-uses
 target: <签领档案的局部对象短号>
 anchor: 记录工具借出和归还
 basis: <定义原文的实际依据短号>
-'@ | .\kb.cmd write <任务> --request-file - --json
+'@ | .\kb.cmd write <任务> --request-file - --summary --json
 ```
 
 回执列出同组仍需补锚的端点或需核对的既有登记。补齐同组后预览，确认引用保留并用 `apply` 保存。之后仍按原评审与准备过程处理。
@@ -158,9 +166,9 @@ at: 当前编写修订
 mode: preview
 ## fix replace
 target: 所指陈述短号
-text: 自助柜生成电子交付记录。
+text: 订正后有原位依据的陈述
 basis: 原位依据短号
-'@ | .\kb.cmd write 任务号 --request-file - --json
+'@ | .\kb.cmd write 任务号 --request-file - --summary --json
 ```
 
 用 `rename` 与 `name` 改对象显示名。维护已有字段时，用它的精确 `target` 加 `replace`、原位 `basis`，并给出实际订正的 `text`、`value` 或 `unit`。例如旧格式仍有效、新合同适用另一套列时，保留旧字段和旧列值，用 `text` 说明何时沿用，另写新格式的字段和适用条件。字段仍有在用引用时，先按实际情况处理依赖，再用 `withdraw` 和 `reason` 撤回。已批准内容沿正式决定入口办理。
@@ -169,11 +177,11 @@ basis: 原位依据短号
 
 `ambiguous` 时从回执选具体指向，`stale_input` 时重取 `review`，`needs_evidence` 时用 `read` 回原位验证条件或结果。发现相反原件时，可用 `challenge` 带原判断 `target`、相反依据与 `text` 提交待核。`revision` 是回执所涉编写视图，历史候选仍可按工作项修订读回。
 
-多来源任务用 `write <任务> --request-file - --summary --json` 预演或保存。先看逐项原因、`saved`、`continuable` 和 `gapCount`。中断时用同一请求重试，或用 `write <任务> --recover <请求号> --summary --json` 查原回执。换内容时使用新的 `request`。
+### 摘要与回执明细
 
-写入回执附带 `useCheck` 时，按其观察或限制决定是否补查。保存和复核是两个结果，旧 `writeDetails.revision` 仍用于写入明细。预演或草稿的差异只用于选择。作者复核的继续与分页见[试读操作](try-read.md#作者使用复核)。
+摘要里的 `saved` 和 `continuable` 说明保存与接续状态。用 `writeDetails.revision` 作为明细的 `--at`，按 `writeDetails.sections` 选择需读范围。前后变化可看 `/delta`，逐项处置看 `/items`，待核问题看 `/gaps` 或 `/changes/pending`。回执和计数用于定位，正文以实际读到的材料为准。附带 `useCheck` 时，按其观察或限制决定是否补查。[作者复核与接续](try-read.md#作者使用复核)
 
-要看明细时使用摘要的 `writeDetails.revision`。例如 `write <任务> --recover <请求号> --section /gaps --at <明细版> --json`。续页沿用同段和页长，并传 `writeDetails.nextCursor`。预演明细重送同一 `preview` 表单并加分段选项，编写前版变化后重新预演。应用表单只提交一次，之后用恢复入口翻页。省去摘要和分段选项可取原有完整回执。
+应用后用恢复入口读明细，例如 `write <任务> --recover <请求号> --section /gaps --at <明细版> --json`。预演明细重送同一 `preview` 表单，使用同样的分段选项。编写前版变化后重新预演。续页沿用同段和页长，将 `writeDetails.nextCursor` 传给 `--cursor`。应用请求中断时可用原请求号恢复，确需重试时重送同一内容，换内容用新请求号。省去摘要和分段选项可取原有完整回执。
 
 `write <任务> --draft --json` 按需查看当前原件。可用 `--item` 或 `--event` 收窄。草稿列实际变体、分母和未核边界。用 `select` 带选项短号及当时的 `at`，用 `where` 指定确实适用的成员。首轮需要选择具体使用场景。批量全选只有全部对象、条件与效果可核时才能成立。
 

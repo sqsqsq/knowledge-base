@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readSync } from 'node:fs';
 import { bindLauncher } from '../api/workspace.mjs';
+import { handoffInputBytes } from '../app/production/handoff-comparison.mjs';
 import { exitCodes } from '../api/access.mjs';
 import { Problem } from '../shared/values.mjs';
 
@@ -21,7 +22,18 @@ function invoke(launcherRoot: string, args: string[]) {
   let input: string | undefined;
   if (request.file) {
     try {
-      const bytes = readFileSync(request.file === '-' ? 0 : request.file);
+      let bytes: Buffer;
+      if (request.handoff === 'compare') {
+        const limit = Buffer.alloc(handoffInputBytes + 1);
+        let length = 0;
+        while (length < limit.length) {
+          const more = readSync(0, limit, length, limit.length - length, null);
+          if (!more) break;
+          length += more;
+        }
+        if (length > handoffInputBytes) return { result: 'invalid_arguments', gaps: ['交接输入超过一页预算'] };
+        bytes = limit.subarray(0, length);
+      } else bytes = readFileSync(request.file === '-' ? 0 : request.file);
       input = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (error) {
       if (['ask', 'try-read'].includes(request.command) && !request.useCheck && request.requestFile === '-' && error instanceof TypeError) {

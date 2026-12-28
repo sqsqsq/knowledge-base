@@ -2,23 +2,27 @@ import { candidateView } from '../adapters/providers/candidate.mjs';
 import { parsePage, renderRecord } from '../adapters/records/read/codec.mjs';
 import { trialStore } from '../adapters/workspace/try-read-store.mjs';
 import { mergeProductionCandidates } from '../app/production/coverage.mjs';
-import type { History, SourceVersion, Task } from '../app/production/item.mjs';
+import type { History, Observation, SourceVersion, Task } from '../app/production/item.mjs';
 import { verifyUseCheckFrame, verifyUseCheckPredecessor } from '../app/production/tasks.mjs';
-import { candidateContents, candidateEvidence, candidateViewRevision } from '../app/production/try-read-view.mjs';
+import { candidateContents, candidateEvidence, candidateViewRevision, type CandidateContents } from '../app/production/try-read-view.mjs';
+import { deliveryView, previousDeliveryView } from '../app/production/delivery-view.mjs';
+import { acceptedDraftReplacements, precedingDraft, writeDelivery } from '../app/production/delivery-review.mjs';
+import { compareDelivery } from '../app/production/use-check-comparison.mjs';
 import { workspaceContext, type WorkspaceRuntime } from '../app/production/workspace.mjs';
-import { advance } from '../app/production/item.mjs';
-import { evidenceSource, type AcceptedReplacement } from '../knowledge/merge.mjs';
+import { evidenceSource, storedEvidence, type AcceptedReplacement } from '../knowledge/merge.mjs';
 import { excerpt } from '../knowledge/reconstruction/evidence.mjs';
 import type { EvidenceLocation } from '../knowledge/reconstruction/model.mjs';
 import type { Changes, Page } from '../knowledge/records.mjs';
 import type { TrialReaderGrant } from '../ports/try-read.mjs';
-import type { UseCheckBinding, UseCheckCapture, UseCheckPosition, UseCheckStore, UseCheckSubject, UseCheckTarget } from '../ports/use-check.mjs';
+import type { UseCheckBinding, UseCheckCapture, UseCheckItem, UseCheckPosition, UseCheckStore, UseCheckSubject, UseCheckTarget } from '../ports/use-check.mjs';
 import { maxParseBytes, sourceSnapshot } from '../ports/source.mjs';
 import { canonical, canonicalDigest, digest, Problem } from '../shared/values.mjs';
 
 export type AuthorCheckAccess = {
   scope: string; original: boolean; managed?: boolean; actor?: string;
-  predecessor?: { task: string; scope: string; questionAuthority?: string };
+  predecessor?: { task: string; scope: string; questionAuthority?: string; original?: boolean;
+    originalItems?: readonly { item: string; scope: string }[] };
+  originalItems?: readonly { item: string; scope: string }[];
   items?: readonly string[];
   trialScope?: string;
   questionAuthority?: string;
@@ -31,6 +35,12 @@ const emptyChanges = (): Changes => ({ added: [], modified: [], unchanged: [], e
 function questionScope(task: Task, authority?: string) {
   return authority && canonicalDigest([authority, task.sources.map(source =>
     [source.id, source.kind, source.root, source.selection, source.managed?.scope]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
+}
+
+function sameSource(previous: SourceVersion, current: SourceVersion) {
+  return current.id === previous.id && current.root === previous.root && current.kind === previous.kind &&
+    canonical(current.selection) === canonical(previous.selection) &&
+    canonical(current.managed?.scope) === canonical(previous.managed?.scope);
 }
 
 export function authorCheckRows(runtime: WorkspaceRuntime, task: string) {
@@ -97,7 +107,7 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
   const official = captured?.official ?? reviewed?.official ?? context.io.knowledge.pages(first.task.knowledge);
   const historicalRows: History[] = rows.map(row => ({ ...row, submissions: [] }));
   let subject: UseCheckSubject = { kind: 'baseline' };
-  let contents;
+  let selectedContents: CandidateContents | undefined;
   let held = false;
   if (target?.kind === 'prepared') {
     const prepared = first.prepared;
@@ -127,23 +137,23 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
         throw new Problem('stale_input', '准备选择与保存内容不一致');
       }
     }
-    contents = candidateContents(context, historicalRows, pages, emptyChanges());
-    contents.evidence = candidateEvidence(rows);
-    contents.contentRevision = canonicalDigest([prepared.key, contents.contentRevision]);
+    selectedContents = candidateContents(context, historicalRows, pages, emptyChanges());
+    selectedContents.evidence = candidateEvidence(rows);
+    selectedContents.contentRevision = canonicalDigest([prepared.key, selectedContents.contentRevision]);
     const selectedMembers = new Set([...selected.added, ...selected.modified].flatMap(({ after }) =>
       (after.claims ?? []).map(clause => after.id + '/' + clause.id)));
-    contents.replacements = accepted.filter(pair => selectedMembers.has(pair.after));
+    selectedContents.replacements = accepted.filter(pair => selectedMembers.has(pair.after));
     subject = target;
     held = !!(prepared.held?.length || prepared.coverage?.held.length);
   } else if (!ready) {
     const candidate = rows === storedRows && reviewed?.candidate || candidateContents(context, rows, official);
     if (candidate.pages.some(({ record }) => record.type !== 'Evidence' && candidate.changed.has(record.id) &&
         !candidate.blocked.has(record.id))) {
-      contents = candidate;
+      selectedContents = candidate;
       subject = { kind: 'candidate' };
     }
   }
-  contents ??= candidateContents(context, historicalRows, official, emptyChanges());
+  const contents = selectedContents ?? candidateContents(context, historicalRows, official, emptyChanges());
   const managed = new Set(first.task.sources.filter(source => source.managed).map(source => source.id));
   const managedProofs = new Set([...managed].map(evidenceSource));
   const sources = new Map(first.task.sources.map(source => [source.id, source]));
@@ -193,52 +203,157 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
     : candidateViewRevision(contents);
   const binding: UseCheckBinding = { workspace: first.task.workspace, task, scope: access.scope, revision, subject,
     questionScope: disclosure ? undefined : questionScope(first.task, access.questionAuthority) };
+  const receiptFor = (result: Record<string, unknown>) => typeof result.request === 'string'
+    ? context.io.state.write?.read(binding.workspace, task, result.request) : undefined;
+  let readable: ReturnType<typeof candidateView> | undefined;
+  const readView = () => readable ??= candidateView(contents, disclosure);
+  let baselineContents: CandidateContents | undefined, baselineRead: ReturnType<typeof candidateView> | undefined;
+  const baseline = () => baselineContents ??= candidateContents(context, historicalRows, official, emptyChanges());
+  const beforeView = () => baselineRead ??= candidateView(baseline(), disclosure);
+  const snapshot = (from: typeof contents, view = candidateView(from, disclosure)) =>
+    deliveryView(from, view.revision, view.projectedMembers(), access.original);
+
+  function preceding(response: Record<string, unknown>) {
+    const receipt = receiptFor(response);
+    const previous = precedingDraft(rows, response, receipt);
+    return { response, receipt, previous, draft: previous && candidateContents(context, previous.before, official) };
+  }
+  let last: ReturnType<typeof preceding> | undefined;
+  const beforeAction = (response: Record<string, unknown>) => last?.response === response ? last : last = preceding(response);
+
   function previousAuthorRevision(result: Record<string, unknown>) {
     if (subject.kind !== 'candidate' || disclosure || access.items) return;
-    const previous = new Map<string, { before: number; after: number }>();
-    if (typeof result.revision === 'number' && typeof result.item === 'string') {
-      previous.set(result.item, { before: result.revision - 1, after: result.revision });
-    } else if (typeof result.request === 'string') {
-      const receipt = context.io.state.write?.read(binding.workspace, task, result.request);
-      for (const group of receipt?.groups ?? []) for (const step of group.steps) {
-        const prior = previous.get(step.item);
-        previous.set(step.item, { before: prior?.before ?? step.revision - 1, after: step.revision });
-      }
-    }
-    if (!previous.size || [...previous].some(([item, bound]) => {
-      const row = rows.find(history => history.task.item === item);
-      return !row || advance(row).next.revision !== bound.after;
-    })) return;
-    const preceding = rows.map(row => {
-      const bound = previous.get(row.task.item);
-      return bound ? { ...row, submissions: row.submissions.filter(entry => entry.revision === null || entry.revision <= bound.before) } : row;
-    });
-    return candidateViewRevision(candidateContents(context, preceding, official));
+    const { draft } = beforeAction(result);
+    return draft && candidateViewRevision(draft);
   }
-  return { context, rows, first, official, contents, store, guard, binding, held, access, disclosure, checkedProofs,
-    previousAuthorRevision,
-    predecessorQuestions: () => {
-      const predecessor = first.task.incremental?.previous;
-      if (!predecessor) return { questions: [] };
-      if (access.managed && (disclosure || access.predecessor?.task !== predecessor)) return { questions: [], limited: true };
-      try {
-        const earlier = authorCheckRows(runtime, predecessor);
-        const sameSources = earlier.first.task.sources.every(source => first.task.sources.some(current =>
-          current.id === source.id && current.root === source.root && current.kind === source.kind &&
-          canonical(current.selection) === canonical(source.selection) &&
-          canonical(current.managed?.scope) === canonical(source.managed?.scope)));
-        if (!sameSources || !access.managed && (earlier.first.task.convention?.pin ||
-            earlier.first.task.sources.some(source => source.managed))) return { questions: [], limited: true };
-        verifyUseCheckPredecessor(earlier.context, earlier.first.task);
-        return { questions: store.priorQuestions({ ...binding, task: predecessor, scope: access.predecessor?.scope ?? binding.scope,
-          questionScope: questionScope(earlier.first.task, access.predecessor?.questionAuthority) }) };
-      } catch (error) {
-        if (!(error instanceof Problem)) throw error;
-        return { questions: [], limited: true };
+
+  function deliveryItems(response?: Record<string, unknown>): UseCheckItem[] {
+    const prepared = subject.kind === 'prepared' && first.prepared;
+    if (!prepared && !response) return [];
+    if (disclosure || access.items || managed.size) return [{ id: 'delivery-scope', kind: 'task', basis: prepared ? 'prepared' : 'candidate',
+      observation: 'incomplete', coverage: 'limited', support: 'unknown', refs: [], summary: '当前披露范围不足以核对交付前后。' }];
+    if (prepared) {
+      const draft = candidateContents(context, rows, official);
+      const held = new Set([...(prepared.held ?? []), ...(prepared.coverage?.held ?? [])]);
+      const reversed = draft.replacements.map(pair => ({ before: pair.after, after: pair.before }));
+      const actual = snapshot(contents, readView());
+      const comparison = compareDelivery(snapshot(draft), actual, 'preparation', reversed, held);
+      const changed = new Set(prepared.changes.filter(pin => pin.before !== null).map(pin => pin.id));
+      if (!changed.size) return comparison;
+      const formal = previousDeliveryView(snapshot(baseline(), beforeView()), baseline(), { changed }, first.task.knowledge.commit);
+      return [...comparison, ...compareDelivery(formal, actual, 'formal-preparation', contents.replacements)];
+    }
+    if (!response) return [];
+    const { receipt, previous, draft } = beforeAction(response);
+    if (!draft || !previous) return [{ id: 'delivery-previous', kind: 'task', basis: 'candidate', observation: 'unobserved',
+      support: 'unknown', refs: [], summary: '本次接纳前的可比修订暂不可核。' }];
+    const before = snapshot(draft);
+    const after = snapshot(contents, readView());
+    const written = receipt && writeDelivery(receipt, previous.before, rows, before, after);
+    const formal = official.some(({ record }) => draft.changed.has(record.id)) ? snapshot(baseline(), beforeView()) : undefined;
+    const prior = previousDeliveryView(before, draft, contents, first.task.knowledge.commit, formal);
+    const replacements = [...acceptedDraftReplacements(previous.entries, before, after), ...written ? written.pairs : [],
+      ...contents.replacements.filter(pair => prior.formalMembers.has(pair.before))];
+    return [...written ? written.items : [], ...compareDelivery(prior, after, 'revision', replacements)];
+  }
+  const predecessor = first.task.incremental?.previous;
+  function previous<T, Result>(read: (task: Task, rows: Iterable<{ item: string; observation: Observation }>) => T,
+      use: (found: T) => Result) {
+    if (!predecessor || access.managed && access.predecessor?.task !== predecessor) return undefined;
+    try {
+      const found = context.io.state.recordedTask(binding.workspace, predecessor, (earlier, observations) => {
+        if (!earlier.sources.every(source => first.task.sources.some(current => sameSource(source, current))) ||
+            !access.managed && (earlier.convention?.pin || earlier.sources.some(source => source.managed))) return undefined;
+        verifyUseCheckPredecessor(context, earlier);
+        return read(earlier, observations);
+      });
+      // Do not open a second database reader while the predecessor transaction holds a shared lock.
+      return found === undefined ? undefined : use(found);
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return undefined;
+    }
+  }
+
+  // The caller supplies evidence from the actual readback and verifies any current excerpt before use.
+  function predecessorEvidence(wanted: ReadonlySet<string>): ReadonlyMap<string, EvidenceLocation> {
+    const result = new Map<string, EvidenceLocation>();
+    if (!wanted.size || !access.original || access.items || access.managed && (!access.actor || !access.predecessor?.original)) return result;
+    const expected = new Map(official.flatMap(({ record }) => record.type === 'Evidence' && wanted.has(record.id) &&
+      !privateRecord(record.id) ? [[record.id, record] as const] : []));
+    if (!expected.size) return result;
+    previous((earlier, observations) => {
+      const allowedItems = new Set([earlier.item, ...(access.predecessor?.originalItems ?? []).map(row => row.item)]);
+      const candidates = new Map<string, EvidenceLocation>();
+      for (const { item, observation } of observations) {
+        if (access.managed && !allowedItems.has(item) || observation.query || !observation.version || !observation.digest) continue;
+        const { id, source, path, lines, version, digest } = observation;
+        const pin = { id, source, path, lines, version, digest };
+        const formal = storedEvidence(pin);
+        const record = expected.get(formal.id);
+        if (!record || candidates.has(formal.id) || record.source !== formal.source || record.version !== version ||
+            record.location !== formal.location || record.digest !== digest) continue;
+        candidates.set(formal.id, pin);
+        if (candidates.size === expected.size) break;
       }
+      return { earlier, candidates };
+    }, ({ earlier, candidates }) => {
+      if (!candidates.size) return;
+      const before = context.io.state.scan(binding.workspace, earlier.task);
+      const current = context.io.state.scan(binding.workspace, binding.task);
+      const oldSources = new Map(earlier.sources.map(source => [source.id, source]));
+      const sourceAccess = new Map<string, boolean>();
+      const memberVersions = new Map<string, string | undefined>();
+      for (const [id, pin] of candidates) {
+        const { source, path, version } = pin;
+        const old = oldSources.get(source);
+        if (!old || !sources.has(source)) continue;
+        try {
+          if (!sourceAccess.has(source)) {
+            sourceAccess.set(source, false);
+            sourceAccess.set(source, context.io.sources.check(old, true));
+          }
+          if (!sourceAccess.get(source)) continue;
+          const key = canonical([source, path]);
+          if (!memberVersions.has(key)) {
+            const saved = before.member(source, path);
+            const present = saved?.key ? current.member(source, path) : undefined;
+            const comparable = saved?.key && present?.key && (!old.managed || saved.remote && present.remote);
+            memberVersions.set(key, comparable ? old.managed?.revision ?? old.commit ?? saved.key! : undefined);
+          }
+          if (memberVersions.get(key) !== version) continue;
+          result.set(id, pin);
+        } catch (error) {
+          if (!(error instanceof Problem)) throw error;
+        }
+      }
+    });
+    return result;
+  }
+
+  function preciseOriginal(ref: string, owner?: string) {
+    const allowed = new Set(access.originalItems?.map(row => row.item));
+    if (access.original) for (const row of rows) {
+      if (owner && row.task.item !== owner || access.managed && row.task.item !== first.task.item && !allowed.has(row.task.item)) continue;
+      const original = row.observations.find(value => value.id === ref && !value.query && value.version && value.digest);
+      const source = original && sources.get(original.source);
+      if (original?.version && original.digest && source) return { original, source, item: row.task.item };
+    }
+    throw new Problem('out_of_scope', '所选线索的普通取证不在当前获准工作项范围内');
+  }
+
+  return { context, rows, first, official, contents, store, guard, binding, held, access, disclosure, checkedProofs, preciseOriginal,
+    previousAuthorRevision, deliveryItems, predecessorEvidence,
+    predecessorQuestions: () => {
+      if (!predecessor) return { questions: [] };
+      if (access.managed && disclosure) return { questions: [], limited: true };
+      const found = previous(earlier => earlier, earlier => store.priorQuestions({ ...binding, task: predecessor,
+        scope: access.predecessor?.scope ?? binding.scope,
+        questionScope: questionScope(earlier, access.predecessor?.questionAuthority) }));
+      return found ? { questions: found } : { questions: [], limited: true };
     },
-    beforeView: () => candidateView(candidateContents(context, historicalRows, official, emptyChanges()), disclosure),
-    readView: () => candidateView(contents, disclosure),
+    beforeView,
+    readView,
     verify: () => {
       const now = workspaceContext(runtime);
       if (now.current.workspace !== binding.workspace) throw new Problem('out_of_scope', '当前任务范围已变化');

@@ -8,6 +8,7 @@ import { authorizedScopeGap } from '../../ports/reading.mjs';
 import type { UseCheckFeedback, UseCheckItem, UseCheckObservation, UseCheckOccurrence,
   UseCheckPoint } from '../../ports/use-check.mjs';
 import { canonical, canonicalDigest } from '../../shared/values.mjs';
+import { deliveryEvidenceRefs, deliveryFields, deliveryText, type DeliveryView } from './delivery-view.mjs';
 
 type BranchReplacement = { before: string; after: string };
 type OccurrenceRead = { observation: UseCheckObservation; knownAt?: string; eventAt?: string };
@@ -121,7 +122,7 @@ function sharedEvidence(pairs: readonly BranchPair[], baseline: Iterable<Branch 
   });
 }
 
-function replacements(before: ReturnType<typeof branches>, after: ReturnType<typeof branches>,
+function replacements(before: ReadonlyMap<string, unknown>, after: ReadonlyMap<string, unknown>,
     declared: readonly BranchReplacement[] = []) {
   const pairs = [...new Map(declared.map(pair => {
     const stable = { before: unversionedRef(pair.before), after: unversionedRef(pair.after) };
@@ -309,5 +310,63 @@ export function compareUseChecks(input: UseCheckComparisonInput): UseCheckItem[]
   items.push(...sharedEvidence(evidencePairs, before.values(), basis));
   for (const row of input.occurrences ?? []) items.push(occurrenceItem(row, paired, inverse));
   for (const row of input.contracts ?? []) items.push(contractItem(row));
+  return items;
+}
+
+export function compareDelivery(before: DeliveryView & { formalMembers?: ReadonlySet<string> }, after: DeliveryView,
+    transition: 'revision' | 'preparation' | 'formal-preparation', accepted: readonly BranchReplacement[] = [],
+    held: ReadonlySet<string> = new Set()): UseCheckItem[] {
+  const old = new Map(before.members.flatMap(member => member.id ? [[member.id, member] as const] : []));
+  const current = new Map(after.members.flatMap(member => member.id ? [[member.id, member] as const] : []));
+  const pairs = replacements(old, current, accepted);
+  const items: UseCheckItem[] = [];
+  const formalPreparation = transition === 'formal-preparation';
+  const basis = transition === 'revision' ? 'candidate' : 'prepared';
+  const from = formalPreparation ? 'formal' : transition === 'revision' ? 'previous_candidate' : 'readable';
+  const to = transition === 'revision' ? 'readable' : 'prepared';
+  for (const [id, left] of old) {
+    const formal = formalPreparation || before.formalMembers?.has(id);
+    const stage = formal ? 'formal' : from;
+    const rightId = pairs.get(id) ?? id;
+    const right = current.get(rightId);
+    const withheld = !!left.record && held.has(left.record);
+    const refs = [left.ref, ...right ? [right.ref] : []];
+    const identity: Pick<UseCheckItem, 'id' | 'kind' | 'basis' | 'refs'> = {
+      id: itemId('delivery', transition, before.revision, after.revision, id), kind: 'contract', basis, refs,
+    };
+    if (!right) {
+      if (formal) continue;
+      items.push({ ...identity, observation: withheld && after.complete ? 'missing' : 'incomplete', support: 'computed',
+        summary: withheld ? '该候选条款所在记录留置，本次拟采用组合没有其对应条款。' : '上一可比修订的该成员在当前读回中没有唯一对应。',
+        before: { stage, ...left }, after: { stage: to, version: after.revision, held: withheld || undefined } });
+      continue;
+    }
+    const evidenceIncomplete = !!(before.incompleteEvidence?.has(id) || after.incompleteEvidence?.has(rightId));
+    const differentVisibleEvidence = left.evidence !== undefined && right.evidence !== undefined &&
+      canonical(deliveryEvidenceRefs(left)) !== canonical(deliveryEvidenceRefs(right));
+    const evidenceChanged = evidenceIncomplete ? undefined : differentVisibleEvidence;
+    // The formal comparison already reports result-slot changes separately.
+    const fields = formalPreparation ? [] : deliveryFields(left, right, evidenceIncomplete).filter(field => !formal || field !== 'effect');
+    const textChanged = deliveryText(left.text) !== deliveryText(right.text);
+    if (!fields.length && !textChanged && !differentVisibleEvidence) continue;
+    const comparableChange = fields.length > 0 || textChanged || evidenceChanged;
+    const detail = [...fields, ...evidenceChanged ? ['依据'] : [], ...textChanged ? ['原句'] : []].join('、');
+    const summary = comparableChange ?
+      (withheld ? '本次拟采用组合留置了候选记录，实际读回变化：' : '同一成员可复读的变化：') + detail + '。' : '';
+    items.push({ ...identity, observation: comparableChange ? 'different' : 'incomplete',
+      support: !comparableChange ? 'unknown' : fields.length || evidenceChanged ? 'computed' : 'literal',
+      coverage: evidenceIncomplete ? 'limited' : undefined,
+      summary: summary + (evidenceIncomplete ? '前后依据未全部核实，依据变化待核。' : ''),
+      before: { stage, ...left }, after: { stage: to, ...right, textChanged, evidenceChanged, held: withheld || undefined,
+        ...!formalPreparation && { changed: fields } } });
+  }
+  if (!before.complete || !after.complete) items.push({
+    id: itemId('delivery-scope', transition, before.revision, after.revision), kind: 'task', basis,
+    observation: 'incomplete', support: 'unknown', coverage: 'limited', refs: [],
+    before: { stage: from, version: before.revision, complete: before.complete },
+    after: { stage: to, version: after.revision, complete: after.complete },
+    summary: (!before.complete && !after.complete ? '前后可读范围均不完整' :
+      !before.complete ? '前一阶段可读范围不完整' : '后一阶段可读范围不完整') + '，未见成员的差异暂不可核。',
+  });
   return items;
 }

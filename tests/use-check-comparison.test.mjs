@@ -10,7 +10,7 @@ const kit = mkdtempSync(join(tmpdir(), 'kb-use-comparison-'));
 after(() => rmSync(kit, { recursive: true, force: true }));
 compile(kit, 'tsconfig.json', { version: '0.4.0' });
 const moduleAt = path => import(pathToFileURL(join(kit, 'kit', path)).href);
-const { compareUseChecks, useCheckInputFields, useCheckOccurrenceInputs } = await moduleAt('app/production/use-check-comparison.mjs');
+const { compareDelivery, compareUseChecks, useCheckInputFields, useCheckOccurrenceInputs } = await moduleAt('app/production/use-check-comparison.mjs');
 const { assessment } = await moduleAt('app/consumption/assessment.mjs');
 const { ruleInput } = await moduleAt('knowledge/projection/clauses.mjs');
 const { candidateView } = await moduleAt('adapters/providers/candidate.mjs');
@@ -18,6 +18,221 @@ const { readerV2 } = await moduleAt('access/reading.mjs');
 const { readTrialQuestion } = await moduleAt('api/try-read.mjs');
 const { authorizedScopeGap } = await moduleAt('ports/reading.mjs');
 const { advanceUseCheck } = await moduleAt('app/production/use-check.mjs');
+const { deliveryView, previousDeliveryView } = await moduleAt('app/production/delivery-view.mjs');
+const { compareHandoff } = await moduleAt('app/production/handoff-comparison.mjs');
+
+test('delivery compares the actual stage, with explicit replacement and unit, threshold, and use differences', () => {
+  const old = { id: 'rule/old', record: 'rule', ref: 'old/rule/old', text: 'Round to the specified precision',
+    fields: { controls: 'instrument', use: ['measurement'], when: { limit: { lte: 5 } }, unit: 'mm', effect: { result: 'recorded' } } };
+  const neighbor = { id: 'rule/check', record: 'rule', ref: 'old/rule/check', text: 'Inspect the lamp before returning it',
+    fields: { controls: 'lamp', use: ['inspection'], effect: { result: 'recorded' } } };
+  const revised = { ...old, id: 'rule/new', ref: 'new/rule/new', text: 'Check the quantity', fields: {
+    controls: 'instrument', use: ['maintenance'], when: { limit: { lt: 5 } }, effect: { result: 'recorded' },
+  } };
+  const before = { revision: 'old', complete: true, members: [old, neighbor] };
+  const after = { revision: 'new', complete: true, members: [revised, { ...neighbor, ref: 'new/rule/check',
+    text: ' Inspect the lamp   before returning it\r\n' }] };
+  const [change, ...rest] = compareDelivery(before, after, 'revision', [{ before: old.id, after: revised.id }]);
+  assert.deepEqual(rest, []);
+  assert.equal(change.before.stage, 'previous_candidate');
+  assert.equal(change.after.stage, 'readable');
+  assert.deepEqual(change.after.changed, ['unit', 'use', 'when']);
+  assert.equal(change.after.textChanged, true);
+  assert.deepEqual(change.refs, [old.ref, revised.ref]);
+  assert.equal(change.outcome, undefined);
+
+  const [held] = compareDelivery(after, before, 'preparation', [{ before: revised.id, after: old.id }], new Set(['rule']));
+  assert.equal(held.basis, 'prepared');
+  assert.equal(held.before.stage, 'readable');
+  assert.equal(held.after.held, true);
+  assert.equal(held.after.text, old.text);
+  assert.equal(held.after.textChanged, true);
+  assert.equal(held.after.stage, 'prepared');
+  assert.deepEqual(compareDelivery(before, before, 'formal-preparation', [], new Set(['rule'])), []);
+  const [missing] = compareDelivery(after, { ...before, members: [neighbor] }, 'preparation', [], new Set(['rule']));
+  assert.equal(missing.observation, 'missing');
+  const [limited] = compareDelivery(after, { ...before, complete: false, members: [neighbor] }, 'preparation', [], new Set(['rule']));
+  assert.equal(limited.observation, 'incomplete');
+
+  const [confirmed, unobserved] = compareDelivery({ ...before, complete: false }, after, 'revision',
+    [{ before: old.id, after: revised.id }]);
+  assert.equal(confirmed.observation, 'different');
+  assert.equal(unobserved.observation, 'incomplete');
+  assert.equal(unobserved.support, 'unknown');
+  assert.equal(unobserved.before.complete, false);
+  assert.equal(unobserved.after.complete, true);
+});
+
+test('formal replacements keep the established result-slot comparison and separately report changed conditions', () => {
+  const original = clause('activate', { returns: 'ON' });
+  const proposed = clause('replacement', { result: 'ON' });
+  const accepted = [{ before: member, after: 'rule.lamp/replacement' }];
+  const [slots] = compareUseChecks({ before: [page(original)], after: [page(proposed)], replacements: accepted });
+  assert.deepEqual(slots.after.removed, ['returns']);
+  assert.deepEqual(slots.after.added, ['result']);
+  const formalEntry = { id: member, ref: 'formal/' + member, text: original.text,
+    fields: { effect: original.effect, when: original.when } };
+  const current = { id: accepted[0].after, ref: 'current/' + accepted[0].after, text: proposed.text,
+    fields: { effect: proposed.effect, when: proposed.when } };
+  const prior = { revision: 'formal', complete: true, members: [formalEntry], formalMembers: new Set([member]) };
+  const after = { revision: 'current', complete: true, members: [current] };
+  assert.deepEqual(compareDelivery(prior, after, 'revision', accepted), []);
+  assert.deepEqual(compareDelivery(prior, after, 'formal-preparation', accepted), []);
+  const [condition, ...rest] = compareDelivery(prior, { ...after, members: [{ ...current,
+    fields: { ...current.fields, when: { ...proposed.when, eligible: false } } }] }, 'revision', accepted);
+  assert.deepEqual(rest, []);
+  assert.equal(condition.before.stage, 'formal');
+  assert.deepEqual(condition.after.changed, ['when']);
+  assert.deepEqual(condition.refs, [formalEntry.ref, current.ref]);
+});
+
+test('formal delivery reports the matched evidence set independently of text and view references', async t => {
+  const formal = 'a'.repeat(40);
+  const oldView = 'b'.repeat(64);
+  const newView = 'c'.repeat(64);
+  const id = 'cap.bundle/carrier';
+  const renamed = 'cap.bundle/current-carrier';
+  const record = 'cap.bundle';
+  const text = 'Leave the signed sleeve at the receiving shelf.';
+  const rewritten = 'Leave the numbered sleeve at the receiving shelf.';
+  const refs = (revision, identifiers) => identifiers.map(name => ({ ref: `${revision}/evidence.${name}` }));
+  const originals = refs(oldView, ['signed', 'shelf']);
+  const newProof = refs(newView, ['numbered', 'shelf']);
+  const sameProof = refs(newView, ['shelf', 'signed', 'shelf']);
+  const old = { id, record, ref: `${oldView}/${id}`, text, evidence: originals };
+  const neighbor = { ...old, id: 'cap.bundle/neighbor', ref: `${oldView}/cap.bundle/neighbor`, text: 'Mark the outside flap.' };
+  const before = previousDeliveryView({ revision: oldView, complete: true, members: [old, neighbor] },
+    { changed: new Set() }, { changed: new Set([record]) }, formal);
+  const after = (description, evidence, complete = true) => ({ revision: newView, complete,
+    members: [{ ...old, id: renamed, ref: `${newView}/${renamed}`, text: description, evidence },
+      { ...neighbor, ref: `${newView}/${neighbor.id}`, evidence: sameProof }] });
+  const accepted = [{ before: id, after: renamed }];
+
+  for (const [name, description, evidence, expected] of [
+    ['both changed', rewritten, newProof, { textChanged: true, evidenceChanged: true }],
+    ['only evidence changed', text, newProof, { textChanged: false, evidenceChanged: true }],
+    ['only text changed', rewritten, sameProof, { textChanged: true, evidenceChanged: false }],
+    ['only reference encoding changed', text, sameProof, undefined],
+    ['only whitespace changed', '  Leave the signed sleeve\r\n at the receiving shelf.  ', sameProof, undefined],
+  ]) {
+    await t.test(name, () => {
+      for (const [transition, stage] of [['revision', 'readable'], ['formal-preparation', 'prepared']]) {
+        const items = compareDelivery(before, after(description, evidence), transition, accepted);
+        if (!expected) {
+          assert.deepEqual(items, []);
+          continue;
+        }
+        assert.equal(items.length, 1);
+        const [change] = items;
+        assert.equal(change.before.stage, 'formal');
+        assert.equal(change.after.stage, stage);
+        assert.equal(change.observation, 'different');
+        assert.equal(change.before.text, text);
+        assert.equal(change.after.text, description);
+        assert.deepEqual(change.before.evidence, originals);
+        assert.deepEqual(change.after.evidence, evidence);
+        assert.deepEqual(change.after.changed, transition === 'revision' ? [] : undefined);
+        assert.equal(change.after.textChanged, expected.textChanged);
+        assert.equal(change.after.evidenceChanged, expected.evidenceChanged);
+        assert.equal(change.support, expected.evidenceChanged ? 'computed' : 'literal');
+        assert.equal(change.outcome, undefined);
+      }
+    });
+  }
+
+  const [changedText, scope] = compareDelivery(before, after(rewritten, undefined, false), 'revision', accepted);
+  assert.equal(changedText.after.evidenceChanged, false);
+  assert.equal(scope.observation, 'incomplete');
+  assert.equal(scope.coverage, 'limited');
+});
+
+test('projected limitations and their evidence reach only the applicable clause and affect both delivery comparisons', () => {
+  const source = { id: ref, type: 'Evidence', name: '登记原件', evidence: [] };
+  const record = page({ ...clause('activate', { returns: 'ON' }), applies_to: [point.use] },
+    { ...clause('inspect', { returns: 'READ' }, { inspection: true }), applies_to: ['use.audit'] }).record;
+  const context = text => ({ ...record, unknown: text ? [{ id: 'limit', text, affects: [member], evidence: [ref] }] : [] });
+  const makeView = (record, revision, grant) => {
+    const all = [source, { id: point.controls, type: 'Capability', name: '台灯', evidence: [] },
+      { id: point.use, type: 'Scenario', name: '借出', evidence: [] },
+      { id: 'use.audit', type: 'Scenario', name: '核对', evidence: [] }, record];
+    const contents = { task: { task: 'lamp', workspace: 'demo', guide: 'fixture' }, contentRevision: revision,
+      pages: all.map(record => ({ record, path: record.id + '.md' })), byId: new Map(all.map(row => [row.id, row])),
+      owner: id => id.split('/')[0], blocked: new Set(), withheld: new Set(), changed: new Set([record.id]), affected: new Map(),
+      evidence: new Map([[ref, { id: ref, path: 'manual.txt', lines: '2-2', version: 'fixed', digest: 'proof' }]]) };
+    const view = candidateView(contents, grant);
+    return deliveryView(contents, view.revision, view.projectedMembers());
+  };
+  const left = makeView(context('逾期异常未核'), 'left');
+  const right = makeView(context('逾期前一天未核'), 'right');
+  const affected = left.members.find(row => row.id === member);
+  assert.deepEqual(affected.fields.unknown, [{ id: 'limit', text: '逾期异常未核', affects: [member], evidence: [ref] }]);
+  assert.ok(affected.evidence.some(item => item.ref.endsWith('/' + ref)));
+  assert.equal(left.members.find(row => row.id === other).fields.unknown, undefined);
+  const changes = compareDelivery(left, right, 'revision');
+  assert.deepEqual(changes.map(item => item.after.changed), [['unknown']]);
+  const same = compareHandoff({ ...left, space: 'current' }, left, 'current').find(row => row.ref === affected.ref);
+  assert.equal(same.state, 'same_content');
+  const cross = compareHandoff(left, right, 'current').find(row => row.ref === affected.ref);
+  assert.notEqual(cross.state, 'same_content');
+  assert.ok(cross.candidates.some(candidate => candidate.changed.includes('unknown')));
+  const hidden = makeView(context('逾期异常未核'), 'restricted', { actor: 'anonymous', scope: 'limited',
+    disclose: item => item.record !== ref });
+  assert.ok(!JSON.stringify(hidden).includes('逾期异常未核'));
+});
+
+test('an original becoming readable in the real candidate projection does not establish a change of evidence', () => {
+  const e1 = { id: 'evidence.old', name: 'Referenced original', type: 'Evidence', evidence: [] };
+  const e2 = { id: 'evidence.new', name: 'Known original', type: 'Evidence', evidence: [] };
+  const text = 'Hold the document until the ledger has been checked.';
+  const id = 'object.intake/receipt';
+  const project = (revision, records, evidence, description = text, { grant, controls, contextual } = {}) => {
+    const record = { id: 'object.intake', name: 'Document intake', type: 'Capability', evidence: [], controls,
+      unknown: contextual ? [{ id: 'outstanding', text: 'Confirm the offsite ledger.', affects: ['receipt'], evidence: [e1.id] }] : undefined,
+      claims: [{ id: 'receipt', text: description, scope: 'intake', kind: 'observation', evidence }] };
+    const all = [...records, record];
+    const contents = { task: { task: 'intake', workspace: 'demo', guide: 'fixture' }, contentRevision: revision,
+      pages: all.map(record => ({ record, path: record.id + '.md' })), byId: new Map(all.map(row => [row.id, row])),
+      owner: id => id.split('/')[0], blocked: new Set(), withheld: new Set(), changed: new Set(), affected: new Map(), evidence: new Map() };
+    const view = candidateView(contents, grant);
+    return deliveryView(contents, view.revision, view.projectedMembers());
+  };
+  const incomplete = project('old', [e2], [e1.id, e2.id]);
+  const formal = { ...incomplete, formalMembers: new Set([id]) };
+  const recovered = project('new', [e1, e2], [e1.id, e2.id]);
+  assert.equal(formal.members.find(row => row.id === id).evidence.length, 1);
+  const before = recovered.members.find(row => row.id === id);
+  assert.equal(before.evidence.length, 2);
+  const [unknown] = compareDelivery(formal, recovered, 'revision');
+  assert.equal(unknown?.observation, 'incomplete');
+  assert.equal(unknown?.coverage, 'limited');
+  assert.equal(unknown?.after?.evidenceChanged, undefined);
+  const [changedText] = compareDelivery(formal, project('new-wording', [e1, e2], [e1.id, e2.id], 'Check the ledger first.'), 'revision');
+  assert.equal(changedText?.after?.textChanged, true);
+  assert.equal(changedText?.after?.evidenceChanged, undefined);
+  assert.deepEqual(compareDelivery(recovered, project('another-view', [e1, e2], [e2.id, e1.id, e1.id]), 'revision'), []);
+  const [changedEvidence] = compareDelivery({ ...recovered, formalMembers: new Set([id]) }, project('replacement', [e2], [e2.id]), 'revision');
+  assert.equal(changedEvidence.after.textChanged, false);
+  assert.equal(changedEvidence.after.evidenceChanged, true);
+
+  const context = { contextual: true };
+  const [unknownContext] = compareDelivery(project('missing-context', [e2], [e2.id], text, context),
+    project('visible-context', [e1, e2], [e2.id], text, context), 'revision');
+  assert.equal(unknownContext.observation, 'incomplete');
+  assert.deepEqual(unknownContext.after.changed, []);
+
+  const unresolvedUse = { controls: 'object.unresolved' };
+  const [visibleProofChange] = compareDelivery(project('other-limit', [e1], [e1.id], text, unresolvedUse),
+    project('other-limit-changed', [e2], [e2.id], text, unresolvedUse), 'revision');
+  assert.equal(visibleProofChange.after.evidenceChanged, true);
+
+  const grant = { actor: 'desk', scope: 'no-first-original', disclose: row => row.record !== e1.id };
+  const hidden = project('restricted', [e1, e2], [e1.id, e2.id], text, { grant });
+  assert.ok(!hidden.members.some(row => row.id === id));
+  const [partialScope] = compareDelivery(formal, hidden, 'revision');
+  assert.equal(partialScope.kind, 'task');
+  assert.equal(partialScope.coverage, 'limited');
+  assert.ok(!JSON.stringify(partialScope).includes(e1.id));
+});
 
 const member = 'rule.lamp/activate';
 const other = 'rule.lamp/inspect';

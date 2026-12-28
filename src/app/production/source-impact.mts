@@ -2,7 +2,7 @@ import { canonical } from '../../shared/values.mjs';
 import type { Task } from './item.mjs';
 import type { Production } from './io.mjs';
 import type { Transfer } from '../../knowledge/reconstruction/transfer.mjs';
-import type { Row } from '../../knowledge/inventory.mjs';
+import type { Row, Work } from '../../knowledge/inventory.mjs';
 
 export function unlinkedRevisions(previous: Task | undefined, next: Task, linked: Production['sources']['linked']) {
   const sources = new Map(previous?.sources.map(source => [source.id, source]));
@@ -27,14 +27,16 @@ function meaning(route: Transfer | undefined) {
 
 const point = (source?: string, path?: string, entry?: string) => canonical([source, path, entry]);
 
-function exits(task: Task) {
+type ImpactTask = { scan?: { inventory: Row[]; items: Pick<Work, 'item' | 'rows'>[]; transfers?: Transfer[] } };
+
+function exits(task: ImpactTask) {
   const rows = new Map(task.scan?.inventory.filter(row => row.kind === 'exit').map(row => [row.id, row]));
   return new Map(task.scan?.items.map(work => [work.item, work.rows.map(id => rows.get(id)).find(row => row)]));
 }
 
 const address = (row: Row) => point(row.source, row.path, row.entry);
 
-export function sourceImpact(previous: Task, next: Task, unlinked: Set<string>) {
+export function sourceImpact(previous: ImpactTask, next: ImpactTask, unlinked: Set<string>) {
   const before = new Map(previous.scan?.transfers?.map(route => [route.id, route]));
   const after = new Map(next.scan?.transfers?.map(route => [route.id, route]));
   const changes = new Set<string>();

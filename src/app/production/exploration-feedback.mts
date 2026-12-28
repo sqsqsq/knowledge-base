@@ -1,7 +1,7 @@
 import { sourceSnapshot } from '../../ports/source.mjs';
 import { canonicalDigest, Problem } from '../../shared/values.mjs';
 import type { Changes } from '../../knowledge/records.mjs';
-import type { Row, Scan } from '../../knowledge/reconstruction/inventory.mjs';
+import type { Fact, Row, Scan } from '../../knowledge/reconstruction/inventory.mjs';
 import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
 import { exitAlternatives, literalWindows, parsedExits, sourceLines } from '../../knowledge/reconstruction/exploration.mjs';
 import type { advance, History, Observation, SourceVersion } from './item.mjs';
@@ -9,6 +9,8 @@ import type { Production } from './io.mjs';
 import type { review } from './review.mjs';
 import { fitsJson, reviewOutput, reviewStartCursor, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
 import { originalLocation } from './exploration.mjs';
+import { discoverSourceProbes } from './source-discovery.mjs';
+import { lineSpan } from '../../knowledge/reconstruction/source-discovery.mjs';
 
 type Read = Production['sources']['read'];
 type Coverage = ReturnType<Read>['coverage'];
@@ -61,6 +63,33 @@ function lastFailure(observations: readonly Observation[]) {
   return { state: 'not_found' as const, at: location(failed), later: later && location(later) };
 }
 
+const entryKey = (row: Row, name: string) => JSON.stringify([row.origin, name]);
+
+function visibleEntryLabels(inventory: Row[], guards: ReadonlyMap<string, Fact>, locations: EvidenceLocation[],
+    lines: string[], first: number) {
+  const byRef = new Map(locations.map(ref => [ref.id, lineSpan(ref.lines)]));
+  const hasSpelling = (point: { evidence: string[] }, text: string) => point.evidence.some(id => {
+    const span = byRef.get(id);
+    return span && lines.slice(span.line - first, span.end - first + 1).join('\n').includes(text);
+  });
+  const labels = new Set<string>();
+  const entries = inventory.filter(row => row.by === 'scan' && row.kind === 'entry' && row.entry);
+  for (const row of entries) {
+    if (row.how !== '分派' && hasSpelling(row, row.entry!)) labels.add(entryKey(row, row.entry!));
+  }
+  // A dispatch label also requires the guard from which the branch name was derived.
+  for (const row of entries) {
+    if (row.how !== '分派' || !row.name || !row.entry!.endsWith('/' + row.name)) continue;
+    const declaration = row.entry!.slice(0, -row.name.length - 1);
+    const branch = row.when?.at(-1);
+    const guard = branch?.[1] ? guards.get(branch[0]) : undefined;
+    if (labels.has(entryKey(row, declaration)) && guard?.test && hasSpelling(guard, guard.test)) {
+      labels.add(entryKey(row, row.entry!));
+    }
+  }
+  return labels;
+}
+
 export function sourceReadFeedback(source: SourceVersion, observation: Observation, content: string | undefined,
     coverage: Coverage, scan?: Scan, observations: readonly Observation[] = [], literal?: string) {
   const at = { ...location(observation), snapshot: sourceSnapshot(source) };
@@ -72,20 +101,37 @@ export function sourceReadFeedback(source: SourceVersion, observation: Observati
   const inRead = (row: Row) => sameFile(row) && row.line !== undefined && row.line >= first && row.line <= last;
   const rows = scan?.inventory.filter(row => row.by === 'scan' && inRead(row)) ?? [];
   const guards = new Map(scan?.facts.filter(row => sameFile(row) && row.op === 'guard').map(row => [row.id, row]));
-  const exits = parsedExits(rows.filter(row => row.kind === 'exit'), guards).map(row => {
+  const range = scan?.ranges.find(row => sameFile(row) && row.snapshot === at.snapshot);
+  const matched = literal ? literalWindows(lines, literal, 0, 4, first) : undefined;
+  const spanIsVisible = (ref: EvidenceLocation) => {
+    const span = lineSpan(ref.lines);
+    return sameFile(ref) && ref.version === at.version && !!span && span.line >= first && span.end <= last;
+  };
+  const locations = scan?.locations.filter(spanIsVisible) ?? [];
+  const visible = new Set(locations.map(ref => ref.id));
+  const inSpan = (point: { evidence: string[] }) => point.evidence.length > 0 && point.evidence.every(ref => visible.has(ref));
+  const inventory = scan?.inventory.filter(row => sameFile(row) && inSpan(row)) ?? [];
+  const labels = at.lines ? visibleEntryLabels(inventory, guards, locations, lines, first) : undefined;
+  const disclose = (row: Row, label?: string) => (!labels || label && labels.has(entryKey(row, label))) ? label : undefined;
+  const exits = parsedExits(rows.filter(row => row.kind === 'exit')
+    .map(row => labels ? { ...row, entry: disclose(row, row.entry) } : row), guards).map(row => {
     const original = row.line === undefined ? undefined : lines[row.line - first];
     return { ...row, original: fitsJson(original, maxDetailBytes) ? original : undefined };
   });
-  const range = scan?.ranges.find(row => sameFile(row) && row.snapshot === at.snapshot);
-  const matched = literal ? literalWindows(lines, literal, 0, 4, first) : undefined;
+  const local = range && scan && { ranges: [{ ...range, discovery: undefined }], items: [], locations,
+    inventory,
+    facts: scan.facts.filter(row => sameFile(row) && inSpan(row)) };
+  const selected = !literal && at.version && at.digest ? discoverSourceProbes({ goal: '', anchor: at, scan: local,
+    excerpts: [{ position: at, content, ref: observation.id }], limit: 1 }) : [];
+  const probes = selected.length && fitsJson(selected, maxOriginalBytes) ? selected : undefined;
   return { state: 'read', at, original: originalLocation(source, at.path, at.lines),
     totalLines: coverage?.totalLines ?? (at.lines ? undefined : lines.length),
     matches: matched && { hits: matched.hits, moreInRange: matched.next !== undefined },
     remaining: coverage?.remaining, parsed: { scope: 'loaded_work_items', status: range?.status ?? 'not_in_loaded_inventory', raw: range?.raw,
       limits: bounded(range?.localLimits ?? [], 3, '/ranges') },
     exits: bounded(exits, 6, '/inventory'), limits: bounded(rows.filter(row => row.kind === 'gap')
-      .map(({ where, why, affects }) => ({ where, why, affects })), 3, '/inventory'),
-    lastFailure: lastFailure([...observations.filter(row => sameFile(row)), observation]),
+      .map(row => ({ where: row.where, why: row.why, affects: disclose(row, row.affects) })), 3, '/inventory'),
+    lastFailure: lastFailure([...observations.filter(row => sameFile(row)), observation]), probes,
   };
 }
 

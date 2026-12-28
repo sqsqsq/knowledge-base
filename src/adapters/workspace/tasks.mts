@@ -5,7 +5,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { advance, canonical, Problem, type History, type Observation, type Task, type validate } from '../../investigation/item.mjs';
 import type { Prepared } from '../knowledge.mjs';
 import { hydrateScan, scanCheckpoint, scanWork, startScan, type ScanPlan } from './scan-store.mjs';
-import { submissionDependencies, type WriteBatch, type WriteGroupReceipt, type WriteGuard,
+import type { ScopedRead } from '../../app/production/io.mjs';
+import { revisions, type Candidate } from '../../knowledge/reconstruction/revisions.mjs';
+import { formalEditKey, formalEdits, submissionDependencies, type WriteBatch, type WriteGroupReceipt, type WriteGuard,
   type WriteReceipt, type WriteStore } from '../../app/production/write-store.mjs';
 import { retired } from './registration.mjs';
 
@@ -73,7 +75,8 @@ function taskRow(db: DatabaseSync, workspace: string, id: string, ownerOnly = fa
   return row;
 }
 
-function get(db: DatabaseSync, workspace: string, id: string, item?: string, stored?: Task, headOnly = false): History {
+function get(db: DatabaseSync, workspace: string, id: string, item?: string, stored?: Task, headOnly = false,
+    scopedRead?: ScopedRead): History {
   const row = taskRow(db, workspace, id, !!stored);
   const task: Task = stored ? { ...stored } : JSON.parse(row.data as string);
   const ready = !stored && scanCheckpoint(db, id)?.phase === 'ready';
@@ -89,7 +92,7 @@ function get(db: DatabaseSync, workspace: string, id: string, item?: string, sto
   const observations = db.prepare('SELECT data FROM observations WHERE ' + filter + ' ORDER BY rowid').all(...params)
     .map(row => JSON.parse(row.data as string));
   if (headOnly && work) task.scan = { items: [work], inventory: [], facts: [], locations: [], ranges: [] };
-  else if (ready) hydrateScan(db, task, work, observations);
+  else if (ready) hydrateScan(db, task, work, observations, scopedRead);
   const submissions = headOnly ? [] : db.prepare('SELECT revision, raw, dependencies FROM submissions WHERE ' + filter + ' ORDER BY rowid').all(...params)
     .map(row => ({
       revision: row.revision as number | null, raw: row.raw as string,
@@ -144,7 +147,8 @@ export function createTask(root: string, task: Task, plan?: ScanPlan) {
   }
 }
 
-export function histories(root: string, workspace: string, id?: string, item?: string, allItems = false) {
+export function histories(root: string, workspace: string, id?: string, item?: string, allItems = false,
+    scopedRead?: ScopedRead) {
   function read(write: boolean) {
     const db = open(root, write);
     if (!db) return [];
@@ -153,7 +157,7 @@ export function histories(root: string, workspace: string, id?: string, item?: s
       if (empty(db)) return [];
       const ids = id ? [id] : db.prepare('SELECT id FROM tasks WHERE workspace=? ORDER BY rowid').all(workspace)
         .map(row => row.id as string);
-      const result = ids.map(id => get(db, workspace, id, item));
+      const result = ids.map(id => get(db, workspace, id, item, undefined, false, scopedRead));
       if (allItems && hasItems(db)) {
         for (const history of [...result]) {
           const list = db.prepare(`SELECT item FROM (
@@ -179,7 +183,44 @@ export function histories(root: string, workspace: string, id?: string, item?: s
   }
 }
 
-export function taskIds(root: string, workspace: string) {
+/** Read task identity and original observations without assembling any work or scan. */
+export function recordedTask<T>(root: string, workspace: string, id: string,
+    read: (task: Task, observations: Iterable<{ item: string; observation: Observation }>) => T): T | undefined {
+  function access(recover: boolean) {
+    const db = open(root, recover);
+    if (!db) return;
+    try {
+      db.exec('BEGIN');
+      if (empty(db)) return;
+      const row = db.prepare("SELECT json_remove(data, '$.scan', '$.incremental') AS data FROM tasks WHERE id=? AND workspace=?")
+        .get(id, workspace);
+      if (!row) return;
+      const task = JSON.parse(row.data as string) as Task;
+      if (task.task !== id || task.workspace !== workspace) return;
+      const checkpoint = scanCheckpoint(db, id);
+      if (checkpoint && checkpoint.phase !== 'ready') return;
+      function* observations(db: DatabaseSync) {
+        if (checkpoint?.phase !== 'ready' || !hasItems(db)) return;
+        const entries = db.prepare(`SELECT o.item, o.data FROM observations o WHERE o.task=? AND (o.item=? OR
+          EXISTS (SELECT 1 FROM scan_work w WHERE w.task=o.task AND w.item=o.item))`);
+        for (const row of entries.iterate(id, task.item)) {
+          yield { item: row.item as string, observation: JSON.parse(row.data as string) as Observation };
+        }
+      }
+      return read(task, observations(db));
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    return access(false);
+  } catch (error) {
+    if ((error as { errcode?: number }).errcode !== 776) throw error;
+    return access(true);
+  }
+}
+
+export function taskIds(root: string, workspace: string, id?: string) {
   function read(recover: boolean) {
     const db = open(root, recover);
     if (!db) return [];
@@ -188,8 +229,8 @@ export function taskIds(root: string, workspace: string) {
       const partitioned = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='scan_chunks'").get();
       const large = partitioned ? `EXISTS (SELECT 1 FROM scan_chunks c WHERE c.task=t.id
         GROUP BY c.task HAVING sum(length(CAST(c.data AS BLOB))) > ${16 * 1024 * 1024})` : '0';
-      return db.prepare(`SELECT id, ${large} AS large FROM tasks t WHERE workspace=? ORDER BY rowid`)
-        .all(workspace).map(row => ({ id: row.id as string, large: !!row.large }));
+      return db.prepare(`SELECT id, ${large} AS large FROM tasks t WHERE workspace=?${id ? ' AND id=?' : ''} ORDER BY rowid`)
+        .all(...(id ? [workspace, id] : [workspace])).map(row => ({ id: row.id as string, large: !!row.large }));
     } finally {
       db.close();
     }
@@ -307,6 +348,44 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
       const groups = new Map<string, WriteGroupReceipt>();
       const complete = new Set<string>();
       const insert = db.prepare('INSERT INTO submissions VALUES (?,?,?,?,?,?)');
+      const edits = formalEdits(batch.baseline ?? []);
+      const competingEdit = db.prepare(`
+        SELECT DISTINCT json_extract(pending.value, '$.item') AS item, accepted.item AS other
+        FROM json_each(?) AS pending
+        JOIN submissions AS accepted ON accepted.task=? AND accepted.revision IS NOT NULL
+          AND accepted.item<>json_extract(pending.value, '$.item')
+        WHERE EXISTS (
+          SELECT 1 FROM json_each(accepted.raw, '$.recordEdits') AS prior
+          WHERE json_extract(prior.value, '$.record')=json_extract(pending.value, '$.record')
+            AND json_extract(prior.value, '$.collection')=json_extract(pending.value, '$.collection')
+            AND json_extract(prior.value, '$.member') IS json_extract(pending.value, '$.member')
+        ) OR (json_extract(pending.value, '$.collection')='claims' AND EXISTS (
+          SELECT 1 FROM json_each(accepted.raw, '$.claims') AS rule
+          CROSS JOIN json_each(rule.value, '$.detail.branches') AS branch
+          WHERE json_extract(rule.value, '$.form')='rule'
+            AND json_extract(branch.value, '$.replaces')=json_extract(pending.value, '$.member')
+        ))
+      `);
+      const accepted = db.prepare('SELECT revision, raw FROM submissions WHERE task=? AND item=? AND revision IS NOT NULL ORDER BY rowid');
+      function conflictingItem(group: WriteBatch['groups'][number]) {
+        const pending = group.submissions.flatMap(({ item, raw }) =>
+          edits(JSON.parse(raw) as Candidate).map(edit => ({ ...edit, item })));
+        if (!pending.length) return undefined;
+        // Historical rows locate a possible owner. Only that item's effective candidate can still hold the member.
+        const live = new Map<string, Set<string>>();
+        for (const match of competingEdit.all(JSON.stringify(pending), task)) {
+          const other = String(match.other);
+          let keys = live.get(other);
+          if (!keys) {
+            const rows = accepted.all(task, other).map(row => ({ revision: Number(row.revision), raw: String(row.raw) }));
+            const sameGroup = group.submissions.find(submission => submission.item === other);
+            if (sameGroup) rows.push({ revision: sameGroup.proposal.revision + 1, raw: sameGroup.raw });
+            keys = new Set(edits(revisions(rows).current).map(formalEditKey));
+            live.set(other, keys);
+          }
+          if (pending.some(edit => edit.item === match.item && keys.has(formalEditKey(edit)))) return match.item;
+        }
+      }
       for (const group of batch.groups) {
         const { id, items } = group;
         if (groups.has(id)) throw new Problem('invalid_arguments', '编写组号重复');
@@ -330,6 +409,14 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
             return { ...item, ref: undefined, status: affected ? 'stale_input' : 'blocked',
               reason: affected ? '工作项的材料或修订已变化' : '同组的其他变更已过期' };
           }) });
+          continue;
+        }
+        const conflict = conflictingItem(group);
+        if (conflict) {
+          groups.set(id, { id, steps, items: items.map(item => ({ ...item, ref: undefined,
+            status: item.item === conflict ? 'stale_input' : 'blocked',
+            reason: item.item === conflict ? '正式维护位置已变化，请按当前授权核对评审' : '同组的其他变更已过期',
+          })) });
           continue;
         }
         const byItem = new Map(group.guards.map(guard => [guard.item, guard]));

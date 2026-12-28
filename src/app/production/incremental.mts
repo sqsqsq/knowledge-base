@@ -1,12 +1,11 @@
 import { canonical, Problem, type History, type Task } from './item.mjs';
-import type { Row, Scan } from '../../knowledge/inventory.mjs';
+import type { Fact, Row, Scan, Work } from '../../knowledge/inventory.mjs';
 import type { Page } from '../../knowledge/records.mjs';
 import { citations, dependencies, owners } from '../../knowledge/ownership.mjs';
 import { revisions } from '../../knowledge/revisions.mjs';
 import { evidenceSource, storedEvidence } from '../../knowledge/merge.mjs';
 import { sourceImpact } from './source-impact.mjs';
-import type { SourceDifference } from './io.mjs';
-import { matchesUseTarget } from '../../knowledge/reconstruction/flow.mjs';
+import type { ScanParts, SourceDifference } from './io.mjs';
 import { compareSurvey, matchesUse, sourceUses } from '../../knowledge/reconstruction/source-survey.mjs';
 import { sourceSurvey, useFingerprint } from './survey.mjs';
 
@@ -33,10 +32,50 @@ export function feedback(input: string): Artifact[] {
   }
 }
 
-function index(source: Scan) {
+type ComparisonScan = Omit<Scan, 'facts' | 'items'> & {
+  facts: Pick<Fact, 'id' | 'test'>[];
+  items: Pick<Work, 'item' | 'evidence' | 'rows' | 'investigation'>[];
+};
+type ComparisonTask = Omit<Task, 'scan'> & { scan?: ComparisonScan };
+type ComparisonHistory = Omit<History, 'task'> & { task: ComparisonTask };
+
+export function comparisonScan(parts: ScanParts, withLocations: boolean, withQueries: boolean): ComparisonScan {
+  const scan: ComparisonScan = { inventory: [], facts: [], locations: [], ranges: [], items: [] };
+  const noEvidence: string[] = [];
+  const links = new Map<string, string[]>();
+  const extra: Row[] = [];
+  function compact(row: Row, matches = row.matches) {
+    const { id, by, kind, target, uses, result, flows, values } = row;
+    const queryRow = withQueries && (kind === 'use' || kind === 'event' || kind === 'message');
+    const value: Row = queryRow ? row : kind === 'exit' ? {
+      id, by, kind, evidence: noEvidence, source: row.source, path: row.path, line: row.line, entry: row.entry,
+      clause: row.clause, when: row.when, returns: row.returns, effects: row.effects, status: row.status,
+      did: row.did, exceptions: row.exceptions, negations: row.negations,
+    } : kind === 'use' ? { id, by, kind, evidence: noEvidence, target, uses, result, flows } :
+      kind === 'state' ? { id, by, kind, evidence: noEvidence, values } : { id, by, kind, evidence: noEvidence };
+    if (matches !== undefined) value.matches = matches;
+    return value;
+  }
+  for (const part of parts.links) {
+    for (const { id, matches } of part.matches) links.set(id, matches);
+    for (const row of part.extra) extra.push(compact(row));
+    if (part.transfers?.length) (scan.transfers ??= []).push(...part.transfers);
+  }
+  for (const chunk of parts.chunks) {
+    for (const row of chunk.inventory) scan.inventory.push(compact(row, links.get(row.id)));
+    for (const { id, test } of chunk.facts) scan.facts.push({ id, test });
+    for (const { discovery: _, ...range } of chunk.ranges) scan.ranges.push(range);
+    if (withLocations) for (const location of chunk.locations) scan.locations.push(location);
+    if (chunk.localObservations?.length) for (const local of chunk.localObservations) (scan.localObservations ??= []).push(local);
+  }
+  for (const row of extra) scan.inventory.push(row);
+  for (const { item, evidence, rows, investigation } of parts.work) scan.items.push({ item, evidence, rows, investigation });
+  return scan;
+}
+
+function index(source: ComparisonScan) {
   const rows = new Map(source.inventory.map(row => [row.id, row]));
   const tests = new Map(source.facts.map(fact => [fact.id, fact.test]));
-  const proofs = new Map(source.locations.map(ref => [ref.id, ref]));
   const items = source.items.flatMap(work => {
     if (work.investigation) return [];
     const related = work.rows.flatMap(id => rows.has(id) ? [rows.get(id)!] : []);
@@ -46,8 +85,7 @@ function index(source: Scan) {
     const decision = { conditions, returns: exit.returns, effects: exit.effects, status: exit.status,
       did: exit.did, exceptions: exit.exceptions, negations: exit.negations };
     const subject = canonical([exit.source, exit.entry, exit.clause]);
-    const proof = work.evidence.map(id => proofs.get(id)!);
-    return [{ work, related, exit, subject, decision, proof }];
+    return [{ work, related, exit, subject, decision }];
   });
   return items;
 }
@@ -59,7 +97,7 @@ function anchor(ref: { source?: string; location?: string; digest?: string }) {
   return canonical([ref.source, ref.location, ref.digest]);
 }
 
-function previousQueries(histories: History[], task: Task, mapping: Map<string, string>): Tracked[] {
+function previousQueries(histories: ComparisonHistory[], task: ComparisonTask, mapping: Map<string, string>): Tracked[] {
   const previous = histories[0]!.task;
   const tracked = new Map<string, { item: string; uses: string; members: string[]; fingerprint?: string; basis?: string[] }>();
   if (previous.goal === task.goal && previous.sources.every(source => task.sources.some(entry => entry.id === source.id))) {
@@ -98,7 +136,7 @@ function previousQueries(histories: History[], task: Task, mapping: Map<string, 
   });
 }
 
-function surveyWork(previous: Task, current: Task, histories: History[], changed: Set<string>,
+function surveyWork(previous: ComparisonTask, current: ComparisonTask, histories: ComparisonHistory[], changed: Set<string>,
     differences: SourceDifference[], unlinked: Set<string>,
     sameMember: (before: Pick<Row, 'source' | 'path'>, after: Pick<Row, 'source' | 'path'>) => boolean) {
   const prior = sourceSurvey(previous.guide, previous.sources, previous.scan!.ranges);
@@ -122,7 +160,7 @@ function surveyWork(previous: Task, current: Task, histories: History[], changed
   const uncertain = new Set(changes.filter(row => row.kind === 'unknown' && !row.path).map(row => row.source));
   const used = new Set<string>();
   const history = new Map(histories.map(entry => [entry.task.item, entry]));
-  const localAt = (task: Task) => Map.groupBy(task.scan!.localObservations ?? [], row => row.site);
+  const localAt = (task: ComparisonTask) => Map.groupBy(task.scan!.localObservations ?? [], row => row.site);
   const oldLocal = localAt(previous);
   const newLocal = localAt(current);
   const localValue = (list: ReturnType<typeof localAt>, site?: string) => (site && list.get(site) || [])
@@ -162,33 +200,38 @@ function surveyWork(previous: Task, current: Task, histories: History[], changed
   return { work, changes, added: newItems.filter(item => !used.has(item.item)).map(item => item.item) };
 }
 
-function files(task: Task) {
+function files(task: ComparisonTask) {
   return new Map(task.sources.flatMap(source => Object.entries(source.files ?? {}).map(([path, version]) =>
     [source.id + '/' + path, version] as const)));
 }
 
-function affected(histories: History[], previous: Page[], pages: Page[], changed: Set<string>, recheck: Set<string>) {
+function affected(histories: ComparisonHistory[], previous: Page[], pages: Page[], changed: Set<string>, recheck: Set<string>) {
   const old = histories[0]!.task;
   const records = pages.map(page => page.record);
   const owner = owners(records);
   const sources = new Set(old.sources.filter(s => [...changed].some(path => path.startsWith(s.id + '/')))
     .map(source => evidenceSource(source.id)));
-  const observations = [...old.scan?.locations ?? [], ...histories.flatMap(history => [
-    ...history.observations, ...history.submissions.flatMap(entry => entry.dependencies),
-  ])];
+  const formalLocations = new Set(records.filter(row => row.type === 'Evidence' && row.source && sources.has(row.source))
+    .map(row => canonical([row.source, row.location])));
+  function* observations() {
+    yield* old.scan?.locations ?? [];
+    for (const history of histories) {
+      yield* history.observations;
+      for (const entry of history.submissions) yield* entry.dependencies;
+    }
+  }
   const locations = new Map<string, Set<string>>();
-  for (const ref of observations) {
-    if (!ref.digest) continue;
+  if (formalLocations.size || records.some(row => row.type === 'Evidence') && recheck.size) for (const ref of observations()) {
+    if (!ref.digest || !formalLocations.size && !recheck.has(ref.id)) continue;
     const record = storedEvidence(ref);
+    if (recheck.has(ref.id)) recheck.add(anchor(record));
     const key = canonical([record.source, record.location]);
+    if (!formalLocations.has(key)) continue;
     const paths = locations.get(key) ?? new Set<string>();
     paths.add(ref.source + '/' + ref.path);
     locations.set(key, paths);
   }
   const impact = new Set<string>();
-  for (const ref of observations) {
-    if (ref.digest && recheck.has(ref.id)) recheck.add(anchor(storedEvidence(ref)));
-  }
   for (const row of records) {
     if (row.type === 'Evidence' && recheck.has(anchor(row))) impact.add(row.id);
     if (row.type === 'Evidence' && row.source && sources.has(row.source)) {
@@ -228,12 +271,27 @@ function affected(histories: History[], previous: Page[], pages: Page[], changed
   return [...impact].sort();
 }
 
-export function incremental(histories: History[], task: Task, reused: string[], previousPages: Page[], pages: Page[],
+function callers(scan: ComparisonScan) {
+  const byTarget = new Map<string, [string, Row['result'], Row['flows']][]>();
+  for (const row of scan.inventory) if (row.kind === 'use') {
+    for (const key of new Set([row.uses, row.target])) if (key !== undefined) {
+      const group = byTarget.get(key) ?? [];
+      group.push([row.id, row.result, row.flows]);
+      byTarget.set(key, group);
+    }
+  }
+  return new Map([...byTarget].map(([key, group]) => [key, canonical(group)]));
+}
+
+export function incremental(histories: ComparisonHistory[], task: ComparisonTask, reused: string[], previousPages: Page[], pages: Page[],
     artifacts: Artifact[], gaps: string[], versions = new Set([histories[0]!.task.knowledge.commit, task.knowledge.commit]),
     unlinkedSources = new Set<string>(), sourceDifferences: SourceDifference[] = []) {
   const previous = histories[0]!.task;
   const old = index(previous.scan!);
   const next = index(task.scan!);
+  const nextBySubject = Map.groupBy(next, entry => entry.subject);
+  const nextByExit = new Map(next.map(entry => [entry.exit.id, entry]));
+  const oldHistories = new Map(histories.map(history => [history.task.item, history]));
   const before = files(previous);
   const after = files(task);
   const changed = new Set([...before.keys(), ...after.keys()].filter(path => !before.get(path) ||
@@ -271,22 +329,33 @@ export function incremental(histories: History[], task: Task, reused: string[], 
   const used = new Set<string>();
   const sourcesChanged = sourceImpact(previous, task, unlinkedSources);
   const fieldEvidence = new Set<string>();
-  const callers = (scan: Scan, target: Row) => scan.inventory
-    .filter(row => matchesUseTarget(row, target.entry?.split('/').at(-1))).map(row => [row.id, row.result, row.flows]);
+  const oldCallers = callers(previous.scan!);
+  const newCallers = callers(task.scan!);
+  const callSignature = (byTarget: ReturnType<typeof callers>, row: Row) => {
+    const name = row.entry?.split('/').at(-1);
+    return name === undefined ? undefined : byTarget.get(name);
+  };
   const exits = old.map(source => {
-    const { exit, subject, decision, proof } = source;
+    const { exit, subject, decision } = source;
     const item = source.work.item;
-    const history = histories.find(entry => entry.task.item === item);
-    const available = next.filter(entry => entry.subject === subject && !used.has(entry.work.item) && sameManagedMember(exit, entry.exit));
-    const direct = available.find(entry => entry.exit.id === exit.id);
-    const matching = available.filter(entry => canonical(entry.decision) === canonical(decision));
-    const sameExit = available.filter(entry => entry.exit.path === exit.path && entry.exit.returns === exit.returns &&
-      canonical(entry.exit.effects) === canonical(exit.effects));
-    const match = direct ?? (matching.length === 1 ? matching[0] : undefined)
-      ?? (sameExit.length === 1 ? sameExit[0] : undefined)
-      ?? (available.length === 1 && available[0]!.exit.path === exit.path ? available[0] : undefined);
+    const history = oldHistories.get(item);
+    const eligible = (entry: typeof source) => !used.has(entry.work.item) && sameManagedMember(exit, entry.exit);
+    const direct = nextByExit.get(exit.id);
+    let match = direct?.subject === subject && eligible(direct) ? direct : undefined;
+    let alternatives = 0;
+    if (!match) {
+      const available = (nextBySubject.get(subject) ?? []).filter(eligible);
+      alternatives = available.length;
+      const signature = canonical(decision);
+      const matching = available.filter(entry => canonical(entry.decision) === signature);
+      const effects = canonical(exit.effects);
+      const sameExit = available.filter(entry => entry.exit.path === exit.path && entry.exit.returns === exit.returns &&
+        canonical(entry.exit.effects) === effects);
+      match = (matching.length === 1 ? matching[0] : undefined) ?? (sameExit.length === 1 ? sameExit[0] : undefined)
+        ?? (available.length === 1 && available[0]!.exit.path === exit.path ? available[0] : undefined);
+    }
     const reasons: string[] = [];
-    if (!match) reasons.push(available.length ? '入口对应不唯一' : '原出口未找到');
+    if (!match) reasons.push(alternatives ? '入口对应不唯一' : '原出口未找到');
     if (match) {
       used.add(match.work.item);
       if (canonical(decision) !== canonical(match.decision)) reasons.push('条件或后果变化');
@@ -295,7 +364,7 @@ export function incremental(histories: History[], task: Task, reused: string[], 
       if (canonical(source.related.map(row => row.matches)) !== canonical(match.related.map(row => row.matches))) {
         reasons.push('连接成员变化');
       }
-      if (canonical(callers(previous.scan!, exit)) !== canonical(callers(task.scan!, match.exit))) reasons.push('调用方变化');
+      if (callSignature(oldCallers, exit) !== callSignature(newCallers, match.exit)) reasons.push('调用方变化');
       const values = (rows: Row[]) => rows.filter(row => row.kind === 'state').map(row => row.values);
       if (canonical(values(source.related)) !== canonical(values(match.related))) reasons.push('状态域变化');
     }
@@ -309,24 +378,25 @@ export function incremental(histories: History[], task: Task, reused: string[], 
     const sourceChange = sourcesChanged.forWork(item, match?.work.item);
     if (differences.get(exit.source!)?.status === 'partial') {
       reasons.push('受管来源差异未查全');
-      for (const ref of proof) fieldEvidence.add(ref.id);
+      for (const ref of source.work.evidence) fieldEvidence.add(ref);
     }
     if (sourceChange.fieldsChanged) {
       reasons.push('受管字段链或已知取值变化');
-      for (const ref of proof) fieldEvidence.add(ref.id);
+      for (const ref of source.work.evidence) fieldEvidence.add(ref);
     }
     if (sourceChange.lineageChanged) reasons.push('来源提交不在已核前驱线上');
     return { previous: item, item: match?.work.item, revision: history?.revisions?.[item] ?? 0,
-      before: decision, after: match?.decision, evidence: proof.map(row => row.id),
-      currentEvidence: match?.proof.map(row => row.id), reasons, result: reasons.length ? '重查' : '没发现影响' };
+      before: decision, after: match?.decision, evidence: source.work.evidence,
+      currentEvidence: match?.work.evidence, reasons, result: reasons.length ? '重查' : '没发现影响' };
   });
   const survey = surveyWork(previous, task, histories, changed, sourceDifferences, unlinkedSources, sameManagedMember);
   const work = [...exits, ...survey.work];
   const mapping = new Map([[previous.item, task.item]]);
   for (const row of work) if (row.item) mapping.set(row.previous, row.item);
   const queries = previousQueries(histories, task, mapping);
+  const changedQueries = new Set(queries.filter(query => query.changed).map(query => query.item));
   for (const row of work) {
-    if (queries.some(query => query.item === row.previous && query.changed)) {
+    if (changedQueries.has(row.previous)) {
       row.reasons.push('反查成员变化');
       row.result = '重查';
     }

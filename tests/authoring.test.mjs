@@ -28,7 +28,8 @@ const { review } = await kit('app/production/review.mjs');
 const { mergeProductionCandidates } = await kit('app/production/coverage.mjs');
 const { selectPreparation } = await kit('app/production/coverage-delivery.mjs');
 const { revisions } = await kit('knowledge/revisions.mjs');
-const { validate } = await kit('app/production/item.mjs');
+const { advance, validate } = await kit('app/production/item.mjs');
+const { evidence } = await kit('knowledge/reconstruction/evidence.mjs');
 const { axes, conditions, exitEvidenceGap, literal, outcome } = await kit('app/production/authoring-observations.mjs');
 const { evaluate } = await kit('knowledge/judgment/conditions.mjs');
 
@@ -827,6 +828,46 @@ test('the selected exit chooses the work item and binds the other item at its ex
   const branch = saved[0].items.find(row => row.id === 'r');
   assert.equal(branch.item, other);
   assert.equal(rulePage(next(both, saved, 'two-after')).claims[0].stage, '交付');
+});
+
+test('repeated cross-item evidence keeps one dependency guard without repeating work-item evaluation', () => {
+  function compile(count) {
+    const root = { workspace: 'gallery-workspace', task: 'gallery-guide', goal: '编写展厅导览须知', version: 'fixture',
+      guide: 'fixture', knowledge: { status: 'not_configured' } };
+    const source = { id: 'guide', root: 'guide', kind: 'directory' };
+    const definition = evidence(root.task, source.id, 'guide.md', '1-1', 'v1', '展厅导览由服务台登记。');
+    const routes = evidence(root.task, source.id, 'guide.md', '2-2', 'v1', '团体与个人分别登记。');
+    let dependencyEvaluations = 0;
+    const tracked = Object.defineProperty({ ...source }, 'limits', { get() {
+      dependencyEvaluations++;
+      return [];
+    } });
+    const holder = { task: { ...root, item: 'material', sources: [tracked] }, observations: [definition, routes], submissions: [] };
+    const writer = { task: { ...root, item: 'draft', sources: [source] }, observations: [], submissions: [] };
+    const basis = [definition.id, routes.id];
+    const groups = successful({ histories: [writer, holder], baseline: [], revision: 'draft' }, {
+      request: 'gallery-notes', at: 'draft', mode: 'apply', intents: [
+        { id: 'owner', op: 'object', item: 'draft', group: 'guide', name: '展厅导览', type: 'Capability', basis },
+        ...Array.from({ length: count }, (_, index) => ({ id: 'claim-' + index, op: 'claim', item: 'draft', group: 'guide',
+          target: '@owner', text: '导览登记位置 ' + (index + 1) + ' 待核对。', basis })),
+        { id: 'follow-up', op: 'note', item: 'draft', text: '另核下一次接待安排。', basis },
+      ],
+    });
+    const evaluations = dependencyEvaluations;
+    const { input, revision } = advance(holder).next;
+    assert.deepEqual(groups[0].guards.filter(guard => guard.item === 'material'), [{ item: 'material', input, revision }]);
+    assert.deepEqual(groups[1].guards.map(guard => [guard.item, guard.revision]), [['draft', 1]]);
+    for (const group of groups) {
+      assert.deepEqual(group.submissions[0].dependencies, [definition, routes]);
+    }
+    const { claims } = JSON.parse(groups[0].submissions[0].raw);
+    assert.deepEqual(claims.map(claim => claim.evidence), Array.from({ length: count + 1 }, () => basis));
+    assert.deepEqual(groups.map(group => group.submissions[0].proposal.revision), [0, 1]);
+    assert.deepEqual(groups[1].requires, ['guide']);
+    return evaluations;
+  }
+
+  assert.equal(compile(4), compile(1));
 });
 
 test('an old rule keeps its guard, dependent branch, and public limitation after an exact text correction', () => {

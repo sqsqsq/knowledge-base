@@ -5,6 +5,7 @@ import type { Clause, Field, RecordPage } from '../records.mjs';
 import type { EdgeV2, MemberV2, RuleContextV2, RuleV2 } from '../../ports/reading.mjs';
 import type { FormalIdentity, FormalMember, FormalOrigin, ProjectedPayload,
   ProjectionEvent, ProjectionSource, ProjectionState } from '../../ports/projection.mjs';
+import { projectedEvidenceIncomplete } from '../../ports/projection.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
 import { clauseId, fieldId, identities, localId } from './formal-identity.mjs';
 
@@ -123,7 +124,8 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
     }
   }
   function writeMember(identity: FormalIdentity, origin: FormalOrigin, type: string, label: string,
-      payload: ProjectedPayload, accesses: string[], limited: boolean, aliases: string[] = [], searchText?: string): ProjectionEvent {
+      payload: ProjectedPayload, accesses: string[], limited: boolean, aliases: string[] = [],
+      searchText?: string): Extract<ProjectionEvent, { kind: 'member' }> {
     const member: MemberV2 = { id: identity.id, ref: identity.ref, page: identity.page, kind: identity.kind,
       revision: origin.revision, digest: digest(canonical(payload)), type, name: lex(label) };
     state.markMember(member.id);
@@ -193,7 +195,9 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
       const payload = { clause: labeled, evidence: exact([...evidence.found, ...effectiveProof.found, ...frame.evidence.found]),
         point: { controls: editable.controls, event: editable.event, stage: editable.stage } };
       const identity = source.lookup(id)!;
-      yield writeMember(identity, origin, record.type, clause.label ?? clause.id, payload, accesses, readLimited);
+      const member = writeMember(identity, origin, record.type, clause.label ?? clause.id, payload, accesses, readLimited);
+      if (missingProof) member.value[projectedEvidenceIncomplete] = true;
+      yield member;
       const data: Omit<RuleV2, 'member' | 'priorities'> = { clause: labeled, rule: editable, evidence: payload.evidence, context: frame.context };
       // The row also carries the independent clause text/context for fetch. Only rulesFor uses the point marker.
       yield { kind: 'rule', value: { id, controls: pointRule ? control?.id ?? '' : undefined,
@@ -219,8 +223,10 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
       if (!safe) continue;
       const premise = identity.kind === 'premise' && 'text' in item && typeof item.text === 'string'
         ? { id: item.id, ref: identity.ref, text: item.text, evidence: exact(evidence.found) } : undefined;
-      yield writeMember(identity, origin, record.type, 'name' in item ? item.name : item.id,
+      const member = writeMember(identity, origin, record.type, 'name' in item ? item.name : item.id,
         { evidence: exact(evidence.found), premise, field }, [...ids(evidence.access), ...ids(target.found)], !evidence.complete);
+      if (field && !evidence.complete) member.value[projectedEvidenceIncomplete] = true;
+      yield member;
     }
   }
   function* addEdge(owner: string, start: string, finish: string, relation: string, reference: string, evidence: string[],

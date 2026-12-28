@@ -117,6 +117,28 @@ test('real continuation keeps same-input facts and details page separately acros
   assert.throws(() => useCheckPage({ ...binding, scope: 'other-grant' }, full, options), { result: 'out_of_scope' });
 });
 
+test('every emitted action can reach its actual item, even after the short list is full', () => {
+  const items = Array.from({ length: 8 }, (_, i) => checked('observed-' + i, {
+    kind: 'source', observation: 'incomplete', coverage: 'limited',
+    position: { source: 'authorized', snapshot: 'fixed', path: 'original.txt', lines: (i + 1) + '-' + (i + 1) },
+  }));
+  const actions = items.map(item => ({ id: item.id, kind: 'agent', reason: '核对原位。' }));
+  const run = advanceUseCheck({ ...frame, items, actions, capabilities: ['agent'], coverage: 'limited' });
+  const short = new Set(run.summary.items.map(item => item.id));
+  const follow = run.summary.next.flatMap(action => action.locate ?? []);
+  assert.ok(follow.length, 'exercise action targets outside the short list');
+  for (const id of run.summary.next.flatMap(action => action.items)) {
+    if (short.has(id)) continue;
+    const locate = follow.find(row => row.id === id);
+    assert.ok(locate, id);
+    const { review } = useCheckPage(binding, run, { section: locate.section, cursor: locate.cursor });
+    assert.equal(review.records.find(record => record.key === 'id')?.value, id);
+  }
+  const former = follow[0];
+  const moved = { ...run, items: run.items.slice().reverse() };
+  assert.throws(() => useCheckPage(binding, moved, { section: former.section, cursor: former.cursor }), { result: 'stale_input' });
+});
+
 test('a narrowed grant hides earlier facts and rejects their computation cursor', () => {
   const publicFact = checked('neighbor');
   const old = advanceUseCheck({ ...frame, items: [publicFact, checked('private')], remaining: 2, sourceCursor: 'continue' });

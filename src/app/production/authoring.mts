@@ -9,9 +9,10 @@ import { objectType, relation } from '../../knowledge/model/vocabulary.mjs';
 import { fieldWithdrawalPending, mergeCandidates, storedEvidence } from '../../knowledge/merge.mjs';
 import { normalizeEffect, scalar } from '../../knowledge/model/semantics.mjs';
 import { clauseUse } from '../../knowledge/projection/clauses.mjs';
+import { fixedRevision, localId } from '../../knowledge/projection/formal-identity.mjs';
 import { revisions } from '../../knowledge/revisions.mjs';
 import { ordinaryKey, type Candidate, type Claim, type RecordEdit } from '../../knowledge/reconstruction/revisions.mjs';
-import { advance, localReading, locations, validate, type History, type Observation } from './item.mjs';
+import { historySteps, localReading, locations, validate, type History, type Observation } from './item.mjs';
 import { review } from './review.mjs';
 import { normalizeWriteRequest } from './authoring-form.mjs';
 import { candidateReferences, rowReference, selectionKey, selections, short,
@@ -36,10 +37,6 @@ const editOps = new Set(['rename', 'replace', 'withdraw', 'challenge']);
 const same = (left: unknown, right: unknown) => canonical(left) === canonical(right);
 const unique = (values: string[]) => [...new Set(values)];
 const current = (history: History) => revisions(history.submissions).current;
-const guard = (history: History) => {
-  const { item, input, revision } = advance(history).next;
-  return { item, input, revision };
-};
 
 function kind(value = 'observation') {
   if (!businessKinds.includes(value)) throw new WriteIssue('unsupported', '请使用已登记的事实性质，批准由原入口核验');
@@ -93,6 +90,50 @@ function failed(id: string, intent: WriteIntent, status: WriteItem['status'], re
   return { id: intent.id, group: id, status, reason };
 }
 
+function selectReference(context: AuthoringContext, available: Selected[], value: string, kind?: Selected['view']['kind'], preferred?: string) {
+  const suitable = available.filter(row => !kind || row.view.kind === kind);
+  const exact = suitable.filter(row => row.view.ref === value || row.observation?.id === value || row.row?.id === value);
+  const version = fixedRevision(value);
+  const formal = !exact.length && kind !== 'evidence' ? available.filter(row =>
+    row.formal && (version ? row.formal.ref === value : row.formal.id === value)) : [];
+  if (!exact.length) {
+    if (kind === 'evidence' && (version || context.baseline.some(({ record }) => record.type === 'Evidence' && record.id === value))) {
+      throw new WriteIssue('needs_evidence', '正式读口引用不能用作本次写入依据，请用 read 取得当前工作项获准的原位并填写 basis');
+    }
+    if (version && version !== context.histories[0]?.task.knowledge.commit) {
+      throw new WriteIssue('stale_input', '正式目标版本与本次固定知识版本不符，请从当前正式读口重新取得目标');
+    }
+    if (version && !formal.length) {
+      throw new WriteIssue('stale_input', '本次可写范围未能确认此正式目标及成员版本，请核当前正式读口和评审');
+    }
+    if (kind !== 'evidence' && !formal.length && value.includes('/') && available.some(row =>
+      row.formal && value.startsWith(localId(row.formal.page, '')))) {
+      throw new WriteIssue('stale_input', '本次可写范围未能确认此正式成员，请核当前正式读口和评审');
+    }
+  }
+  const identified = kind ? formal.filter(row => row.view.kind === kind) : formal;
+  if (formal.length && !identified.length) throw new WriteIssue('unsupported', '正式目标的成员类型不适用于本次操作');
+  const expiredShort = /^(?:object|registered(?:-[a-z]+)?|claim|clause|link|field|basis|action|state|exit|message)-[a-f0-9]{20}$/i.test(value);
+  const matches = exact.length ? exact : identified.length ? identified : expiredShort ? [] :
+    suitable.filter(row => row.view.name === value || row.aliases?.includes(value));
+  const chosen = preferred ? matches.find(row => row.view.item === preferred) : undefined;
+  if (chosen?.row && exact.length && exact.every(row => row.row?.id === chosen.row!.id)) return { selected: chosen };
+  const byMember = new Map(matches.map(row => [selectionKey(row), row]));
+  if (byMember.size === 1) return { selected: chosen ?? [...byMember.values()][0]!, formal: identified.length > 0 };
+  if (byMember.size > 1) {
+    const issue = new WriteIssue('ambiguous', '多个当前位置匹配“' + value + '”，请指定实际业务引用');
+    throw Object.assign(issue, { choices: matches.map(row => row.view) });
+  }
+  if (kind === 'evidence') {
+    const refs = value.trim().split(/[,，、\s]+/);
+    if (refs.length > 1 && refs.every(ref => /^(?:basis-[a-f0-9]{20}|[a-f0-9]{64})$/i.test(ref))) {
+      throw new WriteIssue('ambiguous', 'basis 或 stage-basis 每行只填一个依据编号，多条请重复原字段。进程内每个数组元素放一个编号。');
+    }
+  }
+  const expired = /^(?:object|registered|claim|clause|link|field|basis|action|state|exit|message)-/.test(value);
+  throw new WriteIssue(expired ? 'stale_input' : 'needs_evidence', '在当前可用范围未核实“' + value + '”');
+}
+
 function recordChange(intent: WriteIntent, selected: Selected, basis: Basis, to?: string): RecordEdit {
   const record = selected.page!;
   const collection = selected.collection ?? 'name';
@@ -119,7 +160,8 @@ function recordChange(intent: WriteIntent, selected: Selected, basis: Basis, to?
 }
 
 function compileGroup(context: AuthoringContext, histories: History[], id: string, intents: WriteIntent[],
-    contested: ReadonlySet<string>, frozen: ReturnType<typeof draftOptions>): { group: WriteGroup; after: History[] } {
+    contested: ReadonlySet<string>, frozen: ReturnType<typeof draftOptions>, steps: ReturnType<typeof historySteps>,
+    observeEdit?: (intent: WriteIntent, selected: Selected) => void): { group: WriteGroup; after: History[] } {
   const available = selections({ ...context, histories });
   const explicit = new Map<string, Selected>();
   const drafts = new Map<string, Draft>();
@@ -132,6 +174,24 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
   const promotions = new Map<string, { intent: string; identity: Identity; evidence: string[] }>();
   const linkedDrafts = new Set<string>();
   const sharedEdits: { intent: string; record: string; member: string; choice: Selected; operation: string }[] = [];
+  let before: ReturnType<typeof mergeCurrent> | undefined;
+  const currentChanges = () => before ??= mergeCurrent(histories, baseline, context.vocabulary);
+
+  function requireFormalTarget(selected: Selected) {
+    if (context.hiddenSubmissions) {
+      throw new WriteIssue('denied', '本次可见范围不足以确认正式目标的当前候选，请按获准评审核定目标');
+    }
+    const page = selected.page!;
+    const { member, collection } = selected;
+    const changes = currentChanges();
+    const blocked = changes.blocked?.some(row => row.record === page.id && (!row.member || row.member === member?.id));
+    const after = changes.modified.find(change => change.id === page.id)?.after;
+    if (blocked || after && (!same([page.identity, page.type, page.approval], [after.identity, after.type, after.approval]) ||
+      (collection ? !same(member, after[collection]?.find(row => row.id === member?.id)) :
+        !same([page.name, page.aliases], [after.name, after.aliases])))) {
+      throw new WriteIssue('stale_input', '正式目标在本次候选中已有变更或尚未核定，请重新核对当前评审中的维护位置');
+    }
+  }
 
   function select(value: string, kind?: Selected['view']['kind'], preferred?: string): Selected {
     if (value.startsWith('@')) {
@@ -140,31 +200,13 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
       if (kind && selected.view.kind !== kind) throw new WriteIssue('ambiguous', value + ' 所指的业务类型不同');
       return selected;
     }
-    const suitable = available.filter(row => !kind || row.view.kind === kind);
-    const exact = suitable.filter(row => row.view.ref === value || row.observation?.id === value || row.row?.id === value);
-    const matches = exact.length ? exact : suitable.filter(row => row.view.name === value || row.aliases?.includes(value));
-    const chosen = preferred ? matches.find(row => row.view.item === preferred) : undefined;
-    if (chosen?.row && exact.length && exact.every(row => row.row?.id === chosen.row!.id)) return chosen;
-    const byMember = new Map(matches.map(row => [selectionKey(row), row]));
-    if (byMember.size === 1) return chosen ?? [...byMember.values()][0]!;
-    if (byMember.size > 1) {
-      const issue = new WriteIssue('ambiguous', '多个当前位置匹配“' + value + '”，请指定实际业务引用');
-      throw Object.assign(issue, { choices: matches.map(row => row.view) });
-    }
-    if (kind === 'evidence') {
-      const refs = value.trim().split(/[,，、\s]+/);
-      if (refs.length > 1 && refs.every(ref => /^(?:basis-[a-f0-9]{20}|[a-f0-9]{64})$/i.test(ref))) {
-        throw new WriteIssue('ambiguous', 'basis 或 stage-basis 每行只填一个依据编号，多条请重复原字段。进程内每个数组元素放一个编号。');
-      }
-    }
-    const expired = /^(?:object|registered|claim|clause|link|field|basis|action|state|exit|message)-/.test(value);
-    throw new WriteIssue(expired ? 'stale_input' : 'needs_evidence', '在当前可用范围未核实“' + value + '”');
+    const { selected, formal } = selectReference(context, available, value, kind, preferred);
+    if (formal) requireFormalTarget(selected);
+    return selected;
   }
 
-  function depends(history: History) {
-    const step = advance(history);
+  function dependOn(history: History) {
     dependencies.set(history.task.item, history);
-    return step;
   }
 
   function draftFor(intent: WriteIntent, preferred?: History, evidence?: History) {
@@ -178,7 +220,8 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     }
     const existing = drafts.get(selected);
     if (existing) return existing;
-    const { next } = depends(history);
+    const next = steps.guard(history);
+    dependOn(history);
     const { workspace, task, item } = history.task;
     const draft: Draft = { history, written: new Map(), deps: new Map(), candidate: {
       workspace, task, item, input: next.input, revision: next.revision, authoring: true,
@@ -193,7 +236,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
       const entry = select(reference, 'evidence', draft.history.task.item);
       const observation = entry.observation!;
       const source = entry.history!;
-      depends(source);
+      dependOn(source);
       refs.set(observation.id, observation);
       draft.deps.set(observation.id, observation);
       if (reread && !passages.has(observation.id)) {
@@ -214,7 +257,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     if (selected.page) return selected.page.id;
     const claim = selected.claim!;
     const owner = selected.history!;
-    depends(owner);
+    dependOn(owner);
     if (owner.task.item !== draft.history.task.item || !draft.candidate.claims?.includes(claim)) {
       // A cross-item copy binds the identity and its proof. Its title is maintained by the originating item.
       const detail = claim.detail as ObjectDetail;
@@ -390,7 +433,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
       const action = row.kind === 'event' && row.name === event && row.on === target && row.scope === scope;
       const state = row.kind === 'state' && row.owner === target && (!row.forEvent || row.forEvent === event);
       if (!action && !state) continue;
-      depends(history);
+      dependOn(history);
       evidenceFor(draft, row.evidence);
       addRow(draft, row);
       own.add(row.id);
@@ -473,7 +516,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
       if (inventory(draft).some(message)) continue;
       const source = [...available, ...explicit.values()].find(selected => selected.row?.by === 'read' && message(selected.row));
       if (!source?.row || !source.history) continue;
-      depends(source.history);
+      dependOn(source.history);
       evidenceFor(draft, source.row.evidence);
       addRow(draft, source.row);
     }
@@ -630,6 +673,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         throw new WriteIssue('needs_evidence', '请给出当前工作项已登记的原位依据');
       }
       if (selected && editOps.has(intent.op) && intent.op !== 'challenge') {
+        observeEdit?.(intent, selected);
         if (revised.has(selected.view.ref) || contested.has(intent.id)) {
           throw new WriteIssue('contradiction', '同一原版有多个编辑，请先决定应采用的变更');
         }
@@ -814,7 +858,8 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     }
   }
 
-  const group: WriteGroup = { id, items, submissions: [], guards: [...dependencies.values()].map(guard), gaps };
+  const group: WriteGroup = { id, items, submissions: [], guards: [...dependencies.values()].map(steps.guard), gaps };
+  if (observeEdit) return { group, after: histories };
   function rollback(reason: string) {
     group.items = group.items.map(result => result.status === 'preview' ?
       { ...result, status: 'blocked', reason, ref: undefined } : result);
@@ -865,7 +910,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         }
       }
     }
-    const before = mergeCurrent(histories, baseline, context.vocabulary);
+    const before = currentChanges();
     const changes = mergeCurrent(after, baseline, context.vocabulary);
     const conflict = changes.conflicts.find(row => !before.conflicts.some(old => same(row, old)));
     if (conflict) throw new WriteIssue('contradiction', '合并后的同一业务位置有不同含义，请核对原值和作用范围');
@@ -881,7 +926,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     }
     if (newBlocks.some(row => row.reason === 'pending')) throw new WriteIssue('needs_evidence', '编辑影响的业务位置或依赖尚未核实');
     for (const history of pending.values()) {
-      const report = review([history], [], false, baseline);
+      const report = review([history], [], false, baseline, steps.advance(history));
       const known = new Set(drafts.get(history.task.item)?.candidate.claims?.flatMap(claim =>
         claim.form === 'rule' ? (claim as Rule).detail.branches.map(branch => branch.id) : []) ?? []);
       const mismatch = report.checks.exits.too_coarse.find(row => known.has(row.branch) && row.state === 'contradiction');
@@ -909,20 +954,43 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
   }
 }
 
-export function compileWrite(context: AuthoringContext, input: WriteRequest): WriteGroup[] {
+export function compileWrite(context: AuthoringContext, input: WriteRequest, steps = historySteps()): WriteGroup[] {
   const request = normalizeWriteRequest(input);
   const groups = Map.groupBy(request.intents, intent => intent.group ?? intent.id);
   if (request.at !== context.revision) return [...groups].map(([id, intents]) => ({ id, guards: [], submissions: [], gaps: [],
     items: intents.map(intent => failed(id, intent, 'stale_input', '编写前版已变化，请回读当前修订和业务指向')),
   }));
-  const edited = Map.groupBy(request.intents.filter(intent => editOps.has(intent.op) && intent.op !== 'challenge' && intent.target), intent => intent.target!);
-  const contested = new Set([...edited.values()].filter(rows => rows.length > 1).flatMap(rows => rows.map(row => row.id)));
+  const edits = request.intents.filter(intent => editOps.has(intent.op) && intent.op !== 'challenge' && intent.target);
+  const available = edits.length > 1 ? selections(context) : [];
+  const edited = Map.groupBy(edits.filter(intent => !intent.target!.startsWith('@')), intent => {
+    const target = intent.target!;
+    if (!available.length) return target;
+    try {
+      return selectReference(context, available, target, undefined, intent.item ?? context.item).selected.view.ref;
+    } catch (error) {
+      if (!(error instanceof WriteIssue)) throw error;
+      return target;
+    }
+  });
   const frozen = request.intents.some(intent => intent.op === 'select') ? draftOptions(context) : new Map();
+  const editGroups = Map.groupBy(edits, intent => intent.group ?? intent.id);
+  if (editGroups.size > 1) for (const [id, members] of editGroups) {
+    if (!members.some(intent => intent.target!.startsWith('@'))) continue;
+    // Resolve group-local outputs with the same compiler before applying any group's edits.
+    compileGroup(context, [...context.histories], id, groups.get(id)!, new Set(), frozen, steps, (intent, selected) => {
+      if (!intent.target?.startsWith('@')) return;
+      const key = selected.view.ref;
+      const matches = edited.get(key) ?? [];
+      matches.push(intent);
+      edited.set(key, matches);
+    });
+  }
+  const contested = new Set([...edited.values()].filter(rows => rows.length > 1).flatMap(rows => rows.map(row => row.id)));
   let histories = [...context.histories];
   const lastWriter = new Map<string, string>();
   const results: WriteGroup[] = [];
   for (const [id, intents] of groups) {
-    const { group, after } = compileGroup(context, histories, id, intents, contested, frozen);
+    const { group, after } = compileGroup(context, histories, id, intents, contested, frozen, steps);
     group.requires = unique(group.guards.flatMap(step => lastWriter.get(step.item) ?? []));
     for (const submission of group.submissions) lastWriter.set(submission.item, id);
     histories = after;

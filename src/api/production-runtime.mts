@@ -11,7 +11,7 @@ import { inspect } from '../adapters/workspace/inspection.mjs';
 import { installed } from '../adapters/workspace/installed.mjs';
 import { processingFingerprint } from '../adapters/workspace/processing.mjs';
 import { openScan } from '../adapters/workspace/scan-store.mjs';
-import { commitWrite, createTask, histories, readWrite, record, savePreparation, submit, taskIds } from '../adapters/workspace/tasks.mjs';
+import { commitWrite, createTask, histories, readWrite, record, recordedTask, savePreparation, submit, taskIds } from '../adapters/workspace/tasks.mjs';
 import { trialStore } from '../adapters/workspace/try-read-store.mjs';
 import { directory, load, retired, save } from '../adapters/workspace/registration.mjs';
 import { migrate } from '../adapters/workspace/migration.mjs';
@@ -40,8 +40,9 @@ export function productionRuntime(root: string, provided?: Ports, init = false):
       return digest(canonical(values));
     },
     feedbackText: path => new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path)),
-    taskIds: workspace => taskIds(root, workspace),
-    histories: (workspace, id, item, all) => histories(root, workspace, id, item, all),
+    taskIds: (workspace, id) => taskIds(root, workspace, id),
+    histories: (workspace, id, item, all, read) => histories(root, workspace, id, item, all, read),
+    recordedTask: (workspace, id, read) => recordedTask(root, workspace, id, read),
     create: (task, plan) => createTask(root, task, plan),
     scan: (workspace, task) => openScan(root, workspace, task),
     record: (task, observation) => record(root, task, observation),

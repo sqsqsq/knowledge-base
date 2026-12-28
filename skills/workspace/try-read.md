@@ -1,14 +1,22 @@
 # 在评审前试读候选
 
-完成一项有依据的提交后，用实际岗位的问题试读。例如“设备领用时，交付人员应保留哪份记录”。先从评审摘要看当前候选是否可读。工作区命令是作者自查入口。
+完成有依据的提交后，可用读者原先要解决的问题试读。先从评审摘要确认当前候选。工作区命令是作者自查入口。
 
 ## 作者使用复核
 
-工作区安装声明 `useCheckV: 1` 时，正常操作可返回 `useCheck`。先看它核的是基线、候选还是准备件，再查实际观察、覆盖和限制。原 `result` 说明原操作。复核提示里的原题实际所得与后续补查分别使用。已有反馈时可自主追查和反驳，不需要另起会话或按固定题单回答。
+工作区安装声明 `useCheckV: 1` 时，正常操作可返回 `useCheck`。先看主体是基线、候选还是准备件，再看原回执和实际观察。读回项的 `after.level` 区分取得正文 `content`、只有入口或引用 `location`、暂未取得材料 `unobserved`。有正文时看 `after.fragments` 和裁剪标志。精读或换用途取得的材料按各自的回包使用。
 
-续做当前候选用 `kb.cmd try-read <任务> --check --json`。查当前主体的明细用 `kb.cmd try-read <任务> --check --section /items --page-size 20 --json`。省略 `subject` 时选当前可读候选，没有可读候选时选固定的 K 基线。回包里的 `baseline` 是主体状态，基线复核请求省略 `subject`。
+普通取件或成功保存后，若回包附带 `useCheck`，可按需单独展开 `useCheck.items` 和 `useCheck.next`，看会改变本次判断的原句。正常 `write` 可优先取 `--summary` 回包。有 `after.excerpts` 时可直接看片段，只有定位时按同版明细或普通 `read` 回原文。线索若涉及多个取值或后果，核清哪些来自同一次动作，以及各自的作用对象。需登记依据时用 `read` 回包的 `evidence`。已有依据足够时可以直接交付。
 
-确需补充题目或已有依据时，用 `--check --request-file -` 送完整 UTF-8 JSON。执行正文填本次 `requestId` 和同一主体的 `useCheck.at`，可附 `questions`。`sources` 填 `read` 回包的 `evidence` 引用。`uses` 填安装方通过受管 `useFeedback` 接入且当前获准的用法引用，普通工作区省略。换题或换内容用新请求号，换版或失权时先重查。额外建议可在当前进程设 `KB_USE_CHECK_SUGGESTIONS=0` 收起。
+若写前反馈提示旧依据值得重看，先看关联的是哪一句、当前有无同版材料、原位是否已实际复读。版本差异是补查线索。依当前获准原文决定保留、补充或订正。
+
+当前普通工作区支持 `--check --evidence` 时，可用 `kb.cmd try-read <任务> --check --evidence <引用> --json` 从同一任务刚取到的原件段继续查。若 `read` 在具体线索旁给出了精确续查方式，可用同一次取证的引用加 `--probe <局部线索号>`，接着查那条线索。简写使用当前默认复核主体，与请求正文、续算游标和明细分页分别调用。已有可用原式时直接使用即可，也可自行补读获准原文。
+
+若 `next[].locate[]` 给出 `section` 与 `cursor`，可用 `try-read <任务> --check --section <分段> --cursor <定位游标> --request-file - --json` 直达该条。请求正文用同一回包的 `at`，准备件同时带原 `subject`，省略页长。明细的 `review.records` 按对象字段返回，从 `key` 为 `id` 的记录核对目标编号。定位失效时重取摘要。
+
+续做当前候选用 `kb.cmd try-read <任务> --check --json`。新登记的同版原件也可在未改稿时参与无旧游标的复核。查当前主体的明细用 `kb.cmd try-read <任务> --check --section /items --page-size 20 --json`。回包为 `baseline` 时也省略 `subject`。沿旧计算游标续做时，若 `useCheck.newMaterial: true`，完成原队列后再无正文调用，按当前材料重选受影响的工作。
+
+确需补充题目或已有依据时，用 `--check --request-file -` 送完整 UTF-8 JSON。执行正文填本次 `requestId` 和同一主体的 `useCheck.at`，可附 `questions`。`sources` 填本任务 `read` 回包的 `evidence` 引用。当前入口支持精确选择时，可在只传一个 `sources` 引用的请求中加 `probe`，填该次取证给出的局部线索号。`uses` 填安装方通过受管 `useFeedback` 接入且当前获准的用法引用，普通工作区省略。换题或换内容用新请求号，换版或失权时先重查。可用 `KB_USE_CHECK_SUGGESTIONS=0` 收起 Agent 和提问建议，实际观察、主动复核及续算仍可用。
 
 ### 续算准备件与只读明细
 
@@ -97,7 +105,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $OutputEncoding
 .\kb.cmd review $task --summary --json
 
-$question = '{"op":"ask","requestId":"first","questions":[{"id":"q1","question":"设备领用的交付怎样记录？","role":"交付人员","purpose":"explain"}]}'
+$question = '{"op":"ask","requestId":"first","questions":[{"id":"q1","question":"预约确认需要哪些材料？","role":"经办人","purpose":"explain"}]}'
 $first = $question | .\kb.cmd try-read $task --request-file - --json | ConvertFrom-Json
 $first | ConvertTo-Json -Depth 20
 ```
@@ -140,9 +148,9 @@ $answerRequest = @{
   requestId = 'answer-1'
   questionId = 'q1'
   revision = $first.revision
-  answer = '自助柜交付时保留电子签收记录。'
+  answer = '预约确认时保留申请单和确认记录。'
   refs = @($detail.results[0].items[0].member.ref)
-  unresolved = @('离线补发的记录要求待核。')
+  unresolved = @('临时取消的记录要求待核。')
 }
 $answerRequest | ConvertTo-Json -Depth 6 -Compress |
   .\kb.cmd try-read $task --request-file - --json

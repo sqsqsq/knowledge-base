@@ -5,10 +5,12 @@ export type Expression = {
 };
 export type Statement = Span & {
   kind: string; text: string; value?: Expression; target?: Expression;
-  yes?: Statement[]; no?: Statement[]; regions?: Statement[][];
+  yes?: Statement[]; no?: Statement[]; regions?: Statement[][]; catches?: Span[];
 };
-export type Procedure = Span & { name: string; params: string[]; body: Statement[]; role?: string };
-export type Program = { procedures: Procedure[]; gaps: (Span & { why: string; affects?: string })[] };
+export type Procedure = Span & { name: string; params: string[]; body: Statement[]; role?: string;
+  positional?: string[]; keywords?: string[] };
+export type Declaration = Span & { owner: string; name: string; mentions: string[] };
+export type Program = { procedures: Procedure[]; gaps: (Span & { why: string; affects?: string })[]; declarations?: Declaration[] };
 
 
 export type EvidenceLocation = {

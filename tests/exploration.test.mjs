@@ -205,8 +205,10 @@ test('the launcher exposes original navigation and ordinary feedback through the
   const nonRoot = run(['read', built.task, '--item', otherItem.item, '--source', 'client', '--path', 'dispatch.mjs']);
   assert.match(nonRoot.content, /repo\.save\(record\)/);
   assert.equal(normal.current.parsed.status, 'partial');
-  assert.equal(nonRoot.current.parsed.status, 'not_in_loaded_inventory');
+  assert.equal(nonRoot.current.parsed.status, 'partial');
   assert.equal(nonRoot.current.parsed.scope, 'loaded_work_items');
+  const staged = nonRoot.current.exits.records.find(row => row.line === 5);
+  assert.deepEqual(staged?.effects?.writes, [{ owner: 'record.flag', value: 'staged' }]);
   const ordinary = run(['review', built.task]);
   assert.ok(ordinary.current.alternatives.records.some(row => row.returns === 'QUEUED'));
   const summary = run(['review', built.task, '--summary']);

@@ -2,6 +2,7 @@ import { validateTrialQuestions } from './try-read.mjs';
 import { validateReviewOutput } from '../app/production/review-output.mjs';
 import type { UseCheckNote, UseCheckPage, UseCheckRequest, UseCheckSelection, UseCheckTarget } from '../ports/use-check.mjs';
 import { Problem } from '../shared/values.mjs';
+import { validProbeSelection } from './workspace-request.mjs';
 
 function bad(): never {
   throw new Problem('invalid_arguments', '使用复核请求格式无效');
@@ -53,8 +54,10 @@ export function parseUseCheck(input: unknown, requestFile: string | undefined, p
     return { mode: 'page', page, selector: value as UseCheckSelection };
   }
   if (!text(value.requestId, 128) ||
-      !only(value, ['requestId', 'at', 'subject', 'questions', 'sources', 'uses', 'notes', 'cursor'])) bad();
+      !only(value, ['requestId', 'at', 'subject', 'questions', 'sources', 'uses', 'notes', 'cursor', 'probe'])) bad();
   if (value.cursor !== undefined && (!text(value.cursor) || !only(value, ['requestId', 'at', 'subject', 'cursor']))) bad();
+  if (value.probe !== undefined && (!Array.isArray(value.sources) || value.sources.length !== 1 ||
+      !validProbeSelection(value.sources[0], value.probe))) bad();
   if (value.questions !== undefined && !validateTrialQuestions(value.questions) ||
       value.sources !== undefined && !refs(value.sources) || value.uses !== undefined && !refs(value.uses) ||
       value.notes !== undefined && !notes(value.notes)) bad();

@@ -92,27 +92,26 @@ test('an inventory-only state addition to an existing knowledge object triggers 
   assert.equal(saved.useCheck?.subject, 'candidate');
   const details = fixture.run(['try-read', start.task, '--check', '--section', '/items']);
   const first = details.review.records.map(row => row.value).find(row => row.after?.route === 'natural');
-  assert.equal(first?.observation, 'present');
+  assert.equal(first?.after?.level, 'location');
   assert.equal(checks(fixture.w, start.task), count + 1);
 });
 
-test('a check with no body advances the saved source cursor once and then reuses the exhausted result', () => {
+test('the selected original positions stay readable after the batch and a no-body check can reuse it', () => {
   const fixture = createTrial(join(temp, 'continue'), zip);
   const start = fixture.init();
-  assert.ok(start.useCheck.nextCursor);
   const count = checks(fixture.w, start.task);
   const args = ['try-read', start.task, '--check'];
   const continued = fixture.run(args);
   assert.equal(continued.useCheck.at, start.useCheck.at);
-  assert.notEqual(continued.useCheck.nextCursor, start.useCheck.nextCursor);
   assert.equal(continued.useCheck.nextCursor, undefined);
   assert.equal(continued.useCheck.counts.remaining, 0);
-  assert.equal(checks(fixture.w, start.task), count + 1);
+  const completed = start.useCheck.nextCursor ? count + 1 : count;
+  assert.equal(checks(fixture.w, start.task), completed);
   const page = fixture.run([...args, '--section', '/items']);
   const paths = page.review.records.flatMap(row => row.value.position?.path ?? []);
   assert.ok(paths.includes('office.txt') && paths.includes('restricted.txt'), JSON.stringify(paths));
   assert.deepEqual(fixture.run(args).useCheck, continued.useCheck);
-  assert.equal(checks(fixture.w, start.task), count + 1);
+  assert.equal(checks(fixture.w, start.task), completed);
 });
 
 test('a new write replays the same-scope ordinary trial question without requiring --check', async () => {

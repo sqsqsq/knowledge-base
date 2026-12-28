@@ -1,15 +1,24 @@
 import type { Expression, Procedure, Program, Statement, Span } from './model.mjs';
-import type { Document, Row } from './inventory.mjs';
+import type { Document, Fact, Row } from './inventory.mjs';
 
 type Path = {
   entry: string; when: [string, boolean][]; did: string[];
   writes: { owner: string; value?: string }[]; sends: string[]; calls: string[];
   reads: string[]; received?: Row; payload?: string; bindings: Map<string, Row>; incomplete?: boolean;
-  controlUnknown?: boolean; summarized?: boolean;
+  controlUnknown?: boolean; summarized?: boolean; mayHandleRaise?: true;
 };
 
 function label(expression?: Expression) {
   return expression?.kind === 'literal' ? expression.value! : expression?.text ?? '';
+}
+
+function member(value?: Expression) {
+  const base = value?.parts?.[0];
+  const name = value?.kind === 'member' ? value.value : value?.kind === 'index' && value.parts?.[1]?.kind === 'literal' ?
+    value.parts[1].value : undefined;
+  if (base && name && base.text.length <= 96 && name.length <= 96 && ['name', 'member', 'index'].includes(base.kind)) {
+    return { object: base.text, field: name };
+  }
 }
 
 function payloadName(steps: Statement[], params: string[]) {
@@ -50,6 +59,12 @@ const procedureLimit = Symbol('Local observations exceeded the procedure budget'
 const fileBudget = 2 * 1024 * 1024;
 const procedureBudget = 128 * 1024;
 const continuationReserve = 16 * 1024;
+const discoveryBudget = 16 * 1024;
+
+type DiscoveryFields = Pick<Fact, 'origin' | 'arguments' | 'member' | 'fromMember' | 'declaration' | 'regionEnd'> &
+  Pick<Row, 'positional' | 'keywords'>;
+type DiscoveryAddition = { target: Row | Fact; fields: DiscoveryFields } |
+  { at: Span; entry: string; op: 'catch' | 'declaration'; text: string; when: Fact['when']; fields: DiscoveryFields };
 
 export function matchesUseTarget(row: Row, name: string | undefined) {
   return name !== undefined && row.kind === 'use' && (row.target === name || row.uses === name);
@@ -57,8 +72,18 @@ export function matchesUseTarget(row: Row, name: string | undefined) {
 
 export function code(output: Document, program: Program) {
   let size = 0;
+  let queued = 0;
+  const additions: DiscoveryAddition[] = [];
   let procedureStart: number | undefined;
   let last: Span = { line: 1, column: 1, end: 1 };
+  function offer(addition: DiscoveryAddition) {
+    if (queued >= discoveryBudget) return;
+    const payload = 'target' in addition ? addition.fields : addition;
+    const cost = Buffer.byteLength(JSON.stringify(payload)) + ('target' in addition ? 0 : 256);
+    if (queued + cost > discoveryBudget) return;
+    queued += cost;
+    additions.push(addition);
+  }
   function charge(at: Span, data: unknown) {
     last = at;
     // Include per-record metadata and references as well as the observed values.
@@ -77,7 +102,9 @@ export function code(output: Document, program: Program) {
     },
     fact(at, entry, op, text, when) {
       charge(at, [entry, op, text, when]);
-      return output.fact(at, entry, op, text, when);
+      const fact = output.fact(at, entry, op, text, when);
+      if (output.origin) offer({ target: fact, fields: { origin: output.origin } });
+      return fact;
     },
     gap(at, why, affects) {
       charge(at, [why, affects]);
@@ -220,12 +247,20 @@ export function code(output: Document, program: Program) {
       for (const child of Object.values(expr.fields ?? {})) visit(child, current);
 
       if (expr.kind === 'index' || expr.kind === 'member') {
-        doc.fact(site, current.entry, 'read', expr.text, current.when);
+        const fact = doc.fact(site, current.entry, 'read', expr.text, current.when);
+        const read = member(expr);
+        if (read) offer({ target: fact, fields: { member: read } });
       }
       if (expr.kind !== 'call' || !first) return;
-      doc.fact(site, current.entry, 'call', expr.text, current.when);
       const callee = first;
       const args = (expr.parts ?? []).slice(1);
+      const call = doc.fact(site, current.entry, 'call', expr.text, current.when);
+      if (args.every(arg => arg.kind !== 'unknown')) {
+        const supplied = [...args.map((arg, index) => [index, arg] as const), ...Object.entries(expr.fields ?? {})];
+        const literals = supplied.flatMap(([name, arg]) => arg.kind === 'literal' && arg.scalar !== undefined &&
+          (typeof arg.scalar !== 'string' || arg.scalar.length <= 120) ? [{ name, value: arg.scalar }] : []);
+        if (literals.length) offer({ target: call, fields: { arguments: literals } });
+      }
       const arg = args[0];
       const method = callee.parts?.[0];
       const assigned = expr === value && current === path ? result : undefined;
@@ -283,6 +318,7 @@ export function code(output: Document, program: Program) {
 
   function exit(at: Span, path: Path, value: string, op: string, expression?: Expression) {
     const fact = doc.fact(at, path.entry, op, value, path.when);
+    if (op === 'raise') fact.mayHandleRaise = path.mayHandleRaise === true;
     if (op === 'return') observeResult(at, path, expression, '返回', fact.evidence);
     if (!path.controlUnknown) {
       doc.row('exit', at, { entry: path.entry, returns: value, returnKind: expression?.kind,
@@ -388,7 +424,21 @@ export function code(output: Document, program: Program) {
                 inspect(at, candidate, value);
               }
             }
-            for (const region of step.regions ?? []) walk(region, [local(candidate)]);
+            for (const at of step.catches ?? []) {
+              offer({ at: { ...at, end: at.line }, entry: path.entry, op: 'catch', text: '异常捕获', when: path.when,
+                fields: { origin: doc.origin, regionEnd: at.end } });
+            }
+            const regions = step.regions ?? [];
+            const catches = step.catches?.length ?? 0;
+            const cleanup = step.kind === 'region' && regions.length > catches + 1 && !!regions.at(-1)?.length;
+            for (const [index, region] of regions.entries()) {
+              const body = local(candidate);
+              // A handler protects the first body. Context managers and a later cleanup can also change propagation.
+              if (step.kind === 'region' && (step.value || index === 0 && catches || cleanup && index < regions.length - 1)) {
+                body.mayHandleRaise = true;
+              }
+              walk(region, [body]);
+            }
             doc.gap(at, step.kind === 'region' ? '控制转移、异常处理或清理顺序待核' : '循环次数、回跳和到达条件待核', path.entry);
             next.push(local(path));
             continue;
@@ -423,7 +473,10 @@ export function code(output: Document, program: Program) {
               state(step, path, key, stored, 'write');
               path.writes.push({ owner: key, value: stored });
               path.did.push(step.text);
-              doc.fact(step, path.entry, 'write', step.text, path.when);
+              const observed = doc.fact(step, path.entry, 'write', step.text, path.when);
+              const destination = member(target);
+              const origin = member(value);
+              if (destination || origin) offer({ target: observed, fields: { member: destination, fromMember: origin } });
               if (value.kind !== 'literal') doc.gap(step, '写入值来自动态输入', path.entry);
             } else {
               unresolvedAssignment(step, path, step.text, '赋值目标未解析');
@@ -450,7 +503,8 @@ export function code(output: Document, program: Program) {
     for (const proc of program.procedures) {
       doc.origin = proc.line + ':' + proc.column;
       const at = { line: proc.line, column: proc.column, end: proc.line };
-      doc.row('entry', at, { name: proc.name, how: proc.role ?? '函数', entry: proc.name, parameters: proc.params });
+      const row = doc.row('entry', at, { name: proc.name, how: proc.role ?? '函数', entry: proc.name, parameters: proc.params });
+      if (proc.positional || proc.keywords) offer({ target: row, fields: { positional: proc.positional, keywords: proc.keywords } });
     }
     doc.origin = undefined;
     for (const gap of program.gaps) doc.gap(gap, gap.why, gap.affects);
@@ -470,4 +524,8 @@ export function code(output: Document, program: Program) {
     if (error !== outputLimit) throw error;
     output.gap(last, '单文件局部事实超过分析范围，后续原文待查');
   }
+  for (const { owner, name, mentions, ...at } of program.declarations ?? []) {
+    offer({ at, entry: owner, op: 'declaration', text: name, when: [], fields: { declaration: { name, mentions } } });
+  }
+  return { additions, budget: Math.max(0, Math.min(discoveryBudget, fileBudget - size)) };
 }

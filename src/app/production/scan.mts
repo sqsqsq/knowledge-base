@@ -12,49 +12,70 @@ import { attachFieldEvidence } from './source-impact.mjs';
 import { installedObservations } from '../../knowledge/reconstruction/local-observations.mjs';
 import { sourceRequirements } from '../../knowledge/reconstruction/source-survey.mjs';
 import { sourceSurvey } from './survey.mjs';
+import { sourceWindowInput, sourceWindows } from '../../knowledge/reconstruction/source-windows.mjs';
 
-type LocalScan = { status?: string; raw?: Scan['ranges'][number]['raw']; rows: Row[]; facts: Fact[]; refs: Observation[] };
+type LocalScan = Pick<Scan['ranges'][number], 'status' | 'raw' | 'discovery'> & { rows: Row[]; facts: Fact[]; refs: Observation[] };
 const memberKey = (source: string, path: string) => canonical([source, path]);
 const maxMemberOutput = 4 * 1024 * 1024;
 class MemberBudget extends Error {}
 
-export function reuseFrom(task: Task, previous?: Task) {
-  const prior = previous?.version === task.version && previous?.guide === task.guide ? previous.scan : undefined;
+function localScans(prior?: Scan) {
   const members = new Map<string, LocalScan>();
-  const sources = new Map(previous?.sources.map(source => [source.id, source]));
   if (prior) {
     for (const range of prior.ranges) members.set(memberKey(range.source, range.path),
-      { status: range.status, raw: range.raw, rows: [], facts: [], refs: [] });
+      { status: range.status, raw: range.raw, discovery: range.discovery, rows: [], facts: [], refs: [] });
     for (const row of prior.inventory) if (row.source && row.path) members.get(memberKey(row.source, row.path))?.rows.push(row);
     for (const fact of prior.facts) members.get(memberKey(fact.source, fact.path))?.facts.push(fact);
     for (const ref of prior.locations) members.get(memberKey(ref.source, ref.path))?.refs.push(ref);
   }
-  return (source: SourceVersion, member: Member) => {
+  return members;
+}
+
+export function reuseFrom(task: Task, previous?: Task, load?: (source: string, paths: string[]) => Scan) {
+  const available = previous?.version === task.version && previous?.guide === task.guide;
+  const sources = new Map(available ? previous?.sources.map(source => [source.id, source]) : []);
+  const legacy = !load && available ? localScans(previous?.scan) : undefined;
+  return (source: SourceVersion, batch: Member[]) => {
+    const reused = new Map<string, ReturnType<typeof replaceOriginal>>();
     const original = sources.get(source.id);
-    const saved = members.get(memberKey(source.id, member.path));
-    if (!member.key || saved?.status !== 'scanned' || member.key !== original?.files?.[member.path] ||
-        source.kind !== original.kind || source.root !== original.root ||
+    if (!original || source.kind !== original.kind || source.root !== original.root ||
         canonical(source.selection) !== canonical(original.selection) ||
-        source.managed?.scope !== original.managed?.scope) return;
-    const refs = saved.refs.map(ref => evidenceIdentity(task.task, source.id, member.path,
-      ref.lines, source.managed?.revision ?? source.commit ?? member.key!, ref.digest));
-    const byOld = new Map(saved.refs.map((ref, index) => [ref.id, refs[index]!.id]));
-    if ([...saved.rows, ...saved.facts].some(row => row.evidence.some(id => !byOld.has(id)))) return;
-    return { refs, raw: saved.raw, rows: saved.rows.map(({ matches: _, ...row }) =>
-      ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })),
-    facts: saved.facts.map(row => ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })) };
+        source.managed?.scope !== original.managed?.scope) return reused;
+    const eligible = batch.filter(member => member.key && member.key === original.files?.[member.path]);
+    if (!eligible.length) return reused;
+    const members = load ? localScans(load(source.id, eligible.map(member => member.path))) : legacy!;
+    for (const member of eligible) {
+      const saved = members.get(memberKey(source.id, member.path));
+      if (saved?.status === 'scanned') reused.set(member.path, replaceOriginal(task, source, member, saved));
+    }
+    return reused;
   };
+}
+
+function replaceOriginal(task: Task, source: SourceVersion, member: Member, saved: LocalScan) {
+  const refs = saved.refs.map(ref => evidenceIdentity(task.task, source.id, member.path,
+    ref.lines, source.managed?.revision ?? source.commit ?? member.key!, ref.digest));
+  const byOld = new Map(saved.refs.map((ref, index) => [ref.id, refs[index]!.id]));
+  if ([...saved.rows, ...saved.facts].some(row => row.evidence.some(id => !byOld.has(id)))) return;
+  return { refs, raw: saved.raw, discovery: saved.discovery, rows: saved.rows.map(({ matches: _, ...row }) =>
+    ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })),
+    facts: saved.facts.map(row => ({ ...row, evidence: row.evidence.map(id => byOld.get(id)!) })) };
 }
 
 export function extractBatch(io: Production, task: Task, fixed: SourceVersion, snapshot: string, members: Member[],
     reuse: ReturnType<typeof reuseFrom>, ports?: Ports): Chunk {
   const result: Chunk = { inventory: [], facts: [], locations: [], ranges: [], reused: [] };
-  const documents: (Document & { extract(read: () => void): void; appendLocal(): void })[] = [];
-  const saved = new Map(members.map(member => [member.path, ports?.localObservations ? undefined : reuse(fixed, member)]));
+  const documents: (Document & { extract(read: () => void): void; appendLocal(): void;
+    appendDiscovery(discovery: ReturnType<typeof code>): void })[] = [];
+  const saved = ports?.localObservations ? new Map<string, ReturnType<typeof replaceOriginal>>() : reuse(fixed, members);
   const cached = members.filter(member => saved.get(member.path));
   const missing = io.sources.missingCached(fixed, cached);
   for (const member of cached) if (missing.has(member.key!)) saved.delete(member.path);
-  const { contents, gaps } = io.sources.readBatch(fixed, members.filter(member => !saved.get(member.path)));
+  const query = sourceWindowInput(task.goal);
+  const { contents, gaps } = io.sources.readBatch(fixed, members.filter(member => {
+    const prior = saved.get(member.path);
+    return !prior || prior.raw === 'readable' && prior.discovery?.input !== query.input;
+  }));
   for (const member of members) {
     const { path, key: version } = member;
     const bytes = contents.get(path);
@@ -63,15 +84,7 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
     };
     result.ranges.push(range);
     const prior = saved.get(path);
-    if (prior) {
-      range.status = 'scanned';
-      range.raw = prior.raw;
-      result.locations.push(...prior.refs);
-      result.inventory.push(...prior.rows);
-      result.facts.push(...prior.facts);
-      result.reused.push(fixed.id + '/' + path);
-      continue;
-    }
+    const fixedVersion = fixed.managed?.revision ?? fixed.commit ?? version;
     let text = '';
     if (bytes) {
       try {
@@ -83,7 +96,22 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
         range.status = 'invalid_utf8';
         range.raw = 'encoding';
       }
-    } else {
+    }
+    if (fixedVersion) {
+      const selected = prior?.discovery?.input === query.input ? prior.discovery.windows :
+        range.raw === 'readable' ? sourceWindows(text, query) : [];
+      if (selected.length) range.discovery = { input: query.input, version: fixedVersion, windows: selected };
+    }
+    if (prior) {
+      range.status = 'scanned';
+      range.raw = prior.raw;
+      result.locations.push(...prior.refs);
+      result.inventory.push(...prior.rows);
+      result.facts.push(...prior.facts);
+      result.reused.push(fixed.id + '/' + path);
+      continue;
+    }
+    if (!bytes) {
       range.raw = member.skipped === oversizedMember || member.skipped === unverifiableMember ? 'over_budget' :
         gaps.has(path) ? 'unavailable' : 'not_read';
     }
@@ -91,22 +119,32 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
     const rows = new Map<string, Row>();
     const stored = new Map<string, string[]>();
     let output = 0;
+    const bytesOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) + 1;
     function account(value: unknown) {
-      output += Buffer.byteLength(JSON.stringify(value)) + 1;
+      output += bytesOf(value);
       if (output > maxMemberOutput) throw new MemberBudget();
+    }
+    function proofAt(lines: string) {
+      return evidence(task.task, fixed.id, path, lines, fixedVersion ?? undefined, excerpt(text, lines));
+    }
+    function addProof(lines: string, proof: Observation) {
+      result.locations.push(proof);
+      const ids = [proof.id];
+      stored.set(lines, ids);
+      return ids;
     }
     function location(at: Span) {
       if (!text || !version) return [];
       const lines = at.line + '-' + at.end;
       const existing = stored.get(lines);
       if (existing) return existing;
-      const part = excerpt(text, lines);
-      const proof = evidence(task.task, fixed.id, path, lines, fixed.managed?.revision ?? fixed.commit ?? version, part);
+      const proof = proofAt(lines);
       account(proof);
-      result.locations.push(proof);
-      const ids = [proof.id];
-      stored.set(lines, ids);
-      return ids;
+      return addProof(lines, proof);
+    }
+    function sourceFact(at: Span, entry: string, op: string, value: string, when: Fact['when'], refs: string[]): Fact {
+      return { ...base, line: at.line, end: at.end, column: at.column, entry, op, text: value, when,
+        id: digest(canonical([base, at.line, at.column, op, entry, value, when])), evidence: refs };
     }
     const doc: Document = {
       ...base, text,
@@ -125,10 +163,7 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
         return row;
       },
       fact(at, entry, op, value, when) {
-        const fact = {
-          ...base, line: at.line, end: at.end, column: at.column, entry, op, text: value, when,
-          id: digest(canonical([base, at.line, at.column, op, entry, value, when])), evidence: location(at),
-        };
+        const fact = sourceFact(at, entry, op, value, when, location(at));
         account(fact);
         result.facts.push(fact);
         return fact;
@@ -169,13 +204,37 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
       if (additions.length) result.locations.push(...additions);
       if (observed.observations.length) (result.localObservations ??= []).push(...observed.observations);
     };
+    const appendDiscovery = ({ additions, budget }: ReturnType<typeof code>) => {
+      // Discovery enriches the scan after normal extraction and installed observations have used their budgets.
+      let remaining = Math.min(budget, maxMemberOutput - output);
+      for (const addition of additions) {
+        if (remaining <= 0) break;
+        if ('target' in addition) {
+          const cost = bytesOf(addition.fields);
+          if (cost > remaining) continue;
+          Object.assign(addition.target, addition.fields);
+          remaining -= cost;
+        } else if (text && version) {
+          const { at, entry, op, text: value, when, fields } = addition;
+          const lines = `${at.line}-${at.end}`;
+          const prior = stored.get(lines);
+          const proof = prior ? undefined : proofAt(lines);
+          const fact = { ...sourceFact(at, entry, op, value, when, prior ?? (proof ? [proof.id] : [])), ...fields };
+          const cost = bytesOf(fact) + (proof ? bytesOf(proof) : 0);
+          if (cost > remaining) continue;
+          if (proof) addProof(lines, proof);
+          result.facts.push(fact);
+          remaining -= cost;
+        }
+      }
+    };
     if (!bytes || range.status === 'invalid_utf8') {
       const why = member.skipped ?? gaps.get(path) ?? (bytes ? 'UTF-8 无法解析' :
         fixed.commit && io.sources.parseable(path) ? 'Git 对象不可读' : '格式未支持，可按路径另查');
       doc.gap({ line: 1, end: 1, column: 1 }, why);
     } else {
       range.status = 'scanned';
-      if (range.raw !== 'empty') documents.push(Object.assign(doc, { extract, appendLocal }));
+      if (range.raw !== 'empty') documents.push(Object.assign(doc, { extract, appendLocal, appendDiscovery }));
     }
   }
   const parsed = io.syntax.supported(documents.map(doc => ({
@@ -183,13 +242,15 @@ export function extractBatch(io: Production, task: Task, fixed: SourceVersion, s
   })));
   for (const doc of documents) {
     const reading = parsed.get(doc.path);
+    let discovery: ReturnType<typeof code> | undefined;
     doc.extract(() => {
       if (reading?.invalidAdapter) doc.gap({ line: 1, column: 1, end: 1 }, '私有解析未核实');
-      if (reading?.program) code(doc, reading.program);
+      if (reading?.program) discovery = code(doc, reading.program);
       else if (reading?.format === 'markdown') markdown(doc);
       else doc.gap({ line: 1, end: 1, column: 1 }, reading?.gap ?? '未能解析文件，请回查原文');
     });
     doc.appendLocal();
+    if (discovery) doc.appendDiscovery(discovery);
   }
   const order = new Map(members.map((member, index) => [member.path, index]));
   const byMember = (a: { path?: string }, b: { path?: string }) =>
@@ -207,8 +268,8 @@ export function linkScan(task: Task, scan: Scan, ports?: Ports): Links {
   for (const requirement of sourceRequirements(survey, scan, scan.localObservations)) scan.items.push(requirement.work);
   const routes = fieldRoutes(ports?.fieldRoutes);
   if (routes?.length) scan.transfers = routes.map(route => traceFields(scan, task.sources, route));
-  attachFieldEvidence(task);
   task.scan = scan;
+  attachFieldEvidence(task);
   if (ports?.mapping || ports?.guidance) {
     for (const work of scan.items) {
       const scoped = { ...task, item: work.item };

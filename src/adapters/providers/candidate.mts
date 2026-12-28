@@ -8,8 +8,8 @@ import { identities } from '../../knowledge/projection/formal-identity.mjs';
 import { recordBody } from '../../knowledge/projection/pages.mjs';
 import type { RecordPage } from '../../knowledge/records.mjs';
 import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
-import type { FormalMember } from '../../ports/projection.mjs';
-import type { ReadStatus, SendV2 } from '../../ports/reading.mjs';
+import type { FormalMember, ProjectedMember } from '../../ports/projection.mjs';
+import type { ReadStatus, RuleContextV2, SendV2 } from '../../ports/reading.mjs';
 import { trialReadOps, type TrialReaderGrant } from '../../ports/try-read.mjs';
 import { projectionFileQuery } from '../../shared/projection-query.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
@@ -75,11 +75,11 @@ export function candidateView(contents: CandidateContents, grant?: TrialReaderGr
     lineage: target, semanticVersion: task.guide, policy: 'private-candidate', knownAt: '1970-01-01', restricted: !!grant || restricted },
     members, [], new Set([...hidden, ...withheld]));
   const projected = new Map(projection.events.flatMap(event => event.kind === 'member'
-    ? [[event.value.member.id, event.value.member] as const] : []));
+    ? [[event.value.member.id, event.value] as const] : []));
   for (const event of projection.events) {
     if (event.kind !== 'rule') continue;
     const { id, accesses, controls, data: { rule } } = event.value;
-    const clause = projected.get(id);
+    const clause = projected.get(id)?.member;
     if (clause?.type !== 'BusinessRule' || rule.stage || !accesses.every(ref => projected.has(ref))) continue;
     for (const subject of [clause.page, controls, ...rule.use ?? []]) {
       if (!subject || (subject !== clause.page && !projected.has(subject))) continue;
@@ -105,6 +105,13 @@ export function candidateView(contents: CandidateContents, grant?: TrialReaderGr
     ...!grant && contents.uncompiled ? [trialIssue.uncompiled] : []];
   return {
     revision, target, haveRecord, baselineGaps, restricted,
+    *projectedMembers(): Generator<ProjectedMember & { context?: RuleContextV2 }, void> {
+      const contexts = new Map(projection.events.flatMap(event => event.kind === 'rule' && event.value.accesses.every(id => projected.has(id))
+        ? [[event.value.id, event.value.data.context] as const] : []));
+      for (const row of projected.values()) {
+        if (row.accesses.every(id => projected.has(id))) yield { ...row, context: contexts.get(row.member.id) };
+      }
+    },
     read(key: Uint8Array, question: string, reportIssue?: (issue: keyof typeof trialIssue) => void): SendV2 {
       const scope = sealScope(key, [target, revision, question, grant?.actor, grant?.scope]);
       return request => {

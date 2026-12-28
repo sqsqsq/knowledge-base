@@ -2,7 +2,9 @@ import { object } from '../../knowledge/model/semantics.mjs';
 import { exitAlternatives, literalWindows, parsedExits, sourceLines } from '../../knowledge/reconstruction/exploration.mjs';
 import type { Scan } from '../../knowledge/reconstruction/inventory.mjs';
 import { storedEvidence } from '../../knowledge/reconstruction/merge.mjs';
-import type { UseCheckItem, UseCheckOccurrence, UseCheckPosition, UseCheckSourceBatch } from '../../ports/use-check.mjs';
+import { lineSpan } from '../../knowledge/reconstruction/source-windows.mjs';
+import type { UseCheckItem, UseCheckOccurrence, UseCheckPosition, UseCheckSourceBatch, UseCheckSourceProbe,
+  UseCheckSourceUse } from '../../ports/use-check.mjs';
 import { canonicalDigest, digest, Problem } from '../../shared/values.mjs';
 
 type FixedPosition = UseCheckPosition & { version: string };
@@ -16,20 +18,31 @@ export type UseCheckSourceRead =
 export type UseCheckSourceOrigin = {
   source: UseCheckSourceReference;
   evidence: string;
+  uses?: UseCheckSourceUse[];
   binding?: Pick<UseCheckOccurrence, 'role' | 'memberRef' | 'point' | 'knownAt' | 'eventAt'>;
+  feedbackId?: string;
+  predecessor?: { id: string; ref: string; version: string; digest: string };
 };
 export type UseCheckSourcesInput = {
   scan?: Pick<Scan, 'inventory' | 'facts'> & { references: readonly UseCheckSourceReference[] };
   lookup?: { literal: string; coverage: 'complete' | 'limited'; members: number; localMatches: number };
   window?: { members: readonly UseCheckSourceReference[]; nextCursor?: string };
   origins?: readonly UseCheckSourceOrigin[];
+  retained?: readonly UseCheckItem[];
+  prioritized?: boolean;
+  probes?: readonly UseCheckSourceProbe[];
+  complement?(candidate: UseCheckSourceProbe, primary: UseCheckItem): boolean;
+  discover?(): UseCheckSourceProbe[];
+  selectProbe?(read: Reader): { local: UseCheckSourceProbe; expanded?: UseCheckSourceProbe } | { item: UseCheckItem };
+  resumeProbe?: string;
+  probeSource?(site: UseCheckSourceProbe['probe']['sites'][number]): UseCheckSourceReference | undefined;
   budget?: { reads: number; bytes: number };
   read(ref: string, maxBytes: number): UseCheckSourceRead;
 };
 
 const maximumReads = 8;
 const maximumBytes = 256 * 1024;
-const maximumOrigins = 16;
+const maximumPositions = 16;
 const previewLength = 560;
 const singleLine = /^([1-9]\d*)-\1$/;
 
@@ -37,23 +50,58 @@ function fact(fields: Omit<UseCheckItem, 'id' | 'kind' | 'basis'>): UseCheckItem
   return { id: canonicalDigest(['use-check/source', fields]), kind: 'source', basis: 'source', ...fields };
 }
 
-function samePosition(expected: FixedPosition, actual: FixedPosition) {
+function sameMember(expected: UseCheckPosition, actual: UseCheckPosition) {
   return expected.source === actual.source && expected.snapshot === actual.snapshot && expected.path === actual.path &&
-    expected.version === actual.version && expected.lines === actual.lines &&
+    expected.version === actual.version;
+}
+
+function samePosition(expected: FixedPosition, actual: FixedPosition) {
+  return sameMember(expected, actual) && expected.lines === actual.lines &&
     (!expected.digest || expected.digest === actual.digest);
+}
+
+function coversPosition(original: UseCheckPosition, target: UseCheckPosition) {
+  if (!sameMember(original, target)) return false;
+  if (!original.lines) return true;
+  const available = lineSpan(original.lines);
+  const needed = lineSpan(target.lines);
+  return !!available && !!needed && available.line <= needed.line && needed.end <= available.end;
 }
 
 type BudgetedRead = UseCheckSourceRead | { result: 'deferred' };
 
-function readFailure(result: Exclude<UseCheckSourceRead['result'], 'ok'>) {
+function readFailure(result: Exclude<UseCheckSourceRead['result'], 'ok'>, origin?: UseCheckSourceOrigin) {
   const summary = { denied: '当前来源范围无法核对', stale_input: '固定来源或原位版本已变化',
     unavailable: '本次未取得固定原件', limited: '单件超出整批读取预算，可缩小原位' }[result];
-  return fact({ observation: 'unobserved', support: 'unknown', summary, refs: [],
-    coverage: result === 'denied' ? 'denied' : result === 'stale_input' ? 'wrong_version' : 'limited' });
+  const disclosable = result === 'limited' || result === 'unavailable';
+  return fact({ observation: 'unobserved', support: 'unknown', summary,
+    refs: origin && disclosable ? [origin.evidence] : [], position: disclosable ? origin?.source.position : undefined,
+    coverage: result === 'denied' ? 'denied' : result === 'stale_input' ? 'wrong_version' : 'limited',
+    after: disclosable ? originDetails(origin) : undefined });
+}
+
+function originDetails(origin?: UseCheckSourceOrigin) {
+  if (!origin?.uses?.length && !origin?.feedbackId) return;
+  const { uses, binding, feedbackId } = origin;
+  return { uses, feedbackId, member: binding?.memberRef, role: binding?.role, knownAt: binding?.knownAt, eventAt: binding?.eventAt };
 }
 
 function sizeWithin(value: number | undefined, maximum: number) {
   return value === undefined ? maximum : Math.min(maximum, Math.max(0, Math.floor(value)));
+}
+
+function coveredOriginal(saved: Iterable<UseCheckSourceRead>, position: FixedPosition): UseCheckSourceRead | undefined {
+  const span = lineSpan(position.lines);
+  if (!span) return;
+  for (const answer of saved) {
+    if (answer.result !== 'ok' || !coversPosition(answer.position, position)) continue;
+    const supplied = lineSpan(answer.position.lines);
+    const first = supplied?.line ?? 1;
+    const lines = supplied ? answer.content.split(/\r?\n/) : sourceLines(answer.content);
+    if (span.end - first >= lines.length) continue;
+    const content = lines.slice(span.line - first, span.end - first + 1).join('\n');
+    return { result: 'ok', content, position: { ...position, digest: digest(content) } };
+  }
 }
 
 function boundedReader(input: UseCheckSourcesInput) {
@@ -61,8 +109,12 @@ function boundedReader(input: UseCheckSourcesInput) {
   const batchBytes = sizeWithin(input.budget?.bytes, maximumBytes);
   let bytes = batchBytes;
   const saved = new Map<string, UseCheckSourceRead>();
-  return (source: UseCheckSourceReference): BudgetedRead => {
-    let answer = saved.get(source.ref);
+  function cached(source: UseCheckSourceReference, reuseCovered: boolean) {
+    const answer = saved.get(source.ref) ?? (reuseCovered ? coveredOriginal(saved.values(), source.position) : undefined);
+    return answer?.result === 'ok' && !samePosition(source.position, answer.position) ? { result: 'stale_input' as const } : answer;
+  }
+  function read(source: UseCheckSourceReference, reuseCovered = false): BudgetedRead {
+    let answer = cached(source, reuseCovered);
     if (!answer) {
       if (source.bytes !== undefined && batchBytes > 0 && source.bytes > batchBytes) return { result: 'limited' };
       if (!reads || !bytes || source.bytes !== undefined && source.bytes > bytes) return { result: 'deferred' };
@@ -83,16 +135,35 @@ function boundedReader(input: UseCheckSourcesInput) {
           answer = { result: 'limited' };
         } else {
           bytes -= Math.max(size, source.bytes ?? 0);
-          if (!answer.position.digest || digest(answer.content) !== answer.position.digest) answer = { result: 'stale_input' };
+          if (!answer.position.digest || digest(answer.content) !== answer.position.digest || !samePosition(source.position, answer.position)) {
+            answer = { result: 'stale_input' };
+          }
         }
       }
       saved.set(source.ref, answer);
     }
     return answer.result === 'ok' && !samePosition(source.position, answer.position) ? { result: 'stale_input' } : answer;
-  };
+  }
+  function fits(sources: readonly UseCheckSourceReference[], reuseCovered = true) {
+    let availableReads = reads;
+    let availableBytes = bytes;
+    const unique = new Map(sources.map(source => [source.ref, source]));
+    for (const source of unique.values()) {
+      const result = cached(source, reuseCovered);
+      if (result) {
+        if (result.result !== 'ok') return false;
+      } else {
+        if (!availableReads || !availableBytes || (source.bytes ?? 0) > availableBytes) return false;
+        availableReads--;
+        availableBytes -= source.bytes ?? 0;
+      }
+    }
+    return true;
+  }
+  return { read, fits, missing: (source: UseCheckSourceReference) => !cached(source, true) };
 }
 
-type Reader = ReturnType<typeof boundedReader>;
+type Reader = (source: UseCheckSourceReference) => BudgetedRead;
 
 function alternatives(scan: UseCheckSourcesInput['scan'], read: Reader): UseCheckItem[] {
   if (!scan) return [];
@@ -185,13 +256,34 @@ function windowItems(input: UseCheckSourcesInput, read: Reader) {
 }
 
 function occurrence(origin: UseCheckSourceOrigin, read: Reader) {
-  const { source, evidence, binding } = origin;
+  const { source, evidence, binding, feedbackId } = origin;
+  if (origin.predecessor) {
+    const old = origin.predecessor;
+    const material = read(source);
+    if (material.result === 'deferred') return;
+    if (material.result === 'denied' || material.result === 'stale_input') return { item: readFailure(material.result) };
+    if (material.result !== 'ok') return { item: fact({ observation: 'incomplete', support: 'unknown', coverage: 'limited',
+      refs: [old.ref], summary: '目前未能按这条旧依据的原位复读。',
+      after: { predecessorEvidence: old.id, oldVersion: old.version, versionStatus: 'old_position_unavailable' } }) };
+    const sameText = material.position.digest === old.digest;
+    const sameVersion = material.position.version === old.version;
+    if (sameVersion && !sameText) return { item: readFailure('stale_input') };
+    const versionStatus = sameVersion ? 'verified_original' : sameText ? 'changed_same_fragment' : 'changed_fragment';
+    const summary = sameVersion ? '按旧依据的同版原位复读到相同原文。' : sameText ?
+      '旧原位当前所在文件或修订已换版，复读到的片段字面相同。上下游与适用范围仍待核。' :
+      '旧原位当前所在文件或修订已换版，复读到的片段与旧摘要不一致。行位和实际作用仍待核。';
+    return { item: fact({ observation: 'present', support: 'literal', coverage: 'limited', refs: [old.ref],
+      position: material.position, summary,
+      after: { predecessorEvidence: old.id, oldVersion: old.version, versionStatus, currentVersion: material.position.version,
+        original: material.content.slice(0, previewLength).toWellFormed(),
+        ...(material.content.length > previewLength ? { clipped: true } : {}) } }) };
+  }
   if (!source.position.digest || storedEvidence({ id: source.ref, ...source.position }).id !== evidence) {
     return { item: readFailure('stale_input') };
   }
   const material = read(source);
   if (material.result === 'deferred') return;
-  if (material.result !== 'ok') return { item: readFailure(material.result) };
+  if (material.result !== 'ok') return { item: readFailure(material.result, origin) };
   const { position, content } = material;
   let row: unknown;
   if (singleLine.test(position.lines ?? '') && !/[\r\n]/.test(content)) {
@@ -205,41 +297,186 @@ function occurrence(origin: UseCheckSourceOrigin, read: Reader) {
     } catch { /* A verified original may be non-JSON or outside the numeric range. */ }
   }
   if (!object(row)) return { item: fact({ observation: 'incomplete', support: 'literal',
-    summary: '已回读固定原件，尚未定位到可独立比较的一行发生记录。', position, refs: [evidence], coverage: 'limited' }) };
+    summary: '已回读固定原件，尚未定位到可独立比较的一行发生记录。', position, refs: [evidence], coverage: 'limited',
+    after: originDetails(origin) }) };
 
   const point = binding?.point;
   const positive = binding?.role === 'positive' && binding.memberRef && point?.use && point.controls && point.event && point.stage;
   const observed: UseCheckOccurrence = {
-    ref: evidence, position, actual: row, point, memberRef: binding?.memberRef, knownAt: binding?.knownAt, eventAt: binding?.eventAt,
+    ref: evidence, position, actual: row, point, memberRef: binding?.memberRef, knownAt: binding?.knownAt, eventAt: binding?.eventAt, feedbackId,
     role: binding?.role === 'positive' && !positive ? 'unknown' : binding?.role ?? 'unknown',
   };
   return { item: fact({ observation: positive ? 'present' : 'incomplete', support: 'literal',
     summary: positive ? '已回读本用法绑定的单行原始输入。' : '已回读单行原件，正向发生角色或适用性仍需核对。',
-    position, refs: [evidence], point, coverage: positive ? undefined : 'limited' }), occurrence: observed };
+    position, refs: [evidence], point, coverage: positive ? undefined : 'limited', after: originDetails(origin) }), occurrence: observed };
 }
 
-export function observeUseCheckSources(input: UseCheckSourcesInput): UseCheckSourceBatch {
-  const next = boundedReader(input);
+function readProbe(entry: UseCheckSourceProbe, resolve: NonNullable<UseCheckSourcesInput['probeSource']>, read: Reader,
+    fresh: boolean) {
+  const { probe, id } = entry;
+  const sites: UseCheckSourceProbe['probe']['sites'] = [];
+  const excerpts: { role: string; original: string }[] = [];
+  const limits = [...probe.limitations];
+  let oversized = false;
+  let clipped = false;
+  for (const site of probe.sites) {
+    const source = resolve(site);
+    if (!source) break;
+    const result = read(source);
+    if (result.result === 'denied' || result.result === 'stale_input') break;
+    if (result.result === 'deferred') {
+      if (!fresh) return;
+      // If the group cannot fit in a fresh window, an identical retry cannot complete it.
+      oversized = true;
+      break;
+    }
+    if (result.result !== 'ok') {
+      oversized ||= result.result === 'limited';
+      continue;
+    }
+    const ref = source.position.digest ? source.ref : undefined;
+    sites.push({ ...result.position, role: site.role, ref });
+    clipped ||= result.content.length > previewLength;
+    excerpts.push({ role: site.role, original: result.content.slice(0, previewLength).toWellFormed() });
+  }
+  const complete = sites.length === probe.sites.length && sites.length > 0;
+  if (oversized) limits.push('原位超出单批读取窗口，可按获准范围缩小行段。');
+  if (!complete) limits.push('部分对照位置尚未取得可核原件。');
+  const summary = complete ? probe.distinction : sites.length ? '取得局部固定原件，其余对照仍待核。' :
+    oversized ? '已选原位超出单批读取窗口，可按获准范围缩小行段。' : '本批未取得来源对照。';
+  // Material and limits inferred from unread sites are withheld together.
+  return { id: complete ? id : canonicalDigest(['use-check:partial-probe', sites.map(({ role: _role, ...site }) => site), oversized]),
+    kind: 'source', basis: 'source',
+    observation: complete ? 'present' : sites.length ? 'incomplete' : 'unobserved',
+    support: complete ? 'computed' : sites.length ? 'literal' : 'unknown', summary,
+    refs: sites.flatMap(site => site.ref ?? []), position: sites[0],
+    probe: sites.length ? { direction: complete ? probe.direction : undefined,
+      reason: complete ? probe.reason : 'partial', distinction: summary,
+      sites: complete ? sites : sites.map(site => ({ ...site, role: '原件' })),
+      limitations: complete ? [...new Set(limits)] : limits.slice(probe.limitations.length) } : undefined,
+    after: excerpts.length ? { excerpts: complete ? excerpts : excerpts.map(excerpt => ({ ...excerpt, role: '原件' })),
+      ...clipped ? { clipped: true } : {} } : undefined,
+    coverage: 'limited',
+  } satisfies UseCheckItem;
+}
+
+export function observeUseCheckSources(input: UseCheckSourcesInput): UseCheckSourceBatch & {
+  focused?: UseCheckItem; pendingFocus?: string;
+} {
+  const reader = boundedReader(input);
   let deferred = false;
-  const read: Reader = source => {
-    const result = next(source);
+  let positions = maximumPositions;
+  const read = (source: UseCheckSourceReference, reuseCovered = false): BudgetedRead => {
+    const result = positions ? reader.read(source, reuseCovered) : { result: 'deferred' as const };
     deferred ||= result.result === 'deferred';
+    if (result.result !== 'deferred') positions--;
     return result;
   };
-  const { items, cursor } = windowItems(input, read);
-  items.push(...alternatives(input.scan, read));
+  const before = input.prioritized ? undefined : windowItems(input, read);
+  const items = [...before?.items ?? []];
+  if (before) items.push(...alternatives(input.scan, read));
+  const pendingProbes: UseCheckSourceProbe[] = [];
+  const selection = input.selectProbe?.(read);
+  const selectedTarget = selection && 'local' in selection ? selection.expanded : undefined;
+  const selectedLocal = selection && 'local' in selection ? selection.local.id : undefined;
+  const probes = (input.probes ?? []).filter(probe => probe.id !== selectedTarget?.id && probe.id !== selectedLocal);
+  const primary = input.prioritized && !selection ? probes[0] : undefined;
+  function inspect(probe: UseCheckSourceProbe, fresh: boolean, reuseCovered = false) {
+    if (!input.probeSource) return;
+    const item = readProbe(probe, input.probeSource, source => read(source, reuseCovered), fresh);
+    if (item) items.push(item);
+    else pendingProbes.push(probe);
+    return item;
+  }
+  const principal = primary && inspect(primary, true);
+  let focused: UseCheckItem | undefined = primary && primary.id === input.resumeProbe ? principal : undefined;
+  if (selection) {
+    if ('item' in selection) {
+      items.push(selection.item);
+      focused = selection.item;
+    } else {
+      const expanded = selectedTarget && inspect(selectedTarget, false, true);
+      focused = expanded?.observation === 'present' ? expanded : inspect(selection.local, true, true);
+      if (focused && focused !== expanded) {
+        const result = pendingProbes.some(row => row.id === selectedTarget?.id) ?
+          '本批尚未取齐后续材料，可继续本次复核。' : selectedTarget ?
+            '本次未能核实新增材料。' : '本次未新增相关原文。';
+        focused.summary = `${selection.local.probe.distinction} ${result}`;
+      }
+    }
+  }
   const occurrences: UseCheckOccurrence[] = [];
   const pendingOrigins: number[] = [];
-  for (const [index, origin] of (input.origins ?? []).entries()) {
-    const result = index < maximumOrigins ? occurrence(origin, read) : undefined;
+  const origins = input.origins ?? [];
+  function checkOrigin(index: number) {
+    const result = occurrence(origins[index]!, read);
     if (!result) {
       pendingOrigins.push(index);
-      continue;
+      return;
     }
     items.push(result.item);
     if (result.occurrence) occurrences.push(result.occurrence);
   }
-  if (!items.length && !pendingOrigins.length && !deferred && !cursor) items.push(readFailure('unavailable'));
-  return { items: [...new Map(items.map(item => [item.id, item])).values()], occurrences, coverage: 'limited', cursor,
-    ...(pendingOrigins.length ? { pendingOrigins } : {}) };
+  const rest = probes.slice(primary ? 1 : 0);
+  const complements = principal?.observation === 'present' && (principal.probe?.sites.length ?? 0) > 1 && input.complement ?
+    rest.filter(probe => probe.probe.direction && probe.probe.direction !== principal.probe?.direction && input.complement!(probe, principal)) : [];
+  const checked = new Set<number>();
+  let promoted: UseCheckSourceProbe | undefined;
+  const resolve = input.probeSource;
+  const choices = resolve ? complements.flatMap(probe => {
+    const sites = probe.probe.sites;
+    const sources = sites.flatMap(site => resolve(site) ?? []);
+    return sites.length > 1 && sites.length === sources.length ? [{ probe, sources }] : [];
+  }) : [];
+  const fitsChoice = (sources: readonly UseCheckSourceReference[]) => sources.length <= positions && reader.fits(sources);
+  if (choices.length) {
+    function promoteAvailable() {
+      promoted = choices.find(({ sources }) => fitsChoice(sources))?.probe;
+      if (promoted) inspect(promoted, false, true);
+    }
+    // Keep occurrence receipts and make progress on both the reader's references and ordinary originals.
+    for (const [index, origin] of origins.entries()) if (origin.feedbackId || origin.binding) checked.add(index);
+    const readerRefs = [...origins.keys()].filter(index => !checked.has(index) && origins[index]!.uses?.length);
+    const naturalRefs = readerRefs.filter(index => origins[index]!.uses!.some(use => use.route === 'natural'));
+    const preferredRefs = naturalRefs.length ? naturalRefs : readerRefs;
+    const helpsComplement = (index: number) => choices.some(({ sources }) => sources.some(source =>
+      coversPosition(origins[index]!.source.position, source.position)));
+    const readback = preferredRefs.find(helpsComplement) ?? preferredRefs[0];
+    if (readback !== undefined) checked.add(readback);
+    const ordinaryRefs = [...origins.keys()].filter(index => !checked.has(index) && !origins[index]!.uses?.length);
+    const ordinary = ordinaryRefs.find(helpsComplement) ?? ordinaryRefs[0];
+    if (ordinary !== undefined) checked.add(ordinary);
+    for (const index of checked) checkOrigin(index);
+    if (!pendingOrigins.length) {
+      promoteAvailable();
+      // Another selected original can cover several outstanding sites with one read.
+      for (const [index, origin] of origins.entries()) {
+        if (promoted || !positions) break;
+        if (checked.has(index) || !choices.some(({ sources }) => sources.some(source =>
+          coversPosition(origin.source.position, source.position) && reader.missing(source))) ||
+          !reader.fits([origin.source], false)) continue;
+        checked.add(index);
+        checkOrigin(index);
+        promoteAvailable();
+      }
+    }
+  }
+  for (const index of origins.keys()) if (!checked.has(index)) checkOrigin(index);
+  for (const probe of rest) if (probe !== promoted) {
+    const choice = choices.find(row => row.probe === probe);
+    inspect(probe, false, !!choice && fitsChoice(choice.sources));
+  }
+  for (const probe of input.discover?.() ?? []) inspect(probe, false);
+  const after = before ?? windowItems(input, read);
+  if (!before) items.push(...after.items);
+  const { cursor } = after;
+  const found = new Map(items.map(item => [item.id, item]));
+  for (const item of input.retained ?? []) if (!found.has(item.id)) found.set(item.id, item);
+  const result = [...found.values()];
+  if (!result.length && !pendingOrigins.length && !deferred && !cursor) result.push(readFailure('unavailable'));
+  const selectedId = selectedTarget?.id ?? input.resumeProbe;
+  return { items: result, occurrences, coverage: 'limited' as const, cursor,
+    ...(focused ? { focused, pendingFocus: pendingProbes.some(probe => probe.id === selectedId) ? selectedId : undefined } : {}),
+    ...(pendingOrigins.length ? { pendingOrigins: pendingOrigins.sort((a, b) => a - b) } : {}),
+    ...(pendingProbes.length ? { pendingProbes } : {}) };
 }

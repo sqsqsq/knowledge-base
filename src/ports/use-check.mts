@@ -20,6 +20,7 @@ export type UseCheckRequest = {
   subject?: UseCheckTarget;
   questions?: TrialQuestion[];
   sources?: string[];
+  probe?: string;
   uses?: string[];
   notes?: UseCheckNote[];
   cursor?: string;
@@ -28,6 +29,12 @@ export type UseCheckSelection = Pick<UseCheckRequest, 'at' | 'subject'>;
 export type UseCheckPage = { section: string; cursor?: string; pageSize?: number };
 
 export type UseCheckPosition = { source: string; path: string; snapshot: string; version?: string; lines?: string; digest?: string };
+export type UseCheckProbeSite = UseCheckPosition & { role: string; ref?: string };
+export type UseCheckProbe = {
+  direction?: 'input' | 'effect' | 'alternative' | 'caller';
+  reason: string; distinction: string; sites: UseCheckProbeSite[]; limitations: string[];
+};
+export type UseCheckSourceProbe = { id: string; probe: UseCheckProbe; relation?: string };
 export type UseCheckPoint = Omit<PointQuery, 'uses' | 'knownInputs'> & { use?: string };
 export type UseCheckItem = {
   id: string;
@@ -40,6 +47,7 @@ export type UseCheckItem = {
   point?: UseCheckPoint;
   input?: Inputs;
   position?: UseCheckPosition;
+  probe?: UseCheckProbe;
   before?: unknown;
   after?: unknown;
   coverage?: Coverage;
@@ -48,7 +56,8 @@ export type UseCheckItem = {
 };
 export type UseCheckStop = 'complete' | 'actionable' | 'limited' | 'conflict' | 'waiting_decision' |
   'cancelled' | 'budget' | 'stale_input' | 'unobserved';
-export type UseCheckNext = { kind: Intent['kind']; items: string[]; reason: string };
+export type UseCheckNext = { kind: Intent['kind']; items: string[]; reason: string;
+  locate?: { id: string; section: string; cursor: string }[] };
 export type UseCheckSummary = {
   v: typeof useCheckProtocol;
   subject?: UseCheckSubject['kind'];
@@ -60,6 +69,7 @@ export type UseCheckSummary = {
   next?: UseCheckNext[];
   more: boolean;
   nextCursor?: string;
+  newMaterial?: true;
 };
 
 // Stored identifiers are opaque to requests. Scope is derived from checked author permissions.
@@ -85,11 +95,15 @@ export type UseCheckObservation = {
 export type UseCheckOccurrence = {
   ref: string; position: UseCheckPosition; memberRef?: string; point?: UseCheckPoint;
   role?: 'positive' | 'background' | 'counterexample' | 'unknown';
-  input?: Inputs; actual?: unknown; knownAt?: string; eventAt?: string;
+  input?: Inputs; actual?: unknown; knownAt?: string; eventAt?: string; feedbackId?: string;
 };
+export type UseCheckSourceUse = {
+  questionId: string; readback: string; purpose: TrialQuestion['purpose']; route: UseCheckObservation['route'];
+};
+export type UseCheckSourceInput = string | { ref: string; uses: UseCheckSourceUse[] };
 export type UseCheckSourceBatch = {
   items: UseCheckItem[]; occurrences: UseCheckOccurrence[]; coverage: Coverage; cursor?: string;
-  pendingOrigins?: number[];
+  pendingOrigins?: number[]; pendingProbes?: UseCheckSourceProbe[];
 };
 export type UseCheckOriginBinding = {
   sourceRef: string;
@@ -119,7 +133,8 @@ export type UseCheckRun = {
   sourceCursor?: string; pendingQuestions?: TrialQuestion[];
   view?: string; equivalents?: Record<string, string>; comparisons?: string[];
   feedback?: UseCheckFeedbackProgress;
-  pendingSources?: string[];
+  pendingSources?: UseCheckSourceInput[];
+  pendingProbes?: UseCheckSourceProbe[];
 };
 export type UseCheckFeedbackKey = { id: string; stamp: string };
 export type UseCheckFeedbackProgress = {
@@ -133,13 +148,16 @@ export type UseCheckAdvanceInput = {
   remaining: number | null; previous?: UseCheckRun; notes?: readonly UseCheckNote[];
   sourceCursor?: string; pendingQuestions?: TrialQuestion[];
   feedback?: UseCheckFeedbackProgress;
-  pendingSources?: string[];
+  pendingSources?: UseCheckSourceInput[];
+  pendingProbes?: UseCheckSourceProbe[];
 };
 export type UseCheckEntry = {
   key: string; at: string; input: string; requestId?: string; signature?: string;
   run: UseCheckRun; questions: TrialQuestion[]; evidence: string[]; uses: string[];
   feedback?: UseCheckFeedbackKey[];
   originals?: UseCheckPosition[];
+  change?: string;
+  selectedMaterial?: string;
 };
 export type UseCheckGuard = { state: string; preceding?: string | null };
 export type UseCheckStore = {

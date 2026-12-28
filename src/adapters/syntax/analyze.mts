@@ -10,6 +10,8 @@ export type { Span, Expression, Statement, Procedure, Program } from '../../know
 
 const expressionLength = 2048;
 const analysisLimit = Symbol('JavaScript file exceeded its analysis budget');
+const analysisBudget = 1024 * 1024;
+const declarationBudget = 16 * 1024;
 
 export function javascript(path: string, text: string): Program {
   const compiler: typeof ts = createRequire(import.meta.url)('../../vendor/typescript.cjs');
@@ -28,9 +30,10 @@ export function javascript(path: string, text: string): Program {
 
   let size = 0;
   let visited = 0;
+  let declarationSize = 0;
   function account(length: number) {
     size += length;
-    if (size > 1024 * 1024) throw analysisLimit;
+    if (size > analysisBudget) throw analysisLimit;
   }
 
   function span(node: ts.Node): Span {
@@ -135,6 +138,7 @@ export function javascript(path: string, text: string): Program {
     }
     if (compiler.isTryStatement(node)) {
       return [{ ...row, kind: 'region',
+        catches: node.catchClause && [span(node.catchClause)],
         regions: [block(node.tryBlock), ...(node.catchClause ? [block(node.catchClause.block)] : []),
           ...(node.finallyBlock ? [block(node.finallyBlock)] : [])] }];
     }
@@ -205,6 +209,7 @@ export function javascript(path: string, text: string): Program {
             !compiler.isArrowFunction(member.initializer) && !compiler.isFunctionExpression(member.initializer))) {
           program.gaps.push({ ...span(member), why: '类体初始化待核', affects: name });
         }
+        if (compiler.isPropertyDeclaration(member)) observeDeclaration(member, name);
         discover(member, name);
       }
       return;
@@ -227,7 +232,9 @@ export function javascript(path: string, text: string): Program {
       const body = compiler.isBlock(node.body) ? block(node.body)
         : [{ ...span(node.body), kind: 'return', text: source(node.body) ?? '表达式超过分析长度', value: expr(node.body) }];
       program.procedures.push({ ...at, name, role,
-        params: node.parameters.map(param => source(param.name) ?? '参数名超过分析长度'), body });
+        params: node.parameters.map(param => source(param.name) ?? '参数名超过分析长度'),
+        positional: node.parameters.every(param => !param.dotDotDotToken && compiler.isIdentifier(param.name)) ?
+          node.parameters.map(param => param.name.getText(file)) : undefined, body });
       for (const param of node.parameters) parameterDefaults(param, name);
       discover(node.body, name);
       return;
@@ -250,11 +257,36 @@ export function javascript(path: string, text: string): Program {
     if (compiler.isComputedPropertyName(name) && compiler.isStringLiteralLike(name.expression)) return source(name) && name.expression.text;
   }
 
+  function observeDeclaration(node: ts.VariableDeclaration | ts.PropertyDeclaration, owner: string) {
+    const value = node.initializer;
+    if (!value || !compiler.isIdentifier(node.name) || declarationSize >= declarationBudget ||
+        compiler.isArrowFunction(value) || compiler.isFunctionExpression(value) || compiler.isClassExpression(value)) return;
+    const at = span(node);
+    if (at.end - at.line > 12) return;
+    // Read only the shallow identifiers already visible in the declaration AST.
+    // Re-running expr() here takes budget from later procedures and their normal facts.
+    const candidates = compiler.isObjectLiteralExpression(value) ? value.properties.slice(0, 12).flatMap(field =>
+      compiler.isPropertyAssignment(field) && !compiler.isComputedPropertyName(field.name) ? [field.initializer] :
+        compiler.isShorthandPropertyAssignment(field) ? [field.name] : []) :
+      compiler.isCallExpression(value) ? value.arguments.slice(0, 12) : [value];
+    const mentions = candidates.flatMap(item => {
+      const name = compiler.isStringLiteralLike(item) || compiler.isIdentifier(item) ? item.text :
+        compiler.isPropertyAccessExpression(item) && item.getWidth(file) <= 96 ? item.getText(file) : undefined;
+      return name && name.length <= 96 && /^[$\p{L}_][$\p{L}\p{N}_.]*$/u.test(name) ? [name] : [];
+    });
+    const declaration = { ...at, owner, name: node.name.text, mentions };
+    const cost = Buffer.byteLength(JSON.stringify(declaration)) + 1;
+    if (declarationSize + cost > declarationBudget) return;
+    declarationSize += cost;
+    (program.declarations ??= []).push(declaration);
+  }
+
   for (const node of file.statements) {
     try {
       discover(node);
       if (compiler.isVariableStatement(node)) {
         for (const variable of node.declarationList.declarations) {
+          observeDeclaration(variable, '');
           if (variable.initializer && !compiler.isArrowFunction(variable.initializer) &&
               !compiler.isFunctionExpression(variable.initializer) && !compiler.isClassExpression(variable.initializer)) {
             program.gaps.push({ ...span(variable), why: '顶层声明未解析' });
@@ -271,6 +303,7 @@ export function javascript(path: string, text: string): Program {
       break;
     }
   }
+  if (size + declarationSize > analysisBudget) delete program.declarations;
   return program;
 }
 

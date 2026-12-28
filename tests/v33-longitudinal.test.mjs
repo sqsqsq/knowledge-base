@@ -102,20 +102,22 @@ function rejectsChangedSource(products) {
   assert.ok(item);
   const read = ['read', task, '--item', item, '--source', 'code', '--path', 'registry.mjs', '--lines', '15-15'];
   const original = run(read);
-  assert.ok(original.evidence && original.content.includes('PENDING'));
-  const observations = first.items.filter(row => row.position?.path === 'registry.mjs' && row.after?.returns === 'PENDING');
-  assert.deepEqual(observations.map(row => row.position.lines).sort(), ['15-15', '25-25']);
-  assert.ok(observations.every(row => row.position.version === original.version && row.refs.length));
+  const alternate = run([...read.slice(0, -1), '25-25']);
+  assert.ok([original, alternate].every(row => row.evidence && row.content.includes('PENDING')));
   const current = run(['review', task, '--summary']);
   assert.equal(receiptForUse(current, 'baseline').at, first.at);
   const request = ['try-read', task, '--check', '--request-file', '-'];
-  const body = { requestId: 'source-version-replay', at: first.at };
+  const body = { requestId: 'source-version-replay', at: first.at, sources: [original.evidence, alternate.evidence] };
   const receipt = receiptForUse(run(request, body), 'baseline');
   assert.ok(receipt.items?.some(row => row.position?.version === original.version));
   assert.equal(receiptForUse(run(request, body), 'baseline').at, receipt.at);
   const detail = ['try-read', task, '--check', '--section', '/items'];
   const currentDetail = run(detail).review.records.map(row => row.value);
-  assert.ok(currentDetail.some(row => row.position?.version === original.version));
+  const observations = currentDetail.filter(row => row.kind === 'source' && row.support === 'literal' &&
+    [original, alternate].some(proof => row.position?.path === proof.path && row.position.lines === proof.lines &&
+      row.position.version === proof.version && row.position.digest === proof.digest));
+  assert.deepEqual(observations.map(row => row.position.lines).sort(), ['15-15', '25-25']);
+  assert.ok(observations.every(row => row.refs.length));
   const pagedDetail = [...detail, '--page-size', '1'];
   const firstPage = run(pagedDetail);
   assert.ok(firstPage.review.nextCursor);
@@ -150,20 +152,33 @@ function rejectsChangedSource(products) {
   assert.deepEqual(storedTrialKinds(sandbox, task), savedKinds, 'a changed source cannot advance or replace the saved receipt');
 }
 
-function rejectsChangedSourceFromAnEarlierPage(products) {
+async function rejectsChangedSourceFromAnEarlierPage(products) {
   const sandbox = products.sandbox('changed-source-after-equivalent-check');
   const sources = bindSources(sandbox, 'directory');
   sandbox.init(sources);
   const { run } = sandbox;
   const start = run(['build', '--source', 'code', '--source', 'standard', '--source', 'partner', '--goal-file', '-'], enrollmentGoal);
   const { task } = start;
-  const first = receiptForUse(start, 'baseline');
-  const fromPartner = row => row.position?.source === 'partner' && row.position.path === 'settings.json';
+  const ready = receiptForUse(start, 'baseline');
+  const read = (source, path, line) => run(['read', task, '--item', start.next.item,
+    '--source', source, '--path', path, '--lines', `${line}-${line}`]);
+  const selected = Array.from({ length: 9 }, (_, index) => read('code', 'registry.mjs', index + 1));
+  const partner = read('partner', 'settings.json', 2);
+  assert.match(partner.content, /"grayPartner": true/);
+  const requested = [...selected, partner].map(row => row.evidence);
+  assert.equal(new Set(requested).size, 10);
+  const first = receiptForUse(run(['try-read', task, '--check', '--request-file', '-'], {
+    requestId: 'select-originals-past-the-read-budget', at: ready.at, sources: requested,
+  }), 'baseline');
+  assert.ok(first.nextCursor);
+  const fromPartner = row => row.kind === 'source' && row.support === 'literal' && row.position?.source === 'partner' &&
+    row.position.path === partner.path && row.position.lines === partner.lines && row.position.digest === partner.digest;
   assert.ok(!checkPage(run, task).some(fromPartner), 'the changed file must first be observed on a later computation page');
   const completed = finishChecks(run, task, first, 'reach-later-source');
   assert.equal(completed.summary.counts.remaining, 0);
   const later = completed.rows.find(fromPartner);
-  assert.ok(later?.position.version && later.after?.original);
+  assert.equal(later?.position.version, partner.version);
+  assert.ok(later.refs.length);
 
   const request = ['try-read', task, '--check', '--request-file', '-'];
   const body = { requestId: 'same-input-new-request', at: completed.summary.at };
@@ -172,6 +187,14 @@ function rejectsChangedSourceFromAnEarlierPage(products) {
   assert.ok(checkPage(run, task).some(row => row.id === later.id && row.position.version === later.position.version));
   const before = run(['review', task, '--summary']);
   const stored = storedTrialKinds(sandbox, task);
+
+  const { assemble } = await load(sandbox.w, 'api/workspace');
+  const configured = json(join(sandbox.w, 'kb.sources.json'));
+  const sdk = assemble(sandbox.w, { version: integrationVersion, source: ({ id }) =>
+    id === 'partner' ? undefined : configured.sources.find(row => row.id === id) });
+  assert.throws(() => sdk(['try-read', task, '--check', '--section', '/items']), { result: 'out_of_scope' });
+  assert.throws(() => sdk(request, body), { result: 'out_of_scope' });
+  assert.deepEqual(storedTrialKinds(sandbox, task), stored);
 
   // Keep the settings valid. Only the later member's exact bytes change.
   appendFileSync(join(sources.find(source => source.id === 'partner').root, 'settings.json'), '\n ', 'utf8');
@@ -233,12 +256,28 @@ async function automaticCandidate(products) {
   assert.equal(readOnly.trial.answered, false);
   assert.equal(readOnly.useCheck?.at, initial.at);
   const firstItems = checkPage(run, task);
-  assert.ok(firstItems.some(row => row?.kind === 'readback' && row.refs.length), JSON.stringify(firstItems));
-  const nearby = firstItems.filter(row => row?.kind === 'source' && row.observation === 'different'
-    && row.position?.path === 'registry.mjs' && row.after?.returns === 'PENDING');
-  assert.equal(nearby.length, 2, JSON.stringify(firstItems).slice(0, 4500));
-  assert.equal(new Set(nearby.map(row => row.position.lines)).size, 2);
-  assert.notDeepEqual(nearby[0].after.effects, nearby[1].after.effects);
+  assert.ok(firstItems.some(row => row.kind === 'readback' && row.after?.route === 'natural' &&
+    row.refs.length && row.after.fragments?.some(fragment => fragment.text === claim)), JSON.stringify(firstItems));
+  const comparison = firstItems.find(row => row.kind === 'source' && ['15-15', '25-25'].every(lines =>
+    row.probe?.sites.some(site => site.path === 'registry.mjs' && site.lines === lines)));
+  assert.ok(comparison, JSON.stringify(firstItems).slice(0, 5000));
+  const action = initial.next?.find(step => step.items.includes(comparison.id));
+  assert.ok(action, JSON.stringify(initial).slice(0, 5000));
+  const locator = action.locate?.find(site => site.id === comparison.id);
+  const material = locator ? Object.fromEntries(run(['try-read', task, '--check', '--section', locator.section,
+    '--cursor', locator.cursor, '--request-file', '-'], { at: initial.at }).review.records.map(record => [record.key, record.value])) :
+    initial.items.find(row => row.id === comparison.id);
+  assert.equal(material?.id, comparison.id);
+  const automaticOriginals = material.after.excerpts.map(excerpt => excerpt.original).join('\n');
+  assert.match(automaticOriginals, /state\.(?:outbox\.push\(|cases\[.+\]\s*=\s*'PENDING')/);
+  assert.match(automaticOriginals, /state\.forwarded\.push\(/);
+  const alternatives = readOnly.current.alternatives.records.find(row => row.returns === 'PENDING');
+  assert.equal(alternatives?.actionVariants, 2, JSON.stringify(readOnly.current.alternatives));
+  const nearby = new Map(alternatives.originals.filter(row => row.material.at?.path === 'registry.mjs' &&
+    row.material.state === 'read').map(row => [row.material.at.lines, row.material.text]));
+  assert.deepEqual([...nearby.keys()].sort(), ['15-15', '25-25']);
+  assert.match(nearby.get('15-15'), /state\.outbox\.push\([\s\S]*return 'PENDING'/);
+  assert.match(nearby.get('25-25'), /state\.forwarded\.push\([\s\S]*return 'PENDING'/);
   assert.deepEqual(storedTrialKinds(sandbox, task), firstKinds, 'review and detail pagination must be read-only');
 
   const original = trial({ op: 'ask', requestId: 'ordinary-before', questions: [enrollmentQuestion] });

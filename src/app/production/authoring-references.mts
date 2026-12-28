@@ -3,6 +3,7 @@ import type { AuthoringContext, WriteReference } from '../../ports/authoring.mjs
 import type { Clause, Field, RecordPage, Relation } from '../../knowledge/records.mjs';
 import type { Row } from '../../knowledge/inventory.mjs';
 import type { Branch, Rule } from '../../knowledge/rules.mjs';
+import { clauseId, fieldId, identities, localId } from '../../knowledge/projection/formal-identity.mjs';
 import { revisions, type Claim } from '../../knowledge/revisions.mjs';
 import { localReading, locations, type History, type Observation } from './item.mjs';
 
@@ -18,6 +19,7 @@ export type Selected = {
   member?: Field | Relation | Clause;
   collection?: 'fields' | 'links' | 'claims';
   aliases?: readonly string[];
+  formal?: ReturnType<typeof identities>[number];
 };
 
 export type ObjectDetail = { name: string; type: string; identity?: RecordPage['identity']; aliases?: string[]; renamed?: true };
@@ -77,8 +79,11 @@ export function selections(context: AuthoringContext): Selected[] {
       if (claim.evidence.length && claim.evidence.every(id => evidence.has(id))) result.push(...candidateReferences(history, claim));
     }
   }
+  const version = context.histories[0]?.task.knowledge.commit;
   for (const { record: page } of context.baseline) {
-    if (page.identity) result.push({ page, aliases: page.aliases, view: {
+    if (!page.identity && !page.fields?.length && !page.links?.length && !page.claims?.length) continue;
+    const formal = version && new Map(identities(page, version).map(row => [row.kind + '\0' + row.id, row]));
+    if (page.identity) result.push({ page, aliases: page.aliases, formal: formal ? formal.get('record\0' + page.id) : undefined, view: {
       ref: short('registered', [page.id, page.identity, page.type, page.name, page.aliases]),
       kind: 'object', name: page.name, basis: page.evidence,
     } });
@@ -86,7 +91,10 @@ export function selections(context: AuthoringContext): Selected[] {
       for (const member of page[collection] ?? []) {
         const kind = collection === 'fields' ? 'field' : collection === 'links' ? 'link' : page.type === 'BusinessRule' ? 'rule' : 'claim';
         const name = 'name' in member ? member.name : 'rel' in member ? member.text ?? member.rel : member.text;
-        result.push({ page, member, collection, view: {
+        const id = collection === 'fields' ? fieldId(page, member) : collection === 'links' ? localId(page.id, member.id) :
+          clauseId(page, member as Clause);
+        const type = collection === 'fields' ? 'field' : collection === 'links' ? 'relation' : 'clause';
+        result.push({ page, member, collection, formal: formal ? formal.get(type + '\0' + id) : undefined, view: {
           ref: short('registered-' + kind, [page.id, member]), kind, name, scope: member.scope, basis: member.evidence,
         } });
       }

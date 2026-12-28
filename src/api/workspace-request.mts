@@ -12,8 +12,8 @@ const commands = new Map([
     'section', 'cursor', 'page-size'] }],
   ['submit', { slots: 1, options: ['item', 'file'] }],
   ['write', { slots: 1, options: ['request-file', 'recover', 'draft', 'item', 'event', 'target', 'summary', 'section', 'cursor', 'page-size', 'at'] }],
-  ['try-read', { slots: 1, options: ['request-file', 'check', 'section', 'cursor', 'page-size'] }],
-  ['review', { slots: 1, options: ['at', 'values-file', 'summary', 'section', 'cursor', 'page-size'] }],
+  ['try-read', { slots: 1, options: ['request-file', 'check', 'section', 'cursor', 'page-size', 'evidence', 'probe'] }],
+  ['review', { slots: 1, options: ['at', 'values-file', 'summary', 'section', 'cursor', 'page-size', 'compare-file'] }],
   ['prepare', { slots: 1, options: [] }],
   ['judge', { slots: 1, options: ['file', 'item'] }],
   ['publish', { slots: 0, options: ['revision', 'target', 'item', 'preview'] }],
@@ -23,7 +23,12 @@ const commands = new Map([
 
 export const workspaceCommands = Object.freeze([...commands.keys()]);
 
-export function parseCommand(args: string[]) {
+export function validProbeSelection(source: unknown, probe: unknown) {
+  const id = /^[a-f0-9]{64}$/;
+  return typeof source === 'string' && id.test(source) && typeof probe === 'string' && id.test(probe);
+}
+
+export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'ordinary') {
   const [command, ...rest] = args;
   const spec = command && commands.get(command);
   if (!spec) throw new Error('Unknown command');
@@ -54,20 +59,29 @@ export function parseCommand(args: string[]) {
     seen.add(token.name);
   }
   const task = positionals[0];
+  const compareFile = values['compare-file'];
+  const handoff = compareFile !== undefined ? 'compare' as const : values.section === '/handoff' && command === 'review' ? 'page' as const : undefined;
+  if (handoff && (values.at !== undefined || values['values-file'] !== undefined || values.summary ||
+      handoff === 'compare' && (compareFile !== '-' || values.section !== undefined || values.cursor !== undefined ||
+        values['page-size'] !== undefined))) throw new Error('Invalid handoff arguments');
   const file = values['config-file'] ?? values['goal-file'] ?? values.file ?? values['values-file']
-    ?? values['request-file'] ?? values['question-file'];
+    ?? values['request-file'] ?? values['question-file'] ?? compareFile;
   const requestFile = values['request-file'] as string | undefined;
   const knowledge = values.knowledge as string | undefined;
   const ref = values.ref as string | undefined;
   if (command === 'ask' && (!file || requestFile && (requestFile !== '-' || values['question-file'] || knowledge || ref || values.target)
       || !!knowledge !== !!ref || knowledge && (values.workspace || values.target))) throw new Error('Invalid query target');
   const useCheck = command === 'try-read' && values.check === true;
+  const evidence = values.evidence as string | undefined;
+  const probe = values.probe as string | undefined;
   const useCheckPage = useCheck && typeof values.section === 'string' ? {
     section: values.section, cursor: values.cursor as string | undefined,
     pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']),
   } : undefined;
   if (command === 'try-read' && (!useCheck && (requestFile !== '-' || values.section) ||
       useCheck && requestFile !== undefined && requestFile !== '-' ||
+      evidence !== undefined && (entry === 'managed' || !useCheck || requestFile !== undefined || useCheckPage) ||
+      probe !== undefined && !validProbeSelection(evidence, probe) ||
       !useCheckPage && (values.cursor || values['page-size']) ||
       useCheckPage && !/^\/items(?:\/(?:0|[1-9]\d{0,11}))?$/.test(useCheckPage.section))) {
     throw new Error('Invalid trial request or author check');
@@ -94,7 +108,6 @@ export function parseCommand(args: string[]) {
   if (command === 'build' && !Array.isArray(sources)) throw new Error('Missing source');
   if (values['feedback-file'] && (!values.previous || values['feedback-file'] === '-')) throw new Error('Invalid feedback');
   const item = values.item as string | undefined;
-  const evidence = values.evidence as string | undefined;
   const path = values.path as string | undefined;
   const lines = values.lines as string | undefined;
   const result = values.result as string | undefined;
@@ -144,6 +157,7 @@ export function parseCommand(args: string[]) {
     review: command === 'review' || command === 'resume' && (uses || independent) || command === 'read' && values.section
       ? { summary: values.summary === true, section: values.section as string | undefined,
       cursor: values.cursor as string | undefined, pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']) } : undefined,
-    requestFile, useCheck, useCheckPage, recover, writeDraft, ...(writeOutput && { writeOutput }), knowledge, ref,
+    requestFile, useCheck, useCheckPage, ...(probe !== undefined && { probe }), recover, writeDraft,
+    ...(writeOutput && { writeOutput }), knowledge, ref, handoff,
   };
 }

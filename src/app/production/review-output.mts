@@ -99,7 +99,7 @@ export function scanReviewOutput(workspace: string, task: string, options: Revie
 }
 
 export function reviewOutput(report: { workspace: string; task: string; result: string } & Record<string, unknown>,
-    options: ReviewOutput, revision: string) {
+    options: ReviewOutput, revision: string, extraSections?: () => ReturnType<typeof describeReviewSection>[]) {
   const { workspace, task, result, current, ...details } = report;
   const { section, cursor, pageSize = defaultPageSize } = options;
   if (!section) {
@@ -108,15 +108,16 @@ export function reviewOutput(report: { workspace: string; task: string; result: 
     }
     return { workspace, task, result, current, baseline: report.baseline, official: report.official,
       review: { mode: 'summary', revision, limited: !options.summary,
-        sections: Object.entries(report).filter(([, value]) => value !== undefined)
-          .map(([key, value]) => describeReviewSection(pointer('', key), value)) },
+        sections: [...Object.entries(report).filter(([, value]) => value !== undefined)
+          .map(([key, value]) => describeReviewSection(pointer('', key), value)), ...extraSections?.() ?? []] },
       next: '以 --section 和可选 --page-size 读取明细，随后用返回的 nextCursor 续读' };
   }
   return reviewPage(report, { section, cursor, pageSize }, revision);
 }
 
 export function reviewPage(report: { workspace: string; task: string; result: string } & Record<string, unknown>,
-    { section, cursor, pageSize = defaultPageSize }: ReviewOutput & { section: string }, revision: string) {
+    { section, cursor, pageSize = defaultPageSize }: ReviewOutput & { section: string }, revision: string,
+    storedDetails?: ReadonlyMap<string, ReturnType<typeof describeReviewSection>>) {
   const { workspace, task, result, current } = report;
   let value: unknown = report;
   for (const part of section.slice(1).split('/')) {
@@ -146,7 +147,8 @@ export function reviewPage(report: { workspace: string; task: string; result: st
       content = value.slice(position, end);
     }
     const path = descriptor.kind === 'object' || descriptor.kind === 'array' ? pointer(section, key) : section;
-    const row = reviewRecord(key, path, content);
+    const detail = storedDetails?.get(path);
+    const row = detail ? { key, path, detail } : reviewRecord(key, path, content);
     const size = Buffer.byteLength(JSON.stringify(row)) + 1;
     if (bytes + size > maxPageBytes - 8192) break;
     records.push(row);

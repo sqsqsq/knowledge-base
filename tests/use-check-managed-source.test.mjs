@@ -30,7 +30,8 @@ function sourceMember(path, locator, raw) {
   return { path, raw, text, proof, descriptor };
 }
 const locations = ['north', 'south'].map(lane => {
-  const raw = JSON.stringify({ lane, outcome: lane === 'north' ? '蓝签已登记' : '白签已登记' });
+  const raw = JSON.stringify({ lane, ...(lane === 'north' ? { previousLane: 'south' } : {}),
+    outcome: lane === 'north' ? '蓝签已登记' : '白签已登记' });
   const id = 'rule.' + lane + '-receipt';
   return { ...sourceMember(lane + '-observation.md', lane, raw), lane, id, memberRef: id + '/receipt' };
 });
@@ -87,14 +88,16 @@ const api = assembleManagedWorkspace(fixture.w, {
   },
   useFeedback: { version: 'authorized-fixture-origins', read({ pin, refs }) {
     const items = locations.flatMap(({ lane, raw, path, proof, memberRef }, index) => {
-      if (refs && !refs.includes(lane)) return [];
       // The reviewer can know a receipt exists without still being able to read its original.
       const bound = evidence(pin.task, sourceId, path, '1-1', fixedPin.revision, raw);
-      return [{ id: lane, item: pin.item, question: questions[index], origin: {
+      const current = { id: lane, item: pin.item, question: questions[index], origin: {
         sourceRef: bound.id, position: { source: sourceId, path, snapshot: fixedPin.revision,
           version: fixedPin.revision, lines: '1-1', digest: bound.digest },
-        evidence: proof.id, memberRef, point, role: 'positive', fields: { '窗口': 'lane' },
-      } }];
+        evidence: proof.id, memberRef, point, role: 'positive', fields: { '窗口': 'lane' }, eventAt: '2026-06-01',
+      } };
+      const earlier = { ...current, id: lane + '-earlier', origin: { ...current.origin,
+        fields: { '窗口': 'previousLane' }, eventAt: '2026-05-01' } };
+      return (lane === 'north' ? [current, earlier] : [current]).filter(row => !refs || refs.includes(row.id));
     });
     return { coverage: 'complete', items };
   } },
@@ -138,10 +141,13 @@ test('author checks disclose each managed-source clause only while its exact ori
     const items = await details();
     for (const row of locations) {
       assert.ok(readbackReferences(items, row), row.memberRef);
-      const replay = items.find(item => item.kind === 'readback' && item.position?.path === row.path);
+      const replay = items.find(item => item.kind === 'readback' && item.position?.path === row.path && item.input?.['窗口'] === row.lane);
       assert.equal(replay?.after?.state, 'hit', JSON.stringify(replay));
       assert.equal(replay?.input?.['窗口'], row.lane);
     }
+    const earlier = items.find(item => item.kind === 'readback' &&
+      item.position?.path === locations[0].path && item.input?.['窗口'] === 'south');
+    assert.equal(earlier?.after?.state, 'excluded', JSON.stringify(earlier));
   });
 
   await t.test('withdrawing one exact original keeps the other clause readable', async () => {

@@ -9,13 +9,15 @@ import { productionRuntime } from './production-runtime.mjs';
 import type { Ports } from '../ports/workspace.mjs';
 import { workspaceApiVersion, workspaceCompatibility, type WorkspaceVersions } from '../ports/workspace-version.mjs';
 import { Problem } from '../shared/values.mjs';
-import { parseCommand, workspaceCommands } from './workspace-request.mjs';
+import { parseCommand, validProbeSelection, workspaceCommands } from './workspace-request.mjs';
 import { fitsJson } from '../app/production/review-output.mjs';
 import { localTryRead, readTrialInput } from './try-read-workspace.mjs';
+import { workspaceHandoff } from './handoff-workspace.mjs';
+import type { HandoffInput } from '../app/production/handoff-comparison.mjs';
 import type { WriteRequest } from '../ports/authoring.mjs';
 import { parseUseCheck } from './use-check-request.mjs';
 import { authorCheckFrame } from './use-check-frame.mjs';
-import { automaticCheckResult, automaticUseCheck, computeAuthorCheck, displayCheckPage, limitCheck, readUseCheck,
+import { automaticCheckResult, automaticUseCheck, computeAuthorCheck, computeAuthorCheckFromEvidence, displayCheckPage, limitCheck, readUseCheck,
   saveAuthorCheck } from './use-check-workspace.mjs';
 import type { UseCheckCapture, UseCheckRequest, UseCheckSelection, UseCheckSummary } from '../ports/use-check.mjs';
 import type { WorkspaceRuntime } from '../app/production/workspace.mjs';
@@ -32,17 +34,19 @@ export type { WorkspaceVersions } from '../ports/workspace-version.mjs';
 export type { TrialAuthority, TrialDisclosure, TrialQuestion, TrialReaderGrant, TrialSession, TryReadRequest } from '../ports/try-read.mjs';
 export type { AuthoringIdentity, WriteDraft, WriteDraftQuery, WriteIntent, WriteItem, WriteReference, WriteRequest } from '../ports/authoring.mjs';
 export type { UseCheckRequest, UseCheckSummary, UseFeedbackPort } from '../ports/use-check.mjs';
+export type { HandoffInput } from '../app/production/handoff-comparison.mjs';
 
 export const capabilities = Object.freeze({
   role: 'workspace', apiVersion: workspaceApiVersion, ...workspaceCompatibility, commands: workspaceCommands,
 });
 
 export function negotiate(versions: WorkspaceVersions = {}) {
-  const { apiVersion, workspaceFormat, migration, useCheckV } = versions;
+  const { apiVersion, workspaceFormat, migration, useCheckV, handoffCompareV } = versions;
   if (apiVersion !== undefined && apiVersion !== capabilities.apiVersion ||
       workspaceFormat !== undefined && workspaceFormat !== capabilities.workspaceFormat ||
       migration !== undefined && migration !== capabilities.migration ||
-      useCheckV !== undefined && useCheckV !== capabilities.useCheckV) {
+      useCheckV !== undefined && useCheckV !== capabilities.useCheckV ||
+      handoffCompareV !== undefined && handoffCompareV !== capabilities.handoffCompareV) {
     return { status: 'unsupported' as const, capabilities };
   }
   return { status: 'ok' as const, capabilities };
@@ -51,11 +55,16 @@ export function negotiate(versions: WorkspaceVersions = {}) {
 type Request = ReturnType<typeof parseCommand>;
 
 export function workspace(root: string, action: WorkspaceAction, input?: string, ports?: Ports) {
+  if (action.probe !== undefined && (action.command !== 'try-read' || !action.useCheck)) {
+    throw new Problem('invalid_arguments', '局部线索须通过 try-read --check 续查');
+  }
   if (action.command === 'try-read' && action.task) {
     if (action.useCheck) return workspaceUseCheck(root, productionRuntime(root, ports), action, input);
+    if (action.evidence !== undefined) throw new Problem('invalid_arguments', '指定复核依据时需要 --check');
     return localTryRead(root, productionRuntime(root, ports), action.task, readTrialInput(input ?? ''));
   }
   const runtime = productionRuntime(root, ports, action.command === 'init');
+  if (action.handoff) return workspaceHandoff(runtime, action, input);
   let capture: UseCheckCapture | undefined;
   runtime.production.captureUseCheck = event => { capture = event; };
   const result = workspaceResponse(applyWorkspace(runtime, action, input), action);
@@ -65,32 +74,47 @@ export function workspace(root: string, action: WorkspaceAction, input?: string,
 const localAccess = { scope: 'author_check', original: true };
 
 function workspaceUseCheck(root: string, runtime: WorkspaceRuntime, action: WorkspaceAction, input: unknown) {
+  if (action.probe !== undefined && !validProbeSelection(action.evidence, action.probe)) {
+    throw new Problem('invalid_arguments', '局部线索需要本次取证编号');
+  }
+  if (action.evidence !== undefined && (action.requestFile !== undefined || action.useCheckPage)) {
+    throw new Problem('invalid_arguments', '复核依据简写须与完整请求及明细查询分开');
+  }
   const call = parseUseCheck(input, action.requestFile, action.useCheckPage);
   const selected = call.mode === 'page' ? call.selector?.subject : call.request?.subject;
   const frame = authorCheckFrame(root, runtime, action.task!, localAccess, selected);
   if (call.mode === 'page') return displayCheckPage(frame, call);
+  const computed = action.evidence === undefined ? computeAuthorCheck(frame, call.request, true) :
+    computeAuthorCheckFromEvidence(frame, action.evidence, action.probe);
   return { workspace: frame.binding.workspace, task: frame.binding.task, result: 'ok',
-    useCheck: saveAuthorCheck(frame, computeAuthorCheck(frame, call.request, true)) };
+    useCheck: saveAuthorCheck(frame, computed) };
 }
 
 function withLocalUseCheck<T extends object>(root: string, runtime: WorkspaceRuntime, action: WorkspaceAction, result: T,
     capture?: UseCheckCapture): T & { useCheck?: UseCheckSummary } {
-  const original: T & { useCheck?: UseCheckSummary } = { ...result };
-  const reading = readUseCheck(action, result);
-  if (reading) return { ...result, useCheck: reading };
+  const reading = readUseCheck(action, result, true);
+  if (reading) return workspaceResponseWithUseCheck(result, reading);
   const work = automaticUseCheck(action, result, capture);
-  if (!work) return original;
+  if (!work) return result;
   try {
     const prepared = capture?.kind === 'prepared' ? capture : undefined;
     const frame = authorCheckFrame(root, runtime, work.task, localAccess,
       prepared && { kind: 'prepared', key: prepared.key }, prepared, capture?.kind === 'scan-ready',
       capture?.kind === 'reviewed' ? capture : undefined);
     const observed = automaticCheckResult(frame, work, result as Record<string, unknown>);
-    if (!observed) return original;
-    return { ...result, useCheck: 'entry' in observed ? saveAuthorCheck(frame, observed) : observed };
+    return observed ? workspaceResponseWithUseCheck(result, 'entry' in observed ? saveAuthorCheck(frame, observed) : observed) : result;
   } catch (error) {
-    return { ...result, useCheck: limitCheck(error) };
+    return workspaceResponseWithUseCheck(result, limitCheck(error));
   }
+}
+
+export function workspaceResponseWithUseCheck<T extends object>(response: T, useCheck: UseCheckSummary): T & { useCheck: UseCheckSummary } {
+  // Keep identity and the review together in JSON previews, before any long receipt fields.
+  const heading: Record<string, unknown> = {};
+  for (const key of ['workspace', 'task', 'result', 'item', 'request', 'at', 'revision', 'version', 'key', 'base'] as const) {
+    if (Object.hasOwn(response, key)) heading[key] = response[key as keyof T];
+  }
+  return Object.assign({ ...heading, useCheck }, response, { useCheck });
 }
 
 export function workspaceResponse(response: ReturnType<typeof applyWorkspace>, action: WorkspaceAction) {
@@ -106,6 +130,13 @@ export function workspaceResponse(response: ReturnType<typeof applyWorkspace>, a
     [...new Set([...gaps.slice(0, 8), ...gaps.slice(-12)])].map(gap => gap.length <= 2048 ? gap : gap.slice(0, 2048) + '…');
   const query = 'query' in response && fitsJson(response.query, 1024 * 1024) ? response.query : undefined;
   const review = 'review' in response && fitsJson(response.review, 1024 * 1024) ? response.review : undefined;
+  const adoption = 'adoption' in response ? response.adoption : undefined;
+  let shownAdoption = adoption;
+  if (adoption && !fitsJson(adoption, 1024 * 1024) && typeof adoption === 'object' && 'result' in adoption) {
+    shownAdoption = { result: adoption.result, commit: 'commit' in adoption ? adoption.commit : undefined,
+      base: 'base' in adoption ? adoption.base : undefined,
+      recordCount: 'records' in adoption && Array.isArray(adoption.records) ? adoption.records.length : undefined, limited: true };
+  }
   return { task, workspace, result,
     item: 'item' in response ? response.item : next?.item,
     revision: 'revision' in response ? response.revision : undefined,
@@ -115,7 +146,7 @@ export function workspaceResponse(response: ReturnType<typeof applyWorkspace>, a
       revision: 'revision' in next ? next.revision : undefined,
       kind: 'kind' in next ? next.kind : undefined,
       question: 'question' in next && fitsJson(next.question, 32 * 1024) ? next.question : undefined },
-    query, review, blocked: blocked || undefined, limited: true,
+    query, review, adoption: shownAdoption, blocked: blocked || undefined, limited: true,
     gaps: [...shownGaps, '任务明细超过响应预算'], gapCount: gaps.length,
     recovery: blocked ? '核对阻塞原因后用 build 建立当前调查，可用 review --summary 检查原任务' :
       action.uses ? '用相同反查和 --section /query/members 分段读取查询结果' :
@@ -163,6 +194,7 @@ export function bindLauncher(launcherRoot: string, args: string[]) {
   return {
     command: request.command,
     useCheck: request.useCheck,
+    handoff: request.handoff,
     file: request.file,
     requestFile: request.requestFile,
     run: (input?: string) => execute(root, request, input),
@@ -172,7 +204,7 @@ export function bindLauncher(launcherRoot: string, args: string[]) {
 export function assemble(root: string, ports: Ports) {
   const base = directory(root);
   if (typeof ports.version !== 'string' || !ports.version.trim()) throw new Error('Missing integration version');
-  return (args: string[], input: string | WriteRequest | UseCheckRequest | UseCheckSelection = '') => {
+  return (args: string[], input: string | WriteRequest | UseCheckRequest | UseCheckSelection | HandoffInput = '') => {
     const request = parseCommand(args);
     if (request.workspace && directory(request.workspace) !== base || request.knowledge) {
       throw new Problem('out_of_scope', '目标不在当前组合范围');
@@ -183,6 +215,7 @@ export function assemble(root: string, ports: Ports) {
       return withLocalUseCheck(base, runtime, request, result);
     }
     if (request.useCheck) return workspaceUseCheck(base, productionRuntime(base, ports), request, input);
+    if (request.handoff) return workspaceHandoff(productionRuntime(base, ports), request, input);
     if (typeof input !== 'string') throw new Problem('invalid_arguments', '此命令需要文本输入');
     return execute(base, request, input, ports);
   };

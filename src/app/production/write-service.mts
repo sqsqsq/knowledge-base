@@ -2,10 +2,11 @@ import type { AuthoringContext, WriteDraftQuery, WriteGroup as CompiledGroup, Wr
 import { canonical, canonicalDigest, Problem } from '../../shared/values.mjs';
 import { compileWrite, normalizeWriteRequest, openWriteDraft, parseWriteForm, writeReferences } from './authoring.mjs';
 import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
-import { advance, type History } from './item.mjs';
+import { acceptedRevision, historySteps, type History } from './item.mjs';
 import { review } from './review.mjs';
 import { checkedUses, type ConventionChecks } from './convention-use.mjs';
 import type { Page } from '../../knowledge/records.mjs';
+import { revisions } from '../../knowledge/revisions.mjs';
 import type { WriteGroup, WriteGuard, WriteReceipt, WriteStore } from './write-store.mjs';
 import { validateWriteOutput, writeOutput, type WriteOutputOptions } from './write-output.mjs';
 
@@ -20,23 +21,27 @@ export type WriteScope = Omit<AuthoringContext, 'revision'> & {
 
 type Current = ReturnType<typeof currentWrite>;
 
-function currentWrite(scope: WriteScope) {
-  const histories = [...scope.histories];
-  const first = histories[0];
+function writeFrame(scope: WriteScope) {
+  const first = scope.histories[0];
   if (!first) throw new Problem('invalid_arguments', '任务不存在');
   const { workspace, task, knowledge } = first.task;
-  const steps = histories.map(history => advance(history).next);
   const authority = canonicalDigest([workspace, task, scope.authority]);
   const frame = canonicalDigest([authority, knowledge, scope.identity, scope.item, scope.vocabulary]);
+  return { workspace, task, authority, frame };
+}
+
+function currentWrite(scope: WriteScope, binding = writeFrame(scope), calculation = historySteps()) {
+  const histories = [...scope.histories];
+  const steps = histories.map(calculation.guard);
   const active = steps.filter((_, index) => index === 0 || !!histories[index]!.observations.length || !!histories[index]!.submissions.length);
-  const revision = canonicalDigest([frame, scope.catalog, active.map(({ item, input, revision }) => [item, input, revision]).sort(),
+  const revision = canonicalDigest([binding.frame, scope.catalog, active.map(({ item, input, revision }) => [item, input, revision]).sort(),
     histories.flatMap(history => history.submissions.filter(row => row.revision === null).map(row => row.raw))]);
-  return { context: { ...scope, histories, revision }, workspace, task, authority, frame,
+  return { context: { ...scope, histories, revision }, ...binding, calculation,
     steps: new Map(steps.map(step => [step.item, step])) };
 }
 
-export function writeSummary(scope: WriteScope) {
-  const { context } = currentWrite(scope);
+export function writeSummary(scope: WriteScope, calculation?: ReturnType<typeof historySteps>) {
+  const { context } = currentWrite(scope, undefined, calculation);
   return { writeRevision: context.revision, writeReferences: scope.gaps.length ? [] : writeReferences(context) };
 }
 
@@ -69,6 +74,11 @@ function withPlan(histories: readonly History[], groups: WriteGroup[]) {
   ] }));
 }
 
+function currentUsesAreChecked(current: Current, history: History) {
+  const uses = revisions(history.submissions).current?.conventionUses ?? [];
+  return !uses.length || checkedUses(history, uses, current.calculation.advance(history).next, current.context.conventions);
+}
+
 function authorizeGroups(current: Current, groups: CompiledGroup[]) {
   const completed = new Set<string>();
   const histories = new Map(current.context.histories.map(row => [row.task.item, row]));
@@ -78,11 +88,7 @@ function authorizeGroups(current: Current, groups: CompiledGroup[]) {
       return { ...group, submissions: [], items: group.items.map(({ id, group }) =>
         ({ id, group, status: 'blocked', reason: '前序变更未保存' })) };
     }
-    const affected = group.guards.find(({ item }) => {
-      const history = histories.get(item)!;
-      const { candidate, next } = advance(history);
-      return !checkedUses(history, candidate?.conventionUses ?? [], next, current.context.conventions);
-    });
+    const affected = group.guards.find(({ item }) => !currentUsesAreChecked(current, histories.get(item)!));
     if (affected) {
       const named = group.items.some(item => item.item === affected.item);
       return { ...group, submissions: [], items: group.items.map((item, index) =>
@@ -109,7 +115,7 @@ function reviewed(current: Current, before: History[], after: History[]) {
   const changes = composition(current, after);
   const effective = overlayCandidates(baseline, changes);
   const visible = scopedReview(after, current.context.access);
-  const report = review(visible, current.context.gaps, true, baseline, undefined, effective);
+  const report = review(visible, current.context.gaps, true, baseline, current.calculation.advance(visible[0]!), effective);
   const delta = difference(overlayCandidates(baseline, composition(current, before)), effective);
   const scope = visible === after ? [] : ['本回执只核对已载入且获准的工作项，全任务请看 review'];
   return { changes, delta, checks: report.checks, gaps: [...new Set([...report.gaps, ...changes.pending, ...scope])] };
@@ -159,16 +165,15 @@ function receiptView(storeReceipt: WriteReceipt, current: Current, replay: boole
   });
   const after = snapshot('after');
   for (const [item, bound] of bounds) {
-    if (advance(after.find(history => history.task.item === item)!).next.revision !== bound.after) {
+    const history = after.find(history => history.task.item === item);
+    if (!history || acceptedRevision(history.submissions) !== bound.after) {
       throw new Problem('unavailable', '编写回执对应的工作项修订无法读回');
     }
   }
   const verification = reviewed(current, snapshot('before'), after);
   const authorized = new Set(receiptItems(storeReceipt));
-  const usesCurrent = current.context.histories.filter(history => authorized.has(history.task.item)).every(history => {
-    const { candidate, next } = advance(history);
-    return checkedUses(history, candidate?.conventionUses ?? [], next, current.context.conventions);
-  });
+  const usesCurrent = current.context.histories.filter(history => authorized.has(history.task.item))
+    .every(history => currentUsesAreChecked(current, history));
   const sameFrame = storeReceipt.frame === current.frame;
   const continuable = sameFrame && usesCurrent && !current.context.gaps.length && storeReceipt.observed.every(step => {
     const now = current.steps.get(step.item);
@@ -188,10 +193,11 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
   const request = readWriteRequest(value);
   validateWriteOutput(output, request.mode === 'preview');
   const selected = request.intents.flatMap(intent => intent.item ?? []);
-  const initial = currentWrite(load(selected));
+  const scope = load(selected);
+  const binding = writeFrame(scope);
   const input = canonical(request);
   if (request.mode === 'apply') {
-    const stored = store.read(initial.workspace, initial.task, request.request);
+    const stored = store.read(binding.workspace, binding.task, request.request);
     if (stored) {
       const current = currentWrite(load(receiptItems(stored)));
       requireReceiptAccess(stored, current);
@@ -199,11 +205,12 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
       return { kind: 'response' as const, response: writeOutput(receiptView(stored, current, true), output, stored.input) };
     }
   }
-  if (initial.context.gaps.length) throw new Problem('stale_input', initial.context.gaps.join('；'));
+  if (scope.gaps.length) throw new Problem('stale_input', scope.gaps.join('；'));
+  const initial = currentWrite(scope, binding);
   if (output.section && request.at !== initial.context.revision) {
     throw new Problem('stale_input', '预演输入已变化，请用当前评审版重新预演');
   }
-  const compiled = authorizeGroups(initial, compileWrite(initial.context, request));
+  const compiled = authorizeGroups(initial, compileWrite(initial.context, request, initial.calculation));
   if (request.mode === 'preview') {
     const verification = reviewed(initial, [...initial.context.histories], withPlan(initial.context.histories, compiled));
     const response = { workspace: initial.workspace, task: initial.task, request: request.request, at: request.at,
@@ -211,7 +218,9 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
       gaps: [...new Set([...compiled.flatMap(group => group.gaps ?? []), ...verification.gaps])] };
     return { kind: 'response' as const, response: writeOutput(response, output, input) };
   }
-  const current = requireCurrent(load(selected));
+  const fresh = load(selected);
+  if (fresh.gaps.length) throw new Problem('stale_input', fresh.gaps.join('；'));
+  const current = writeFrame(fresh);
   if (current.frame !== initial.frame) throw new Problem('stale_input', '编写范围、身份策略或知识基线已变化');
   const groups = compiled.map(group => ({ ...group, items: group.items.map(item => item.status === 'preview' ?
     { ...item, status: 'saved' as const } : item) }));
@@ -219,9 +228,9 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
     ...group.guards.map(step => step.item), ...group.items.flatMap(item =>
       [...item.item ? [item.item] : [], ...item.choices?.flatMap(choice => choice.item ?? []) ?? []]),
   ])]);
-  const access = current.context.access && Object.fromEntries([...current.context.access].filter(([item]) => involved.has(item)));
+  const access = fresh.access && Object.fromEntries([...fresh.access].filter(([item]) => involved.has(item)));
   const saved = store.commit({ workspace: current.workspace, task: current.task, request: request.request,
-    at: request.at, input, scope: current.authority, frame: current.frame, access, groups });
+    at: request.at, input, scope: current.authority, frame: current.frame, access, baseline: fresh.baseline, groups });
   return { kind: 'receipt' as const, ...saved, summary: output.summary };
 }
 
@@ -250,7 +259,7 @@ export function readWriteRequest(value: unknown) {
 
 export function recoverWrite(store: WriteStore, load: LoadScope, request: string, output: WriteOutputOptions = {}) {
   validateWriteOutput(output, true);
-  const current = currentWrite(load());
+  const current = writeFrame(load());
   const receipt = store.read(current.workspace, current.task, request);
   if (!receipt) throw new Problem('invalid_arguments', '编写回执不存在');
   const response = { ...receiptView(receipt, currentWrite(load(receiptItems(receipt))), true),

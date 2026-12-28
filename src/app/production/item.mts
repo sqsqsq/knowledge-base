@@ -2,7 +2,7 @@ import { advance as advanceInvestigation } from '../../investigation/advance.mjs
 import { canonical, canonicalDigest, digest, Problem } from '../../shared/values.mjs';
 export { canonical, digest, Problem } from '../../shared/values.mjs';
 import type { Prepared } from './io.mjs';
-import { scanEvidence, type Scan, type Row } from '../../knowledge/reconstruction/inventory.mjs';
+import { scanEvidence, type Scan, type Row, type Work } from '../../knowledge/reconstruction/inventory.mjs';
 import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
 import { conventionUseKey, merge, revisions, rules, type Candidate } from '../../knowledge/revisions.mjs';
 import { ordinaryKey } from '../../knowledge/reconstruction/revisions.mjs';
@@ -37,7 +37,7 @@ export type Task = {
   convention?: TaskConvention;
   sources: SourceVersion[];
   scan?: Scan;
-  incremental?: Incremental;
+  incremental?: Omit<Incremental, 'work'> & Partial<Pick<Incremental, 'work'>>;
   priorSources?: Pick<SourceVersion, 'id' | 'root' | 'kind'>[];
   knowledge: { status: string; id?: string; root?: string; ref?: string; commit?: string };
 };
@@ -132,16 +132,49 @@ export function compare(task: Task, reading: Row[] | undefined, observations: Ob
   return result;
 }
 
-export function advance({ task, observations, submissions }: History) {
+function historyInput(task: Task, observations: Observation[], work: Work | undefined) {
+  return work
+    ? digest(canonical([task.workspace, task.task, task.version, task.guide, task.knowledge, work, observations,
+      ...(task.convention ? [task.convention] : [])]))
+    : canonicalDigest([task, observations]);
+}
+
+export function acceptedRevision(submissions: readonly Submission[]) {
+  return submissions.findLast(entry => entry.revision !== null)?.revision ?? 0;
+}
+
+// Use within one loaded scope. Plans change submissions, but share the loaded task and observations.
+export function historySteps() {
+  const tasks = new WeakMap<Task, WeakMap<Observation[], string>>();
+  function input({ task, observations }: History) {
+    let byObservation = tasks.get(task);
+    if (!byObservation) {
+      byObservation = new WeakMap();
+      tasks.set(task, byObservation);
+    }
+    const known = byObservation.get(observations);
+    if (known !== undefined) return known;
+    const fresh = historyInput(task, observations, task.scan?.items.find(item => item.item === task.item));
+    byObservation.set(observations, fresh);
+    return fresh;
+  }
+  return {
+    guard: (history: History) => ({ item: history.task.item, input: input(history), revision: acceptedRevision(history.submissions) }),
+    advance: (history: History) => advanceHistory(history, input(history)),
+  };
+}
+
+export function advance(history: History) {
+  return advanceHistory(history);
+}
+
+function advanceHistory({ task, observations, submissions }: History, boundInput?: string) {
   const accepted = submissions.filter(entry => entry.revision !== null);
   const last = accepted.at(-1);
   const candidate = revisions(accepted).current;
   const work = task.scan?.items.find(item => item.item === task.item);
   const evidence = [...new Set([...locations(task), ...observations].filter(entry => entry.digest).map(entry => entry.id))];
-  const input = work
-    ? digest(canonical([task.workspace, task.task, task.version, task.guide, task.knowledge, work, observations,
-      ...(task.convention ? [task.convention] : [])]))
-    : canonicalDigest([task, observations]);
+  const input = boundInput ?? historyInput(task, observations, work);
   const previous = accepted.map(entry => ({
     item: task.item, revision: entry.revision, input: JSON.parse(entry.raw).input,
   }));

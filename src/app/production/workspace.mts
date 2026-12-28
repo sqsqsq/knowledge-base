@@ -9,10 +9,12 @@ import { draftWrite, recoverWrite, writeTask } from './write-service.mjs';
 import type { WriteDraftQuery } from '../../ports/authoring.mjs';
 import type { WriteOutputOptions } from './write-output.mjs';
 import { useCheckV, type UseCheckPage } from '../../ports/use-check.mjs';
+import { handoffCompareV } from '../../ports/workspace-version.mjs';
 
 
 export type Migration = { from: string; identity: string; apply: boolean; stopped: boolean; rollback: boolean };
-export type WorkspaceAction = Action & { apply: boolean; migration?: Migration; useCheck?: boolean; useCheckPage?: UseCheckPage };
+export type WorkspaceAction = Action & { apply: boolean; migration?: Migration; useCheck?: boolean; useCheckPage?: UseCheckPage; probe?: string;
+  handoff?: 'page' | 'compare' };
 type Knowledge = { id: string; root: string; ref: string; commit: string };
 type Selection = { target: string; revision?: string; manifest?: string; items: string[]; preview?: boolean };
 type Operation = { result: string; [key: string]: unknown };
@@ -71,7 +73,7 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
   const details = {
     version, runtime: runtime.runtime, capabilities: ['init', 'status', 'doctor', 'build', 'resume', 'read', 'submit',
       ...(production.state.write ? ['write'] : []), 'try-read', 'review', 'prepare', 'ask', 'judge', 'migrate'],
-    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified', useCheckV,
+    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified', useCheckV, handoffCompareV,
   };
   const { command, apply } = action;
   if (command === 'migrate' && action.migration) return runtime.migrate(action.migration);

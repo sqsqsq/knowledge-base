@@ -16,12 +16,16 @@ export type Phase = 'listing' | 'scanning' | 'checking' | 'linking' | 'ready';
 export type Checkpoint = { phase: Phase; source: number; cursor: number };
 export type ScanPlan = { previous?: string; feedback?: unknown[] };
 export type Chunk = Omit<Scan, 'items'> & { reused: string[] };
-export type ReviewField = 'facts' | 'locations' | 'ranges' | 'localObservations';
+export type ReviewField = 'facts' | 'locations' | 'ranges' | 'localObservations' | 'items';
+export type ScanProgress = Checkpoint & { revision: number; listed: number; scanned: number; batches: number };
 export type ReviewPosition = { source: number; chunk: number; offset: number };
 export type SurveyInput = { sources: SourceVersion[]; ranges: Scan['ranges']; rows: Row[];
   local: NonNullable<Scan['localObservations']>;
 };
+// A null scan means the requested file was outside the loaded work-item chunks.
+export type ScopedRead = { source?: string; path?: string; evidence?: string; scan?: Scan | null };
 export type Links = { matches: { id: string; matches: string[] }[]; extra: Row[]; items: Work[]; transfers?: Scan['transfers'] };
+export type ScanParts = { chunks: Iterable<Chunk>; links: Iterable<Omit<Links, 'items'>>; work: Iterable<Work> };
 export type Prepared = {
   key: string; patch: string; target: string; ref: string; base: string | null;
   conventionUses?: PreparedConventionUse[];
@@ -38,11 +42,18 @@ export type Inspection = {
 };
 export type ScanStore = {
   pending(): { task: Task; state: Checkpoint; plan: ScanPlan } | undefined;
-  progress(): Checkpoint & { revision: number; listed: number; scanned: number; batches: number };
+  progress(): ScanProgress;
+  readySummary(): { task: Task; progress: ScanProgress; item?: string; itemCount: number } | undefined;
   manifest(source: number, fixed: SourceVersion): SourceVersion;
   members(state: Checkpoint, limit: number): Member[];
+  /** Read a single member from a ready task's frozen, authorized manifest. */
+  member(source: string, path: string): Member | undefined;
+  memberScan(source: number, paths: string[]): Scan;
+  project<T>(read: (parts: ScanParts) => T): T;
+  comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T): T | undefined;
   advance(state: Checkpoint, next: Checkpoint): void;
   include(source: SourceVersion, path: string): void;
+  readContext(at: Observation): Scan | undefined;
   surveyInput(uses?: string): SurveyInput | undefined;
   reviewRows<T>(field: ReviewField, read: (task: Task, revision: unknown,
     rows: ReviewRows) => T): T | undefined;
@@ -64,8 +75,10 @@ export type Production = {
     newId(): string;
     fingerprint(): string;
     feedbackText(path: string): string;
-    taskIds(workspace: string): { id: string; large: boolean }[];
-    histories(workspace: string, id?: string, item?: string, allItems?: boolean): History[];
+    taskIds(workspace: string, id?: string): { id: string; large: boolean }[];
+    histories(workspace: string, id?: string, item?: string, allItems?: boolean, read?: ScopedRead): History[];
+    recordedTask<T>(workspace: string, id: string,
+      read: (task: Task, observations: Iterable<{ item: string; observation: Observation }>) => T): T | undefined;
     create(task: Task, plan: ScanPlan): void;
     scan(workspace: string, task: string): ScanStore;
     record(task: Task, observation: Observation): Step;

@@ -29,8 +29,10 @@ export type ProjectedPayload = {
   record?: RecordPage; content?: string; clause?: Clause; field?: Field; premise?: PremiseV2;
   evidence: string[]; point?: MemberV2['point'];
 };
+// Internal projection metadata. Serialized projections and member digests omit symbol keys.
+export const projectedEvidenceIncomplete = Symbol('projected evidence incomplete');
 export type ProjectedMember = { member: MemberV2; origin: FormalOrigin; payload: ProjectedPayload;
-  accesses: string[]; limited: boolean; aliases: string[]; searchText?: string };
+  accesses: string[]; limited: boolean; aliases: string[]; searchText?: string; [projectedEvidenceIncomplete]?: true };
 export type ProjectedEdge = { key: string; edge: EdgeV2; owner: string; finishOwner?: string; accesses: string[] };
 export type ProjectedRule = { id: string; controls?: string; event: string; stage: string;
   data: Omit<RuleV2, 'member' | 'priorities'>; accesses: string[] };

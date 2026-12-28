@@ -3,6 +3,7 @@ import type { Ports } from '../../ports/workspace.mjs';
 import { maxBatchBytes, maxBatchMembers } from '../../ports/source.mjs';
 import { extractBatch, linkScan, reuseFrom } from './scan.mjs';
 import type { Production, ScanStore, Checkpoint } from './io.mjs';
+import type { Scan } from '../../knowledge/inventory.mjs';
 
 function nextPartition(task: Task, state: Checkpoint, next: Checkpoint['phase']): Checkpoint {
   return state.source + 1 < task.sources.length ? { ...state, source: state.source + 1, cursor: 0 } :
@@ -10,11 +11,12 @@ function nextPartition(task: Task, state: Checkpoint, next: Checkpoint['phase'])
 }
 
 export function runScan(io: Production, task: Task, store: ScanStore, start: Checkpoint,
-    previous: Task | undefined, check: () => void, complete: (task: Task, reused: string[]) => void, ports?: Ports) {
+    previous: Task | undefined, check: () => void, complete: (task: Task, reused: string[]) => void, ports?: Ports,
+    loadPrevious?: (source: string, paths: string[]) => Scan) {
   let state = start;
   let snapshot = '';
   let sourceNumber = -1;
-  const reuse = reuseFrom(task, previous);
+  const reuse = reuseFrom(task, previous, loadPrevious);
   const checkedBeforePause = start.phase === 'linking' ? task.sources.length : start.phase === 'checking' ? start.source : 0;
   if (checkedBeforePause) check();
   for (let source = 0; source < checkedBeforePause; source++) {
@@ -54,21 +56,27 @@ export function runScan(io: Production, task: Task, store: ScanStore, start: Che
       store.advance(state, next);
       state = next;
     } else {
-      const collected = store.collect();
-      task.sources = task.sources.map((source, index) => store.manifest(index, source));
-      const links = linkScan(task, collected.scan, ports);
-      const chunks = Math.ceil(Math.max(links.matches.length, links.extra.length, links.items.length,
-        links.transfers?.length ?? 0) / 64);
-      while (state.cursor < chunks) {
-        check();
-        const start = state.cursor * 64;
-        state = store.link(state, { matches: links.matches.slice(start, start + 64), extra: links.extra.slice(start, start + 64),
-          items: links.items.slice(start, start + 64), transfers: links.transfers?.slice(start, start + 64) });
-      }
-      complete(task, collected.reused);
+      const linked = saveLinks(task, store, state, check, ports);
+      complete(linked.task, linked.reused);
       check();
-      store.finish(state, task);
+      store.finish(linked.state, linked.task);
       return;
     }
   }
+}
+
+function saveLinks(task: Task, store: ScanStore, state: Checkpoint, check: () => void, ports?: Ports) {
+  const collected = store.collect();
+  const linked = { ...task, sources: task.sources.map((source, index) => store.manifest(index, source)) };
+  const links = linkScan(linked, collected.scan, ports);
+  const chunks = Math.ceil(Math.max(links.matches.length, links.extra.length, links.items.length,
+    links.transfers?.length ?? 0) / 64);
+  while (state.cursor < chunks) {
+    check();
+    const start = state.cursor * 64;
+    state = store.link(state, { matches: links.matches.slice(start, start + 64), extra: links.extra.slice(start, start + 64),
+      items: links.items.slice(start, start + 64), transfers: links.transfers?.slice(start, start + 64) });
+  }
+  delete linked.scan;
+  return { task: linked, state, reused: collected.reused };
 }

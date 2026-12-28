@@ -51,10 +51,16 @@ test('the two packages have one version record and work without the development 
   assert.equal(lock.version, manifest.version);
   assert.equal(lock.packages[''].version, manifest.version);
   const { capabilities } = await import(pathToFileURL(join(w, 'kit/api/workspace.mjs')));
+  const { capabilities: accessCapabilities } = await import(pathToFileURL(join(a, 'kit/api/access.mjs')));
   assert.equal(meta(w).useCheckV, 1);
   assert.equal(meta(w).useCheckV, capabilities.useCheckV);
+  assert.equal(meta(w).handoffCompareV, 1);
+  assert.equal(meta(w).handoffCompareV, capabilities.handoffCompareV);
   assert.ok(meta(w).commands.includes('try-read'));
-  assert.ok(!Object.hasOwn(meta(a), 'useCheckV'));
+  for (const authoring of ['useCheckV', 'handoffCompareV']) {
+    assert.ok(!Object.hasOwn(meta(a), authoring));
+    assert.ok(!Object.hasOwn(accessCapabilities, authoring));
+  }
   assert.ok(!Object.hasOwn(meta(a), 'commands'));
   assert.equal(meta(a).role, 'access');
   assert.equal(meta(w).role, 'workspace');
@@ -66,6 +72,9 @@ test('the two packages have one version record and work without the development 
   assert.ok(existsSync(join(w, 'kit/publication/ledger.mjs')));
   assert.ok(!existsSync(join(a, 'kit/publication/ledger.mjs')));
   checkAccessKit(join(a, 'kit'));
+  const workspaceRules = readFileSync(join(w, 'kit/rules/catalog.json'), 'utf8');
+  assert.equal(readFileSync(join(a, 'kit/rules/catalog.json'), 'utf8'), workspaceRules);
+  assert.ok(Object.values(JSON.parse(workspaceRules)).every(rule => !Object.hasOwn(rule, 'contrast')));
   assert.ok(!readdirSync(a, { recursive: true }).some(name => /(?:node_modules|\.kb|\.agents)/.test(name)));
   assert.ok(existsSync(join(w, 'kit/api/workspace.d.mts')));
   assert.ok(existsSync(join(a, 'kit/api/access.d.mts')));
@@ -154,7 +163,7 @@ test('migration accepts a workspace that declares the original single-writer con
   const { old, task, result } = setup('兼容旧版');
   const next = install('当前兼容版');
   const version = join(old, 'kit', 'version.json');
-  const { distribution, apiVersion, providerOps, targetFormat, ...legacy } =
+  const { distribution, apiVersion, providerOps, targetFormat, handoffCompareV, ...legacy } =
     JSON.parse(readFileSync(version, 'utf8'));
   writeFileSync(version, JSON.stringify(legacy));
   assert.equal(invoke(next, [...args(old, task.workspace), '--apply', '--stopped']).result, 'migrated');
