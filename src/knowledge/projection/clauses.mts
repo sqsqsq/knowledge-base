@@ -1,15 +1,17 @@
 import type { Clause, RecordPage } from '../records.mjs';
-import { all, conditionKeys, date, object, period, unique, type Approval, type Predicate, type Priority } from '../model/semantics.mjs';
+import { all, conditionKeys, date, normalizeEffect, object, period, unique, type Approval, type Limit, type Predicate, type Priority, type Support } from '../model/semantics.mjs';
 import { supported } from '../judgment/conditions.mjs';
-import type { RuleInput } from '../judgment/decide.mjs';
+import { needsResultSupport, type RuleInput } from '../judgment/decide.mjs';
+import { mapSupport, names, validSlots, validSupport } from '../model/result-support.mjs';
 import { objectType } from '../model/vocabulary.mjs';
 
 const list = (values: unknown): string[] => typeof values === 'string' && values.trim() ? [values] :
   Array.isArray(values) && values.every(value => typeof value === 'string' && value.trim()) ? values : [];
 
-export function semanticClause<T extends { ref: string; evidence: string[]; effective?: Approval; priorities?: Priority[] }>(
+export function semanticClause<T extends { ref: string; evidence: string[]; support?: Support; effective?: Approval; priorities?: Priority[] }>(
     row: T, stable: (ref: string) => string) {
   return { ...row, ref: stable(row.ref), evidence: row.evidence.map(stable),
+    ...(row.support ? { support: mapSupport(row.support, stable) } : {}),
     ...(row.effective?.evidence ? { effective: { ...row.effective, evidence: row.effective.evidence.map(stable) } } : {}),
     ...(row.priorities?.length ? { priorities: row.priorities.map(edge => ({ ...edge, evidence: edge.evidence.map(stable) })) } : {}),
   };
@@ -31,11 +33,46 @@ export const structuredUses = (value: unknown): string[] => {
 export const clauseKeys = (record: RecordPage, clause: Clause) => unique([...axes(record.within), ...axes(record.when),
   ...axes(clause.within), ...axes(clause.when), ...clause.depends_on ?? [], ...clause.premises ?? []]);
 
+export const namesClause = (record: RecordPage, clause: Clause, id: string) =>
+  id === clause.id || id === record.id + '/' + clause.id || id === claimKey(record, clause);
+
+function limitTargets(record: RecordPage, affects: unknown) {
+  return names(affects) ? affects.map(id => (record.claims ?? []).find(clause => namesClause(record, clause, id))) : [];
+}
+
 /** The open questions of a record that bear on one clause. */
 export function openQuestions(record: RecordPage, clause: Clause) {
   const keys = clauseKeys(record, clause);
-  return (record.unknown ?? []).filter(item => typeof item === 'string' ||
-    (item.affects ?? []).some(id => id === clause.id || id === record.id + '/' + clause.id || keys.includes(id)));
+  return (record.unknown ?? []).filter(item => {
+    if (typeof item === 'string') return true;
+    if (item.slots !== undefined) {
+      const targets = limitTargets(record, item.affects);
+      return !targets.length || targets.includes(undefined) || targets.includes(clause);
+    }
+    return (item.affects ?? []).some(id => namesClause(record, clause, id) || keys.includes(id));
+  });
+}
+
+export const questionLimitations = (issues: NonNullable<RecordPage['unknown']>) =>
+  issues.map(item => typeof item === 'string' ? item : item.text);
+
+export function questionSlots(record: RecordPage, item: string | Limit): string[] | undefined {
+  if (typeof item === 'string' || item.slots === undefined) return;
+  const effects = limitTargets(record, item.affects).map(clause =>
+    clause && normalizeEffect(clause.effect, record.format !== 'kb.record/2'));
+  return validSlots(item.slots, effects) ? unique(item.slots) : undefined;
+}
+
+function ruleQuestions(record: RecordPage, clause: Clause) {
+  const whole: string[] = [];
+  const local = new Map<string, string[]>();
+  for (const item of openQuestions(record, clause)) {
+    const text = typeof item === 'string' ? item : item.text;
+    const slots = questionSlots(record, item);
+    if (!slots) whole.push(text);
+    else for (const slot of slots) local.set(slot, unique([...local.get(slot) ?? [], text]));
+  }
+  return { whole, local: local.size ? Object.fromEntries(local) : undefined };
 }
 
 type ExpandUses = (ids: string[]) => string[];
@@ -104,7 +141,8 @@ export function approvals(records: RecordPage[], expand: ExpandUses = usesFor(re
         until != null && (!date(until) || until <= from) ||
         declaration.until != null && declaration.until !== 'open' &&
           (!date(declaration.until) || date(declaration.from) && declaration.until <= declaration.from) ||
-        !proofs(claim.evidence ?? []) ||
+        (claim.support === undefined ? !proofs(claim.evidence ?? []) :
+          !validSupport(claim.support, Object.keys(normalizeEffect(claim.effect, !structured) ?? {}), claim.evidence ?? [])) ||
         typeof claim.when === 'string' || (!claim.state?.length && !page.stateless && !claim.within?.state && !page.within?.state)) return;
     const requestedSpan = period({ from, until }, declaration);
     const span = requestedSpan && period(requestedSpan, approved);
@@ -147,6 +185,13 @@ export function ruleInput(record: RecordPage, clause: Clause, effective?: Approv
       !['BusinessRule', 'Observation'].includes(record.type) && !objectType(record.type)) {
     limits.push('未核实记录类型的规则语义');
   }
+  const { whole, local } = ruleQuestions(record, clause);
+  let support: Support | undefined;
+  if (clause.support !== undefined) {
+    const slots = Object.keys(normalizeEffect(clause.effect, !structured) ?? {});
+    if (validSupport(clause.support, slots, clause.evidence ?? [])) support = mapSupport(clause.support, ref => ref);
+    else limits.push('分项依据结构无法核实');
+  }
   return {
     id: record.id + '/' + clause.id, controls: record.controls, scope: clause.scope ?? record.scope ?? '',
     event: clause.event ?? record.event, stage: clause.stage ?? record.stage, zone: clause.zone ?? record.zone,
@@ -155,7 +200,8 @@ export function ruleInput(record: RecordPage, clause: Clause, effective?: Approv
     use: constrained ? uses : undefined, kind: kind ?? 'unknown', modality: clause.modality ?? record.modality, effect: clause.effect,
     evidence: clause.evidence ?? [], effective, structured,
     ...(clause.from !== undefined || clause.until !== undefined ? { from: clause.from, until: clause.until } : {}),
-    ...clause.valid, limitations: limits,
+    ...clause.valid, limitations: unique([...limits, ...whole, ...(support || local ? [needsResultSupport] : [])]),
+    ...(support ? { support } : {}), ...(local ? { slotLimits: local } : {}),
   };
 }
 

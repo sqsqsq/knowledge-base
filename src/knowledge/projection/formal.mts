@@ -1,6 +1,8 @@
 import { unique, type Priority } from '../model/semantics.mjs';
+import { needsResultSupport } from '../judgment/decide.mjs';
+import { mapSupport } from '../model/result-support.mjs';
 import { citations, dependencies, effectReferences } from '../ownership.mjs';
-import { approvals, axes, clauseKeys, clauseUse, openQuestions, precedence, ruleInput, structuredUses } from './clauses.mjs';
+import { approvals, axes, clauseKeys, clauseUse, openQuestions, precedence, questionLimitations, ruleInput, structuredUses } from './clauses.mjs';
 import type { Clause, Field, RecordPage } from '../records.mjs';
 import type { EdgeV2, MemberV2, RuleContextV2, RuleV2 } from '../../ports/reading.mjs';
 import type { FormalIdentity, FormalMember, FormalOrigin, ProjectedPayload,
@@ -170,14 +172,18 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
       const control = input.controls ? source.lookup(input.controls) : undefined;
       const pointRule = !!input.controls || record.type === 'BusinessRule' || input.kind === 'requirement';
       const missingProof = !evidence.complete || !effectiveProof.complete || !frame.evidence.complete;
-      const readLimited = !!input.limitations?.length || pointRule && !control || !required.complete || missingProof;
+      const questions = questionLimitations(frame.context.unknown);
+      const readLimited = input.limitations?.some(note => note !== needsResultSupport && !questions.includes(note)) ||
+        pointRule && !control || !required.complete || missingProof && !input.support ||
+        !effectiveProof.complete || !frame.evidence.complete;
       const limitations = unique([
         ...input.limitations ?? [], ...(pointRule && !control ? ['缺少已登记的控制对象'] : []),
-        ...frame.context.unknown.map(item => typeof item === 'string' ? item : item.text),
         ...(!required.complete ? ['条款引用的作用点、用途或前提未核实'] : []),
-        ...(missingProof ? ['条款依据未全部核实'] : []),
+        ...((!evidence.complete && !input.support || !frame.evidence.complete) ? ['条款依据未全部核实'] : []),
+        ...(!effectiveProof.complete ? ['批准依据未取得'] : []),
       ]);
-      const editable = { ...input, limitations, evidence: exact(evidence.found), effective: effective ? {
+      const support = input.support && mapSupport(input.support, ref => source.lookup(ref, record.id)?.ref ?? ref);
+      const editable = { ...input, limitations, evidence: exact(evidence.found), ...(support ? { support } : {}), effective: effective ? {
         ...effective, ...(effective.evidence ? { evidence: exact(effectiveProof.found) } : {}),
       } : undefined };
       const accesses = [...ids(evidence.access), ...ids(required.found), ...ids(effectiveProof.access), ...ids(application.found),
@@ -250,6 +256,12 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
   function* addRelations(row: FormalMember): Generator<ProjectionEvent> {
     const { record } = row;
     const owner = record.id;
+    const control = record.controls && source.lookup(record.controls);
+    if (control && state.hasMember(control.id) && (row.withheldRequirement || record.claims?.some(clause =>
+        (clause.kind ?? record.kind) === 'requirement' && !state.hasMember(clauseId(record, clause))))) {
+      // Only the visible point is named. A competing requirement may have been withheld.
+      yield { kind: 'gap', root: control.id, relation: 'controls', direction: 'in', owner: control.id };
+    }
     if (!row.visible) return;
     const recordRef = source.lookup(owner)!.ref;
     for (const link of record.links ?? []) {

@@ -5,6 +5,7 @@ import type { EdgeV2, MemberV2, PremiseV2, RuleV2 } from './reading.mjs';
 export type FormalOrigin = { namespace: string; revision: string; path: string; blob: string };
 export type FormalMember = {
   record: RecordPage; origin: FormalOrigin; content: string; body: string; visible: boolean;
+  withheldRequirement?: boolean;
 };
 export type FormalIdentity = Pick<MemberV2, 'id' | 'page' | 'kind' | 'ref'> & { visible: boolean };
 export type FormalUse = { member: string; witness: string; evidence: string[] };

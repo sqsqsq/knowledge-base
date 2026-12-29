@@ -1,7 +1,8 @@
 import { advance, classifyStep, type Action, type Obligation, type Reply } from '../../investigation/advance.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
 import { eventDateFormat, knownAtFormat, validKnownAt } from '../../shared/reading-time.mjs';
-import { active, date, unique } from '../../knowledge/model/semantics.mjs';
+import { supportGroups } from '../../knowledge/model/result-support.mjs';
+import { active, date, normalizeEffect, unique } from '../../knowledge/model/semantics.mjs';
 import { text } from './legacy/consume-contract.mjs';
 import { authorizedScopeGap, type ReadV2 } from '../../ports/reading.mjs';
 import { assessment, consequences, meaning, questionKey, questionPrompt, rowFor, scopeFor } from './assessment.mjs';
@@ -15,6 +16,7 @@ import { readFindings, type Findings } from './reading.mjs';
 type BindingPort = (target: string, task: string) => SuiteBinding | undefined;
 const fingerprint = (value: unknown) => digest(canonical(value ?? null));
 const byValue = (list: unknown[]) => list.map(canonical).sort();
+const resultId = (clause: string, slot: string) => 'result:' + fingerprint([clause, slot]);
 const searchLimits: Partial<Record<SearchSummary['action'], string>> = {
   retry: '本次检索没有取得有效应答，未命中不能说明知识中没有相关内容',
   resolve: '本次检索没有返回完整候选，可能还有相关内容未列出',
@@ -79,7 +81,8 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort, domai
     if (local.restricted) gaps.add(authorizedScopeGap);
     if (!q.purpose && !checked.changes.length) gaps.add('尚未核对实际改动');
     if (!q.purpose && scope.some(row => row.state === '待定')) gaps.add('尚有用途待原任务选择');
-    if (judgments.some(group => group.findings.some(row => row.state === 'unknown'))) gaps.add('部分结果的前提或有效依据待核实');
+    if (judgments.some(group => group.findings.some(row => row.state === 'unknown' ||
+        row.state === 'hit' && row.pendingSlots))) gaps.add('部分结果的前提或有效依据待核实');
     if (judgments.some(group => group.disputes.length || group.cycles.length || group.undecided.length)) {
       gaps.add('有效要求或优先决定之间仍有分歧');
     }
@@ -140,8 +143,33 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort, domai
     const receipt = artifact?.check.observed;
     const trusted: Reply[] = (binding?.replies ?? []).filter(reply =>
       reply.kind !== 'received' || !!receipt && reply.value === (receipt.assemblyDigest ?? receipt.digest));
-    const obligations: Obligation[] = local.rules.map(row => {
+    const obligations: Obligation[] = local.rules.flatMap(row => {
       const id = row.rule.id;
+      const results = Object.keys(normalizeEffect(row.rule.effect, !row.rule.structured) ?? {})
+        .map((slot): Obligation => {
+          const assessments = judgments.flatMap(group => {
+            const finding = group.findings.find(item => item.rule.id === id);
+            if (!finding) return [];
+            const covered = group.covered.some(value => value.id === id && value.slot === slot);
+            const blocked = group.undecided.some(pair => pair.ids.includes(id) && pair.slots.includes(slot));
+            const decided = group.values.some(value => value.id === id && value.slot === slot) || covered;
+            const pending = Object.hasOwn(finding.pendingSlots ?? {}, slot) ? finding.pendingSlots![slot] : undefined;
+            const support = finding.state === 'hit' && !blocked && !pending &&
+              (row.rule.kind !== 'requirement' || decided);
+            return [{ use: group.use, coverage: group.coverage, state: finding.state, missing: finding.missing,
+              pending, support, covered, blocked }];
+          });
+          const conflict = judgments.some(group => group.disputes.some(pair => pair.ids.includes(id) && pair.slots.includes(slot)) ||
+            group.cycles.some(cycle => cycle.ids.includes(id) && cycle.slot === slot));
+          const proof = row.rule.support && supportGroups(row.rule.support, slot);
+          const refs = proof ? [...proof.shared.flat(), ...proof.local.flat()] : row.rule.evidence;
+          return { id: resultId(row.member.id, slot), claim: fingerprint([meaning(row, local, slot), byValue(assessments)]),
+            outcome: conflict ? 'conflict' : assessments.some(row => row.support) ? 'supported' :
+              assessments.length && assessments.every(row => row.state === 'excluded') ? 'excluded' : 'unknown',
+            evidence: unique(refs.flatMap(ref => local.evidence.get(ref)?.member.id ?? [])),
+            queries: row.searches.map(id => ({ id })),
+          };
+        });
       const dispositions = judgments.flatMap(group => group.findings.filter(result => result.rule.id === id)
         .map(({ rule: _, ...finding }) => ({ use: group.use, ...finding, coverage: group.coverage,
           covered: group.covered.filter(value => value.id === id).map(value => value.slot),
@@ -149,15 +177,15 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort, domai
         })));
       const conflicted = judgments.some(group => group.disputes.some(pair => pair.ids.includes(id)) ||
         group.cycles.some(cycle => cycle.ids.includes(id)));
-      return {
+      return [{
         id: row.member.id,
         claim: fingerprint([meaning(row, local), byValue(dispositions)]),
         outcome: conflicted ? 'conflict' : !dispositions.length ? 'unknown' :
-          dispositions.some(result => result.state === 'hit') ? 'supported' :
+          dispositions.some(result => result.state === 'hit' && !result.pendingSlots) ? 'supported' :
             dispositions.every(result => result.state === 'excluded') ? 'excluded' : 'unknown',
         evidence: unique(row.evidence.flatMap(ref => local.evidence.get(ref)?.member.id ?? [])),
         queries: row.searches.map(id => ({ id })),
-      };
+      }, ...results];
     });
     obligations.push(...scope.map((row): Obligation => ({
       id: 'use:' + row.use, claim: fingerprint(row),
@@ -210,9 +238,23 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort, domai
         ] };
     }
     response.progress = transition.checkpoint.step;
-    const removed = local.restricted || local.gaps.length ? [] : transition.removed.filter(id => id !== 'coverage');
+    // Report withdrawal once for the clause. Individual results are tracked for reopening.
+    const removed = local.restricted || local.gaps.length ? [] :
+      transition.removed.filter(id => id !== 'coverage' && !id.startsWith('result:'));
+    const reopened = [...transition.reopened];
+    if (prior && reopened.length) {
+      const changed = new Set(reopened.map(item => item.id));
+      const priorIds = new Set(prior.judgments.map(item => item.id));
+      // A checkpoint written before result-level tracking held only the clause.
+      for (const row of local.rules.filter(row => changed.has(row.member.id))) {
+        for (const [slot, reasons] of Object.entries(row.rule.slotLimits ?? {})) {
+          const id = resultId(row.member.id, slot);
+          if (!priorIds.has(id)) reopened.push({ id, reasons });
+        }
+      }
+    }
     response.investigation = {
-      ...(binding ? { checkpoint: transition.checkpoint } : {}), reopened: transition.reopened, removed,
+      ...(binding ? { checkpoint: transition.checkpoint } : {}), reopened, removed,
       receipts: transition.receipts, next: transition.next, stop: transition.stop };
     response.next = transition.next[0] ?? null;
     if (suggested) {

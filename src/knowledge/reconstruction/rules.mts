@@ -1,4 +1,4 @@
-import type { Effect, Limit, Scalar } from '../model/semantics.mjs';
+import type { Effect, Limit, Scalar, Support } from '../model/semantics.mjs';
 export type { Effect, Limit } from '../model/semantics.mjs';
 
 export type Values = Record<string, Scalar | Scalar[]>;
@@ -7,7 +7,7 @@ export type Branch = {
   stage?: string; stageEvidence?: string[]; text?: string; revises?: string;
   replaces?: string; replaceWhole?: true; applies_to?: string | string[];
   checkedUses?: string[];
-  evidence: string[]; depends_on?: string[]; premises?: string[]; order?: string;
+  evidence: string[]; support?: Support; depends_on?: string[]; premises?: string[]; order?: string;
 };
 export type Rule = {
   subject: string; form: 'rule'; kind: string; scope: string; text: string; evidence: string[];

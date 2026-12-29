@@ -1,3 +1,4 @@
+import { mapSupport } from '../../knowledge/model/result-support.mjs';
 import { normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import { decide } from '../../knowledge/judgment/decide.mjs';
 import { comparisonRefs, unversionedRef as stableRef } from '../../knowledge/projection/formal-identity.mjs';
@@ -69,8 +70,10 @@ function pointResults(index: Index, id: string, request: RequestV2<'diff'>) {
   const coverage = rules.next || rules.gaps.length || index.restricted ? 'limited' : 'complete';
   const priorities = [...new Map(rules.items.flatMap(item => item.priorities).map(row => [row.id, row])).values()];
   const at = request.eventAt ?? (typeof request.inputs.at === 'string' ? request.inputs.at : undefined);
-  const result = decide(rules.items.map(item => item.rule), priorities, { at, values: request.inputs, coverage });
-  const missing = [...new Set(result.findings.filter(row => row.state === 'unknown').flatMap(row => row.missing))].sort();
+  const result = decide(rules.items.map(item => item.rule), priorities, { at, values: request.inputs, coverage,
+    completePoint: !rules.next && !rules.gaps.length });
+  const missing = [...new Set(result.findings.flatMap(row => row.state === 'unknown' ? row.missing :
+    row.state === 'hit' ? Object.entries(row.pendingSlots ?? {}).flatMap(([slot, gaps]) => gaps.map(gap => slot + ' ' + gap)) : []))].sort();
   return { outputs: result.values, missing, limited: coverage === 'limited' || result.limited ||
     missing.length > 0 || result.undecided.length > 0 };
 }
@@ -98,6 +101,7 @@ export function diff(request: RequestV2<'diff'>, left: Index, right: Index): Sli
     if (!value || value.limited) return;
     const normalized = normalizeEffect(value.rule.effect, !value.rule.structured);
     return { rule: { ...value.rule, effect: normalized ?? value.rule.effect, evidence: comparisonRefs(value.rule.evidence),
+      ...(value.rule.support ? { support: mapSupport(value.rule.support, stableRef) } : {}),
       effective: value.rule.effective && { ...value.rule.effective, evidence: value.rule.effective.evidence && comparisonRefs(value.rule.effective.evidence) } },
     priorities: value.priorities.map(item => ({ ...item, evidence: comparisonRefs(item.evidence) })),
     context: value.context && { ...value.context,

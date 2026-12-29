@@ -1,7 +1,7 @@
 import type { RecordPage } from './records.mjs';
 import { canonical } from '../shared/values.mjs';
 import { incompatible, normalizeEffect, unique, type Priority } from './model/semantics.mjs';
-import { applicability, collisions, decide, separate, type Context, type RuleInput } from './judgment/decide.mjs';
+import { collisions, decide, evaluateRule, separate, type Context, type RuleInput } from './judgment/decide.mjs';
 import { approvals, precedence, ruleInput, usesFor } from './projection/clauses.mjs';
 
 export { approvals };
@@ -22,6 +22,7 @@ function resolve(rows: RuleInput[], orders: Priority[], context: Context) {
     open: open.map(row => ({ id: row.rule.id, need: row.missing, effect: row.rule.effect })),
     choices: effective.map(row => ({ id: row.rule.id, effect: row.rule.effect })),
     covered: checked.covered, conflicts: checked.disputes, cycles: checked.cycles, pending: checked.undecided,
+    pendingSlots: hit.flatMap(row => row.pendingSlots ? [{ id: row.rule.id, slots: row.pendingSlots }] : []),
     outcomes: checked.values, effect: undefined as string | undefined,
   };
   if (checked.cycles.length) return result('conflict', 'priority_cycle', detail);
@@ -31,6 +32,9 @@ function resolve(rows: RuleInput[], orders: Priority[], context: Context) {
   }
   if (checked.undecided.length || checked.limited) return result('partial', 'priority_unknown', detail);
   if (checked.disputes.length) return result('conflict', 'incompatible_effects', detail);
+  if (hit.some(row => row.authorized.some(slot => Object.hasOwn(row.pendingSlots ?? {}, slot)))) {
+    return result('partial', 'outcomes_missing', detail);
+  }
   if (open.some(row => !row.authorized.length || row.authorized.some(slot =>
     !checked.covered.some(entry => entry.id === row.rule.id && entry.slot === slot)))) {
     return result('partial', 'conditions_missing', detail);
@@ -45,6 +49,8 @@ function resolve(rows: RuleInput[], orders: Priority[], context: Context) {
 export function policy(records: RecordPage[], context: Context, snapshot: string) {
   const { approve, registry } = approvals(records);
   const uses = usesFor(records);
+  const verified = { ...context, hasEvidence: (ref: string) => registry.get(ref)?.type === 'Evidence' &&
+    (!context.hasEvidence || context.hasEvidence(ref)) };
   const pending: string[] = [];
   const deviations: unknown[] = [];
   const groups = new Map<string, { subject: string; rows: RuleInput[] }>();
@@ -55,8 +61,7 @@ export function policy(records: RecordPage[], context: Context, snapshot: string
       if (!(claim.kind ?? page.kind) || claim.effect === undefined) continue;
       const row = ruleInput(page, claim, approve(page, claim), uses);
       if (row.kind !== 'requirement') {
-        if (row.kind === 'implementation' && row.evidence.length && row.evidence.every(id =>
-          registry.get(id)?.type === 'Evidence') &&
+        if (row.kind === 'implementation' && row.evidence.length && (row.support || row.evidence.every(verified.hasEvidence)) &&
           (claim.state?.length || page.stateless || claim.within?.state || page.within?.state)) observations.push(row);
         continue;
       }
@@ -81,22 +86,25 @@ export function policy(records: RecordPage[], context: Context, snapshot: string
     const scope = scopes.length === 1 ? scopes[0]! : null;
     const evidence = unique([...rows.flatMap(row => row.evidence),
       ...orders.filter(edge => rows.some(row => row.id === edge.over)).flatMap(edge => edge.evidence)]);
-    const overlapCheck = collisions(rows, orders, context);
+    const overlapCheck = collisions(rows, orders, verified);
     const overlap = overlapCheck.witnesses.length ? result('conflict', 'overlap', overlapCheck) :
       overlapCheck.unresolved.length || overlapCheck.limited ? result('partial', 'overlap_unresolved', overlapCheck) :
         result('observed', 'no_collision_in_sample', overlapCheck);
-    const current = context.at ? resolve(rows, orders, context) : undefined;
+    const current = context.at ? resolve(rows, orders, verified) : undefined;
     for (const observation of observations) {
-      if (observation.controls !== subject || applicability(observation, context).state !== 'hit') continue;
+      if (observation.controls !== subject) continue;
+      const { finding: observed, evidence: observedBasis } = evaluateRule(observation, verified);
+      if (observed.state !== 'hit') continue;
       for (const effect of current?.detail.outcomes ?? []) {
         const rule = rows.find(row => row.id === effect.id)!;
-        if (separate(rule, observation) || observation.scope !== rule.scope && !(observation.structured && rule.structured)) continue;
+        if (Object.hasOwn(observed.pendingSlots ?? {}, effect.slot) || separate(rule, observation) || observation.scope !== rule.scope && !(observation.structured && rule.structured)) continue;
         const actual = normalizeEffect(observation.effect);
         if (actual && incompatible({ [effect.slot]: effect.value }, actual, effect.modality).includes(effect.slot)) {
           deviations.push({ subject, scope: rule.scope, ref: observation.id, slot: effect.slot,
             requirement: typeof rule.effect === 'string' ? rule.effect : effect.value,
             implementation: typeof observation.effect === 'string' ? observation.effect : actual[effect.slot],
-            evidence: unique([...observation.evidence, ...effect.evidence]), conditions: context.values });
+            evidence: unique([...(observedBasis.get(effect.slot) ?? observation.evidence), ...effect.evidence]),
+            conditions: context.values });
         }
       }
     }

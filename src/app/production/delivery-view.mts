@@ -5,6 +5,7 @@ import { unversionedRef } from '../../knowledge/projection/formal-identity.mjs';
 import type { Clause, RecordPage } from '../../knowledge/records.mjs';
 import type { RuleContextV2 } from '../../ports/reading.mjs';
 import { canonical } from '../../shared/values.mjs';
+import { mapSupport } from '../../knowledge/model/result-support.mjs';
 import { object } from '../../knowledge/model/semantics.mjs';
 
 export type DeliveryEvidence = {
@@ -42,12 +43,12 @@ function clauseFields(record: RecordPage, clause: Clause, context?: RuleContextV
   const { controls, event, stage, scope, use, state, when, within, effect, kind, modality, from, until, zone, time_basis }
     = ruleInput(record, clause);
   const proof = (refs: string[]) => refs.map(unversionedRef).sort();
-  return { controls, event, stage, scope, use: use?.slice().sort(), state: state?.slice().sort(), when, within, effect,
+  return { controls, event, stage, scope, support: clause.support && mapSupport(clause.support, unversionedRef), use: use?.slice().sort(), state: state?.slice().sort(), when, within, effect,
     kind, modality, from, until, zone, time_basis, order: clause.order,
     stateless: context?.stateless, conditions: context?.conditions,
     premises: context?.premises.length ? context.premises.map(({ id, text, evidence }) => ({ id, text, evidence: proof(evidence) })) : clause.premises,
     unknown: context?.unknown.length ? context.unknown.map(item => typeof item === 'string' ? item :
-      { ...item, affects: item.affects.slice().sort(), evidence: proof(item.evidence) }) : undefined,
+      { ...item, affects: item.affects.slice().sort(), slots: item.slots?.slice().sort(), evidence: proof(item.evidence) }) : undefined,
     depends_on: clause.depends_on, status: clause.status };
 }
 

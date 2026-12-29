@@ -23,6 +23,8 @@ const { views, parsePage, renderRecord } = await import(pathToFileURL(join(w, 'k
 const { mergeCandidates } = await import(pathToFileURL(join(w, 'kit/knowledge/merge.mjs')).href);
 const { review } = await import(pathToFileURL(join(w, 'kit/app/review.mjs')).href);
 const { canonical, digest } = await import(pathToFileURL(join(w, 'kit/shared/values.mjs')).href);
+const { revisions } = await import(pathToFileURL(join(w, 'kit/knowledge/revisions.mjs')).href);
+const { validSupport } = await import(pathToFileURL(join(w, 'kit/knowledge/model/result-support.mjs')).href);
 
 function git(...args) {
   const env = { ...process.env };
@@ -53,11 +55,11 @@ function object(id, name, ref, evidence) {
     detail: { type: 'BusinessObject', name, identity: ref }, evidence: [evidence] };
 }
 
-function submit(task, item, claims, unknown = []) {
+function submit(task, item, claims, unknown = [], code = 0) {
   const step = run(['resume', task.task, '--item', item.item]).next;
   const payload = { workspace: task.workspace, task: task.task, item: item.item, claims, unknown,
     input: step.input, revision: step.revision };
-  return run(['submit', task.task, '--item', item.item, '--file', '-'], payload);
+  return run(['submit', task.task, '--item', item.item, '--file', '-'], payload, code);
 }
 
 test('independent work preserves identity, field and directional links in a reviewable patch', () => {
@@ -181,11 +183,18 @@ test('a non-code document stays an observation, never a self-approved policy', (
     subject: '检查登记', form: 'rule', kind: 'requirement', scope: '登记',
     text: '登记前须核对编号', evidence, detail: {
       applies_to: 'asset', controls: 'asset', stateless: '每次登记均核对',
-      unknown: [{ id: 'scope', text: '未取得异常流程的处理办法', affects: ['one'], evidence }],
+      unknown: [{ id: 'scope', text: '未取得异常流程的处理办法', affects: ['one'], slots: ['sends'], evidence }],
       approval: { authority: '自报批准', scope: '登记', from: '2026-01-01' },
-      branches: [{ id: 'one', exit: ref.id, when: {}, effect: { state: 'unchanged', returns: ref.returns, sends: [] }, evidence }],
+      branches: [{ id: 'one', exit: ref.id, when: {}, effect: { state: 'unchanged', returns: ref.returns, sends: [] }, evidence,
+        support: { shared: [evidence], slots: { returns: [evidence] } } }],
     },
   };
+  const invalid = structuredClone(rule);
+  invalid.detail.unknown[0].slots = ['external_delivery'];
+  assert.equal(submit(task, item, [declaration, invalid], [], 2).result, 'invalid_arguments');
+  invalid.detail.unknown[0].slots = ['sends'];
+  invalid.detail.branches[0].support.slots.returns = [['unregistered-proof']];
+  assert.equal(submit(task, item, [declaration, invalid], [], 2).result, 'invalid_arguments');
   submit(task, item, [declaration, rule, {
     subject: '文件注记', kind: 'document', scope: '登记', text: '资料提到编号核对', evidence,
   }, { subject: '讨论', kind: 'proposal', scope: '登记', text: '仅在讨论中', evidence }]);
@@ -194,6 +203,16 @@ test('a non-code document stays an observation, never a self-approved policy', (
   assert.equal(review.changes.added.find(change => change.after.name === '文件注记')?.after.type, 'Observation');
   assert.equal(proposed.after.claims[0].kind, 'observation');
   assert.equal(proposed.after.approval.authority, null);
+  assert.deepEqual(proposed.after.unknown[0].slots, ['sends']);
+  assert.deepEqual(proposed.after.claims[0].support.shared, [proposed.after.claims[0].evidence]);
+  const first = run(['try-read', task.task, '--request-file', '-'], { op: 'ask', requestId: 'scoped-limit',
+    questions: [{ id: 'current', question: '检查登记', role: '登记复核', purpose: 'explain' }] });
+  const read = run(['try-read', task.task, '--request-file', '-'], { op: 'read', requestId: 'scoped-clause',
+    questionId: 'current', revision: first.revision,
+    query: { op: 'fetch', projection: 'clause', refs: [proposed.id + '/' + proposed.after.claims[0].id] } });
+  const fetched = read.results[0].items.find(row => row.projection === 'clause');
+  assert.deepEqual(fetched.context.unknown[0].slots, ['sends']);
+  assert.ok(fetched.rule.support.slots.returns[0][0].endsWith('/' + proposed.after.claims[0].evidence[0]));
   assert.ok(review.changes.excluded.some(entry => entry.subject === '讨论'));
   writeFileSync(join(k, 'scratch.txt'), '尚未提交');
   const dirty = run(['prepare', task.task], undefined, 4);
@@ -208,7 +227,8 @@ test('a non-code document stays an observation, never a self-approved policy', (
   const proof = [current.evidence[0]];
   submit(refreshed, local, [{ ...declaration, evidence: proof }, { ...rule, evidence: proof,
     detail: { ...rule.detail, unknown: [{ ...rule.detail.unknown[0], evidence: proof }],
-      branches: [{ ...rule.detail.branches[0], exit: current.id, evidence: proof }] } }], ['仅供工作区内部核对']);
+      branches: [{ ...rule.detail.branches[0], exit: current.id, evidence: proof,
+        support: { shared: [proof], slots: { returns: [proof] } } }] } }], ['仅供工作区内部核对']);
   const patch = run(['prepare', refreshed.task]);
   assert.equal(patch.base, git('rev-parse', 'HEAD'));
   assert.ok(!readFileSync(join(w, patch.patch), 'utf8').includes('自报批准'));
@@ -225,6 +245,8 @@ test('a non-code document stays an observation, never a self-approved policy', (
   const page = generated.pages.find(page => page.table.clauses.some(clause => clause.status === 'approval_pending'));
   assert.ok(page.text.includes('未取得异常流程的处理办法'));
   assert.deepEqual(page.table.clauses[0].unknown, ['未取得异常流程的处理办法']);
+  assert.deepEqual(page.table.clauses[0].slotLimits, { sends: ['未取得异常流程的处理办法'] });
+  assert.deepEqual(page.table.clauses[0].support.slots.returns, [page.table.clauses[0].evidence]);
   assert.ok(records.some(row => row.unknown?.[0]?.evidence?.length));
   assert.ok(!JSON.stringify(records).includes('仅供工作区内部核对'));
   assert.equal(run(['status', refreshed.task]).adoption.result, 'visible');
@@ -448,5 +470,163 @@ test('review distinguishes local names and compares aliases using their register
     const result = review([named], [], aggregate);
     assert.equal(result.checks.exits.too_coarse.length, 0);
     assert.deepEqual(result.checks.grid.holes.map(point => point.state), ['C']);
+  }
+});
+
+test('split replacements keep the retained branch limit and do not assign unproven scope to its successor', () => {
+  const actor = object('asset', '设备', identity('store'), 'e');
+  const branch = { id: 'run', exit: 'x', state: ['A', 'B'], event: 'run', when: {}, evidence: ['e'],
+    effect: { state: 'A', returns: 'ok', sends: [] }, support: { shared: [['e']] } };
+  const rule = { subject: '受理', form: 'rule', kind: 'implementation', scope: '登记', text: '受理返回', evidence: ['e'],
+    detail: { applies_to: 'asset', controls: 'asset', branches: [branch],
+      unknown: [{ id: 'verify-return', text: '返回待核', affects: ['run'], slots: ['returns'], evidence: ['e'] }] } };
+  const baseline = mergeCandidates([candidateHistory([actor, rule])], []).added.map(row => ({ path: row.path, record: row.after }));
+  const original = baseline.find(row => row.record.type === 'BusinessRule').record;
+  const next = { ...branch, state: ['A'], replaces: original.claims[0].id,
+    effect: { ...branch.effect, returns: 'different' } };
+  const updated = { ...rule, detail: { ...rule.detail, branches: [next], unknown: [] } };
+  const changes = mergeCandidates([candidateHistory([actor, updated], 'v2')], baseline);
+  assert.deepEqual(changes.conflicts, []);
+  const revised = changes.modified.find(row => row.id === original.id).after;
+  const retained = revised.claims.find(clause => clause.state[0] === 'B');
+  const replacement = revised.claims.find(clause => clause.state[0] === 'A');
+  assert.deepEqual(retained.support, original.claims[0].support);
+  assert.notDeepEqual(replacement.support, retained.support);
+  assert.deepEqual(revised.unknown.find(limit => limit.affects.includes(retained.id)).slots, ['returns']);
+  assert.equal(revised.unknown.find(limit => limit.affects.includes(replacement.id)).slots, undefined);
+});
+
+test('merge preserves each complete proof as an alternative for a stable result', () => {
+  const actor = object('asset', '设备', identity('store'), 'e');
+  const branch = { id: 'run', exit: 'x', state: ['A'], event: 'run', when: {}, evidence: ['e'],
+    effect: { returns: 'ok', sends: [] }, support: { shared: [['e']] } };
+  const rule = { subject: '受理', form: 'rule', kind: 'implementation', scope: '登记', text: '受理返回', evidence: ['e'],
+    detail: { applies_to: 'asset', controls: 'asset', branches: [branch] } };
+  const baseline = mergeCandidates([candidateHistory([actor, rule])], []).added.map(row => ({ path: row.path, record: row.after }));
+  const match = candidateHistory([actor, rule]);
+  match.observations[0].lines = '9-9';
+  const changes = mergeCandidates([match], baseline);
+  const clause = changes.modified.find(row => row.after.type === 'BusinessRule').after.claims[0];
+  assert.deepEqual(changes.conflicts, []);
+  assert.equal(clause.evidence.length, 2);
+  assert.deepEqual(clause.support.slots.returns, clause.evidence.map(ref => [ref]));
+  assert.deepEqual(clause.support.slots.sends, clause.evidence.map(ref => [ref]));
+  const differentVersion = mergeCandidates([candidateHistory([actor, rule], 'other-version')], baseline);
+  assert.equal(differentVersion.conflicts[0].kind, 'support');
+  assert.notDeepEqual(differentVersion.conflicts[0].before.evidence, differentVersion.conflicts[0].after.evidence);
+  assert.ok(differentVersion.pending.some(text => text.includes('分项依据或版本')));
+});
+
+test('proof merging retains mixed declarations and does not qualify a bare citation on its own', () => {
+  const actor = object('asset', '设备', identity('store'), 'e');
+  const branch = { id: 'run', exit: 'x', state: ['A'], event: 'run', when: {}, evidence: ['e'],
+    effect: { returns: 'ok', sends: [] } };
+  const rule = branch => ({ subject: '受理', form: 'rule', kind: 'implementation', scope: '登记', text: '受理返回',
+    evidence: ['e'], detail: { applies_to: 'asset', controls: 'asset', branches: [branch] } });
+  const scoped = { ...branch, support: { shared: [['e']] } };
+  const extra = { source: 'registry', version: 'v1', path: 'record', lines: '5-5', digest: 'v1', id: 'more' };
+  const basis = row => mergeCandidates([candidateHistory([actor, rule(row)])], [])
+    .added.map(change => ({ path: change.path, record: change.after }));
+  const merge = (old, next) => {
+    const history = candidateHistory([actor, rule(next)]);
+    history.observations.push(extra);
+    return mergeCandidates([history], basis(old));
+  };
+  const adopt = changes => {
+    assert.deepEqual(changes.conflicts, []);
+    const clause = changes.modified.find(row => row.after.type === 'BusinessRule').after.claims[0];
+    assert.equal(clause.evidence.length, 2);
+    assert.equal(validSupport(clause.support, ['returns', 'sends'], clause.evidence), true);
+    return clause;
+  };
+  const mixedLegacy = adopt(merge(scoped, { ...branch, evidence: ['e', 'more'] }));
+  assert.equal(mixedLegacy.support.slots.returns.length, 2);
+  const mixedStated = adopt(merge(branch, { ...scoped, evidence: ['more'], support: { shared: [['more']] } }));
+  assert.equal(mixedStated.support.slots.returns.length, 2);
+  const asymmetric = adopt(merge(scoped, { ...scoped, evidence: ['e', 'more'],
+    support: { shared: [['e']], slots: { returns: [['more']] } } }));
+  assert.equal(asymmetric.support.slots.returns.length, 2);
+  assert.ok(!asymmetric.support.slots.sends.some(group => group.length > 1));
+
+  const uncertain = merge(scoped, { ...branch, evidence: ['more'] });
+  assert.equal(uncertain.conflicts[0].kind, 'support');
+  assert.deepEqual(uncertain.blocked.map(row => row.reason), ['conflict']);
+  assert.notDeepEqual(uncertain.conflicts[0].before.evidence, uncertain.conflicts[0].after.evidence);
+  const old = basis(scoped).find(row => row.record.type === 'BusinessRule').record;
+  const expanded = merge(scoped, { ...scoped, depends_on: ['asset.precondition'] });
+  assert.equal(expanded.conflicts[0].kind, 'support');
+  assert.deepEqual(expanded.conflicts[0].after.depends_on, [old.controls + '.precondition']);
+  const next = { ...scoped, replaces: old.claims[0].id, evidence: ['more'], support: { shared: [['more']] } };
+  const replaced = merge(scoped, next);
+  assert.deepEqual(replaced.conflicts, []);
+  const clause = replaced.modified.find(row => row.id === old.id).after.claims[0];
+  assert.equal(clause.evidence.length, 1);
+  assert.notDeepEqual(clause.evidence, old.claims[0].evidence);
+
+  const base = candidateHistory([actor, rule(scoped)]);
+  base.observations.push(extra);
+  const nextSubmission = next => ({ revision: 2, raw: JSON.stringify({ claims: [rule(next)] }) });
+  const continued = next => revisions([...base.submissions, nextSubmission(next)]).current.claims.find(row => row.form === 'rule').detail;
+  const safe = continued({ ...branch, evidence: ['e', 'more'] });
+  assert.deepEqual(safe.branches[0].evidence, ['e', 'more']);
+  assert.deepEqual(safe.unknown, []);
+  const pending = continued({ ...branch, evidence: ['more'] });
+  assert.deepEqual(pending.branches[0].support, scoped.support);
+  assert.deepEqual(pending.unknown[0].evidence, ['e', 'more']);
+});
+
+test('same-ID replacements replace the evidence declaration and cannot revise an approval', () => {
+  const actor = object('asset', '设备', identity('store'), 'e');
+  const branch = { id: 'run', exit: 'x', event: 'run', state: ['A'], when: {}, evidence: ['e'],
+    effect: { state: 'unchanged', returns: 'ok', sends: [] }, support: { shared: [['e']] } };
+  const rule = branch => ({ subject: '受理', form: 'rule', kind: 'implementation', scope: '登记', text: '受理返回',
+    evidence: ['e'], detail: { applies_to: 'asset', controls: 'asset', branches: [branch] } });
+  const initial = mergeCandidates([candidateHistory([actor, rule(branch)])], []);
+  const baseline = initial.added.map(row => ({ path: row.path, record: row.after }));
+  const original = baseline.find(row => row.record.type === 'BusinessRule').record;
+  const originalClause = original.claims[0];
+  const renewed = { ...branch, replaces: originalClause.id, evidence: ['more'] };
+  const next = { source: 'registry', version: 'v2', path: 'record', lines: '5-5', digest: 'v2', id: 'more' };
+  const merge = (selected, support) => {
+    const history = candidateHistory([actor, rule({ ...renewed, support })], 'v2');
+    history.observations.push(next);
+    return mergeCandidates([history], selected);
+  };
+
+  const bare = merge(baseline);
+  const replaced = bare.modified.find(row => row.id === original.id).after.claims[0];
+  assert.deepEqual(bare.conflicts, []);
+  assert.equal(replaced.id, originalClause.id);
+  assert.equal(replaced.evidence.length, 1);
+  assert.notDeepEqual(replaced.evidence, originalClause.evidence);
+  assert.equal(Object.hasOwn(replaced, 'support'), false);
+
+  const explicit = merge(baseline, { shared: [['more']] });
+  const grouped = explicit.modified.find(row => row.id === original.id).after.claims[0];
+  assert.deepEqual(explicit.conflicts, []);
+  assert.equal(grouped.id, originalClause.id);
+  assert.deepEqual(grouped.evidence, replaced.evidence);
+  assert.deepEqual(grouped.support.shared, [grouped.evidence]);
+
+  const approved = structuredClone(baseline);
+  const declared = approved.find(row => row.record.id === original.id).record;
+  const clause = declared.claims[0];
+  const from = '2026-01-01';
+  clause.kind = 'requirement';
+  clause.approval = { authority: 'decision.intake', scope: clause.scope, from };
+  approved.push({ path: 'decision.md', record: { id: 'decision.intake', type: 'Decision', name: '受理批准',
+    status: 'approved', authority: '受理主管', scope: clause.scope, from, slots: ['returns'], evidence: clause.evidence } });
+  const at = '2026-04-01';
+  const values = { event: branch.event, state: branch.state[0], use: clause.applies_to[0] };
+  const outcomes = records => policy(records, { at, values }, 'approved').results[0]?.result.detail.outcomes;
+  const approvedOutcome = outcomes(approved.map(row => row.record));
+  assert.deepEqual(approvedOutcome?.map(row => [row.slot, row.value]), [['returns', 'ok']]);
+  assert.deepEqual(approvedOutcome[0].evidence, clause.evidence);
+  for (const support of [undefined, { shared: [['more']] }]) {
+    const protectedChange = merge(approved, support);
+    const after = protectedChange.modified.find(row => row.id === original.id)?.after ?? declared;
+    assert.equal(protectedChange.conflicts[0].id, clause.id);
+    assert.deepEqual(after.claims, declared.claims);
+    assert.deepEqual(outcomes(approved.map(row => row.record.id === after.id ? after : row.record)), approvedOutcome);
   }
 });

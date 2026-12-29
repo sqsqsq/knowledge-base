@@ -422,7 +422,8 @@ export function readFindings(q: ConsumeRequestV2, read: ReadV2, response: Consum
     const uses = scopesFor(row).map(scope => scope.id).sort();
     const refs = ruleEvidence(row);
     const approvalRefs = decisionEvidence({ effective: row.rule.effective, priorities: row.priorities });
-    if (!refs.length || refs.some(ref => !evidence.has(ref))) {
+    const scoped = row.rule.support && !restricted ? new Set(row.rule.evidence) : undefined;
+    if (!refs.length && !scoped || refs.some(ref => !evidence.has(ref) && !scoped?.has(ref))) {
       limitPoint(row.rule, uses);
       gaps.add('部分条款缺少可核实的同版依据');
       continue;

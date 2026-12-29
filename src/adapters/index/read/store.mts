@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { mapSupport } from '../../../knowledge/model/result-support.mjs';
 import { comparisonRefs, unversionedRef } from '../../../knowledge/projection/formal-identity.mjs';
 import { canonical, digest } from '../../../shared/values.mjs';
 import type { EdgeV2, FetchedV2, ItemsV2, MemberV2, RequestV2, RuleV2, Slice } from '../../../ports/reading.mjs';
@@ -83,6 +84,7 @@ export function openIndex(path: string, visibility: Visibility) {
       const context = data.context;
       return { ...data, evidence: data.evidence.map(rebase).sort(),
         rule: { ...data.rule, evidence: data.rule.evidence.map(rebase).sort(),
+          ...(data.rule.support ? { support: mapSupport(data.rule.support, rebase) } : {}),
           ...(effective?.evidence ? { effective: { ...effective, evidence: effective.evidence.map(rebase).sort() } } : {}),
         },
         context: context && { ...context,
@@ -254,7 +256,11 @@ export function openIndex(path: string, visibility: Visibility) {
           ))).sort((a, b) => order(a.id, b.id));
       const rows = found.slice(0, size);
       const items: RuleV2[] = [];
-      let limited = false;
+      let limited = restricted && !!db.prepare(`SELECT 1 FROM rules r JOIN members m ON m.id = r.id
+        WHERE r.controls IN ('', ?) AND r.event IN ('', ?) AND r.stage IN ('', ?)
+        AND json_extract(r.data, '$.rule.kind') = 'requirement'
+        AND NOT (1 = 1 ${permission} ${payloadVisible('r.accesses')}) LIMIT 1`)
+        .get(control.id, request.event, request.stage);
       for (const row of rows) {
         const data = ruleFor(row.data);
         if (!data || !accessible(row.rule_access)) {

@@ -1,6 +1,7 @@
 import { canonical, digest } from '../shared/values.mjs';
 import { comparisonRefs, unversionedRef } from '../knowledge/projection/formal-identity.mjs';
-import { object, unique } from '../knowledge/model/semantics.mjs';
+import { normalizeEffect, object, unique } from '../knowledge/model/semantics.mjs';
+import { mapSupport, names, validSupport } from '../knowledge/model/result-support.mjs';
 import { tokens, normalized } from '../shared/search-terms.mjs';
 import { projectionSelects } from '../shared/projection-query.mjs';
 import { eventKey } from '../shared/projection-events.mjs';
@@ -40,6 +41,26 @@ function matchesPredicate(declared: unknown, projected: unknown): boolean {
     }
     return canonical(expected) === canonical(actual);
   });
+}
+
+function matchesLimitations({ rule, context }: ProjectedRule['data']): boolean {
+  const whole = new Set(rule.limitations);
+  const scoped = rule.slotLimits ?? {};
+  const declared = new Map<string, Set<string>>();
+  for (const item of context?.unknown ?? []) {
+    const text = typeof item === 'string' ? item : item.text;
+    const slots = typeof item !== 'string' && names(item.slots) ? item.slots : [];
+    // The projector may turn an invalid local declaration into a whole-clause limit.
+    if (!whole.has(text) && (!slots.length || !slots.every(slot => Object.hasOwn(scoped, slot) && scoped[slot]!.includes(text)))) {
+      return false;
+    }
+    for (const slot of slots) {
+      const texts = declared.get(slot) ?? new Set<string>();
+      texts.add(text);
+      declared.set(slot, texts);
+    }
+  }
+  return Object.entries(scoped).every(([slot, texts]) => names(texts) && texts.every(text => declared.get(slot)?.has(text)));
 }
 
 export class ProjectionMismatch extends ProjectionReadFailure {
@@ -293,6 +314,11 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
       const proof = loadedReference(ref, member.page);
       return proof?.member.kind === 'record' && proof.member.type === 'Evidence' ? [proof.member.ref] : [];
     }));
+    const slots = Object.keys(normalizeEffect(clause.effect, !rule.structured) ?? {});
+    const expectedSupport = validSupport(clause.support, slots, clause.evidence ?? [])
+      ? mapSupport(clause.support, ref => loadedReference(ref, member.page)?.member.ref ?? ref) : undefined;
+    if (rule.support !== undefined && !validSupport(rule.support, slots)) return false;
+    const observedSupport = rule.support && mapSupport(rule.support, ref => ref);
     const window = { ...(clause.from !== undefined || clause.until !== undefined ? { from: clause.from, until: clause.until } : {}),
       ...clause.valid };
     const declaredFields = ['kind', 'scope', 'modality', 'time_basis', 'zone'] as const;
@@ -302,6 +328,7 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
       Array.isArray(within) && within.length <= 2 && matchesPredicate(clause.within, within.at(-1)));
     return rule.id === member.id && canonical(stored.data.clause) === canonical(clause) &&
       canonical(stored.data.evidence) === canonical(evidence) && canonical(rule.evidence) === canonical(proofs) &&
+      canonical(observedSupport) === canonical(expectedSupport) && matchesLimitations(stored.data) &&
       rule.effective?.evidence?.every(ref => evidence.includes(ref)) !== false && (pointControl !== '' || !!rule.limitations?.length) &&
       matchesPredicate(clause.when, rule.when) && matchesWithin &&
       canonical(rule.effect) === canonical(clause.effect) && canonical(rule.state) === canonical(clause.state) &&
@@ -316,7 +343,9 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
     load(rows.map(row => row.id));
     const entries = visible(rows.flatMap(row => members.get(row.id) ?? []));
     const readable = new Map(entries.map(entry => [entry.member.id, entry]));
-    if (rows.some(row => !members.get(row.id))) incomplete = true;
+    // A withheld requirement at this point can change the decision among the visible rules.
+    if (rows.some(row => !members.get(row.id) ||
+        point && row.data.rule.kind === 'requirement' && !readable.has(row.id))) incomplete = true;
     const found = rows.filter(row => readable.has(row.id));
     if (!found.length) return [];
     const priorities = Map.groupBy(keep(select({ kind: 'priority', rules: found.map(row => row.id) }), 'priority'), row => row.rule);

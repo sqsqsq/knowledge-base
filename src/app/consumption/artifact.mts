@@ -3,7 +3,8 @@ import { compare, report, type HandoffAudit } from './legacy/handoff.mjs';
 import { changes, list, object, scopes, text, type Registration } from './legacy/consume-contract.mjs';
 import { all, date, normalizeEffect, unique, type Modality } from '../../knowledge/model/semantics.mjs';
 import { authorizedScopeGap } from '../../ports/reading.mjs';
-import { assessment, meaning, normalizedCondition } from './assessment.mjs';
+import { assessment, hasResultDetails, meaning, normalizedCondition } from './assessment.mjs';
+import { hasResultBasis } from '../../knowledge/model/result-support.mjs';
 import { attachmentIdentity, uses, isRegistration, validActual, type ConsumeRequestV2, type Stage, type SuiteBinding,
   type Use } from './contract.mjs';
 import { attachmentDigest, naturalReview, observeNatural } from './natural-artifact.mjs';
@@ -139,12 +140,18 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
   }
 
   const changedRules = new Set<string>();
+  const changedSlots = new Map<string, Set<string>>();
   if (q.op === 'receive' && observedOriginal && observedOriginal !== local) {
     const oldRules = new Map(observedOriginal.rules.map(row => [row.member.id, row]));
     const sameAuthority = observedOriginal.auth === local.auth;
     for (const row of local.rules) {
       const old = oldRules.get(row.member.id);
-      if (!old || !same(meaning(old, observedOriginal), meaning(row, local))) {
+      if (old && (hasResultDetails(old) || hasResultDetails(row))) {
+        const results = [old, row].flatMap(({ rule }) => Object.keys(normalizeEffect(rule.effect, !rule.structured) ?? {}));
+        const changed = unique(results).filter(slot => !same(meaning(old, observedOriginal, slot), meaning(row, local, slot)));
+        if (changed.length) changedSlots.set(row.member.id, new Set(changed));
+        for (const slot of changed) check.reopen.push({ where: row.member.ref + '/' + slot, why: '结果含义、用途、依据或有效决定已改变' });
+      } else if (!old || !same(meaning(old, observedOriginal), meaning(row, local))) {
         changedRules.add(row.member.id);
         check.reopen.push({ where: row.member.ref, why: old ? '条款含义、用途、依据或有效决定已改变' : '当前参照有原登记之外的条款' });
       }
@@ -266,11 +273,16 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
         if (statement.disposition === 'exclude' && !excluded) {
           note(check.switched, '当前时点未证实条件、用途或有效范围排除');
         }
+        const proofs = result.basis.filter(ref => ref !== statement.ref && ref !== row.rule.effective?.authority &&
+          !row.rule.effective?.evidence?.includes(ref));
+        const support = row.rule.support;
         const validBasis = result.basis.includes(statement.ref) && result.basis.every(ref =>
-          ref === statement.ref || ref === row.rule.effective?.authority || reference?.evidence.has(ref));
+          ref === statement.ref || ref === row.rule.effective?.authority || reference?.evidence.has(ref)) &&
+          (!support || !proofs.length || hasResultBasis(support, result.slot, ref => reference?.evidence.has(ref) === true,
+            basis => proofs.every(ref => basis.includes(ref))));
         const conflict = group && (group.disputes.some(pair => pair.ids.includes(latest.rule.id) && pair.slots.includes(result.slot)) ||
           group.cycles.some(cycle => cycle.ids.includes(latest.rule.id) && cycle.slot === result.slot));
-        const uncertain = group?.limited || group?.undecided.some(pair => pair.ids.includes(latest.rule.id) && pair.slots.includes(result.slot));
+        const uncertain = group?.limited || Object.hasOwn(finding?.pendingSlots ?? {}, result.slot) || group?.undecided.some(pair => pair.ids.includes(latest.rule.id) && pair.slots.includes(result.slot));
         const modality = statement.modality ?? 'must';
         const expectedModality = latest.rule.modality ?? 'must';
         const match = Object.hasOwn(finding?.slots ?? {}, result.slot) && same(finding?.slots[result.slot], result.value);
@@ -287,7 +299,7 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
         if (!validBasis) state = 'missing_basis';
         else if (statement.disposition === 'exclude') state = excluded ? 'excluded' : 'limited';
         else if (conflict) state = 'conflict';
-        else if (changedRules.has(latest.member.id) || uncertain) state = 'limited';
+        else if (changedRules.has(latest.member.id) || changedSlots.get(latest.member.id)?.has(result.slot) || uncertain) state = 'limited';
         else if (statement.disposition === 'covered' || result.disposition === 'covered') {
           state = covering && match && modality === expectedModality && group?.coverage === 'complete' ? 'covered' : 'limited';
         } else if (finding?.state === 'hit' && (!match || modality !== expectedModality || covering && opposite)) state = 'contrary';
@@ -325,11 +337,13 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
       const at = requirement.at ?? binding?.at;
       const group = atPoint(use, row.rule.id, at, reference);
       const finding = group?.findings.find(item => item.rule.id === row.rule.id);
-      if (source && (!finding || finding.state === 'unknown' || group?.coverage !== 'complete')) {
+      const pendingResult = finding?.state === 'hit' && finding.authorized.some(slot =>
+        (!requirement.slot || requirement.slot === slot) && Object.hasOwn(finding.pendingSlots ?? {}, slot));
+      if (pendingResult || source && (!finding || finding.state === 'unknown' || group?.coverage !== 'complete')) {
         check.limited.push(limitedResult);
       }
       const slots = unique([
-        ...(finding?.state === 'hit' ? finding.authorized : []),
+        ...(finding?.state === 'hit' ? finding.authorized.filter(slot => !Object.hasOwn(finding.pendingSlots ?? {}, slot)) : []),
         ...group?.covered.filter(item => item.id === row.rule.id).map(item => item.slot) ?? [],
       ]);
       for (const slot of slots) if ((!source || group?.coverage === 'complete') &&
@@ -344,7 +358,8 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
       (stage === 'input' || actual.purpose === 'regression');
     const group = reviewImplementation ? atPoint(use, row.rule.id, when, reference) : undefined;
     const implementation = group?.findings.find(finding => finding.rule.id === row.rule.id);
-    if (reviewImplementation && (!implementation || implementation.state === 'unknown' || group?.coverage !== 'complete')) {
+    if (reviewImplementation && (!implementation || implementation.state === 'unknown' || implementation.pendingSlots ||
+        group?.coverage !== 'complete')) {
       check.limited.push(limitedResult);
     }
     const missingImplementation = group?.coverage === 'complete' && implementation?.state === 'hit';
@@ -352,6 +367,7 @@ export function verifyArtifact(q: ConsumeRequestV2, local: Findings, scope: Scop
         (stage === 'input' || traceStage !== undefined && actual.purpose === 'regression') &&
         statements.some(statement => statement.disposition === 'use' || statement.disposition === 'covered'))) {
       for (const slot of Object.keys(normalizeEffect(row.rule.effect, !row.rule.structured) ?? {})) {
+        if (Object.hasOwn(implementation?.pendingSlots ?? {}, slot)) continue;
         if (!supplied.has(slot)) missing.add(slot);
       }
     }

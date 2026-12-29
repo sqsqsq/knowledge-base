@@ -1,7 +1,8 @@
 import { canonical } from '../../shared/values.mjs';
 
 export type Effect = { state?: string; returns?: string; sends?: string[]; [slot: string]: unknown };
-export type Limit = { id: string; text: string; affects: string[]; evidence: string[] };
+export type Limit = { id: string; text: string; affects: string[]; evidence: string[]; slots?: string[] };
+export type Support = { shared?: string[][]; slots?: Record<string, string[][]> };
 
 export type Scalar = string | number | boolean;
 export type Numeric = { value: number; unit: string };

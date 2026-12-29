@@ -301,12 +301,22 @@ test('device collection keeps common conditions, limits, suggestions and effecti
   const atCounter = clauses('M1');
   assert.equal(atCounter.find(row => row.rule.id === 'eligibility').applicability, '适用');
   assert.equal(atCounter.find(row => row.rule.id === 'paper').applicability, '适用');
-  const offline = (recorded, role) => {
+  const offline = (recorded, role, snapshot = 'M1') => {
     request.values = { way: '自助柜', state: '离线', recorded, role };
-    return clauses('M1').find(row => row.rule.id === 'offline');
+    return clauses(snapshot).find(row => row.rule.id === 'offline');
   };
   assert.equal(offline('否', '当班负责人').applicability, '排除');
-  assert.equal(offline('是', '当班负责人').applicability, '适用');
+  const incomplete = offline('是', '当班负责人');
+  assert.equal(incomplete.applicability, '待定');
+  assert.ok(incomplete.missingKeys.includes('未取出时怎样撤销'));
+  assert.deepEqual(incomplete.dispositions[0].authorized, []);
+  const deliveryRules = records.at(-1);
+  const unresolved = deliveryRules.unknown;
+  delete deliveryRules.unknown;
+  const confirmed = offline('是', '当班负责人', 'M1-resolved');
+  deliveryRules.unknown = unresolved;
+  assert.equal(confirmed.applicability, '适用');
+  assert.ok(!confirmed.missingKeys.includes('未取出时怎样撤销'));
   const both = clauses('M1');
   assert.equal(both.find(row => row.rule.id === 'eligibility').applicability, '适用');
   assert.ok(offline('是').missingKeys.includes('role'));

@@ -1,3 +1,4 @@
+import { hasResultBasis } from '../../../knowledge/model/result-support.mjs';
 import { canonical, digest } from '../../../shared/values.mjs';
 import { object, text, registration, type Binding, type Request, type Response, type RuleRow, type Registration } from './consume-contract.mjs';
 import { applicableAt, compare, downstream, matchingIssue, report, type Downstream, type Selection } from './handoff.mjs';
@@ -173,7 +174,8 @@ export function verify(q: Request, response: Response, plan: Plan, binding?: Bin
           binding?.activation?.some(activation => activation.id === item.id && activation.from &&
             applicableAt(now, data.scope, plan.assessAt, activation.from, slot)));
         const wholeApplicable = rule.kind === 'requirement' ?
-          applicableAt(now, data.scope, plan.assessAt) : now.applicability === '适用';
+          applicableAt(now, data.scope, plan.assessAt) : now.applicability === '适用' &&
+          !now.dispositions.some(row => row.matched === '适用' && row.blocked.length);
         if (statement.disposition === 'use' && (!statement.results && !wholeApplicable && !planned() || pending)) {
           check.closed.push({ where, why: '尚未确定适用条件或用途' });
         }
@@ -185,13 +187,20 @@ export function verify(q: Request, response: Response, plan: Plan, binding?: Bin
         }
         const verified = [];
         for (const entry of statement.results ?? []) {
+          const proof = entry.basis.filter(ref => ref !== rule.ref && !decisionEvidence(rule).includes(ref));
           const exact = entry.basis.includes(rule.ref) && entry.basis.every(ref =>
-            ref === rule.ref || verifiedProofs(rule).includes(ref) && plan.evidence.has(ref));
+            ref === rule.ref || verifiedProofs(rule).includes(ref) && plan.evidence.has(ref)) &&
+            (!rule.support || !proof.length || hasResultBasis(rule.support, entry.slot, ref => plan.evidence.has(ref),
+              basis => proof.every(ref => basis.includes(ref))));
           if (!slots || !Object.hasOwn(slots, entry.slot) || !same(slots[entry.slot], entry.value) || !exact) {
             check.changed.push({ where: where + '/' + entry.slot, why: '本项结果或所指依据与正式条款不一致' });
           } else if (statement.disposition === 'use' && (statement.purpose === 'requirement' || rule.kind === 'requirement') &&
               !applicableAt(now, data.scope, plan.assessAt, undefined, entry.slot) && !planned(entry.slot)) {
             check.closed.push({ where: where + '/' + entry.slot, why: '此结果项没有当前条件下的有效批准或存在分歧' });
+          } else if (statement.disposition === 'use' && now.dispositions.some(row => row.matched !== '排除' &&
+              row.blocked.includes(entry.slot) && (row.use === undefined || data.scope.some(scope =>
+                scope.use === row.use && scope.state === '包含')))) {
+            check.closed.push({ where: where + '/' + entry.slot, why: '此结果项的条件或依据待核实' });
           } else verified.push(entry.slot);
         }
         if (!statement.results && statement.result !== canonical(rule.effect) && statement.result !== rule.effect) {

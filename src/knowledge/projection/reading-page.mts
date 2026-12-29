@@ -2,7 +2,8 @@ import type { Clause, Field, RecordPage, Relation } from '../records.mjs';
 import type { Approval, Limit } from '../model/semantics.mjs';
 import { object } from '../model/semantics.mjs';
 import { canonical } from '../../shared/values.mjs';
-import { approvals, clauseKeys, openQuestions, precedence, ruleInput, usesFor } from './clauses.mjs';
+import { ruleLimitations } from '../judgment/decide.mjs';
+import { approvals, clauseKeys, openQuestions, precedence, questionSlots, ruleInput, usesFor } from './clauses.mjs';
 import { unversionedRef } from './formal-identity.mjs';
 import type { DomainRow } from '../../ports/domain.mjs';
 import type { Unassigned } from './layout.mjs';
@@ -179,8 +180,13 @@ export function readingPages({ root, records: given, limited, paths, judged, una
     const approved = (value: Approval | undefined, owner: string) => value ? '已批准（' + mention(value.authority ?? '', owner) + '），' + span(value) +
       (value.slots ? '，限于 ' + value.slots.join('、') : '') + (value.when ? '，条件为 ' + condition(value.when, owner) : '') +
       (value.uses ? '，用途为 ' + many(value.uses, owner) : '') : '';
-    const limits = (items: (string | Limit)[]) => items.map(item => typeof item === 'string' ? line(item) :
-      line(item.text) + (item.evidence?.length ? '（依据 ' + proof(item.evidence) + '）' : ''));
+    const limits = (record: RecordPage, items: (string | Limit)[]) => items.map(item => {
+      if (typeof item === 'string') return line(item);
+      const slots = questionSlots(record, item);
+      return (slots ? slots.join('、') + '：' : '') + line(item.text) +
+        (item.evidence?.length ? '（依据 ' + proof(item.evidence) + '）' : '');
+    });
+    const groups = (items: string[][]) => items.map(group => proof(group)).join(' 或 ');
 
     let open = 0;
     function clause(record: RecordPage, row: Clause) {
@@ -206,8 +212,9 @@ export function readingPages({ root, records: given, limited, paths, judged, una
       const pending = [
         ...rule.kind === 'requirement' && !effective && row.status !== 'approval_pending' ? ['审批与生效范围待核实'] : [],
         ...standing(record, row),
-        ...rule.limitations ?? [], ...record.type === 'BusinessRule' && !record.stateless && !row.state ? ['未写明原状态'] : [],
-        ...limits([...asked, ...unclaimed]),
+        ...ruleLimitations(rule).filter(note => ![...asked, ...unclaimed].some(item =>
+          (typeof item === 'string' ? item : item.text) === note)), ...record.type === 'BusinessRule' && !record.stateless && !row.state ? ['未写明原状态'] : [],
+        ...limits(record, [...asked, ...unclaimed]),
         ...axes.map(([key, axis]) => [axis.unseen?.length ? key + ' 尚未见到取值 ' + axis.unseen.map(String).join('、') : '',
           axis.rest ? key + ' 的其他取值：' + line(axis.rest) : ''].filter(Boolean).join('；')),
       ];
@@ -232,7 +239,10 @@ export function readingPages({ root, records: given, limited, paths, judged, una
         ['性质', kinds[rule.kind] ?? (rule.kind === 'unknown' ? '' : rule.kind)],
         ['审批', approved(effective, record.id)],
         ['待核', [...new Set(pending)].join('；')],
-        ['依据', proof(row.evidence)],
+        ['依据', rule.support ? '' : proof(row.evidence)],
+        ['共同依据', rule.support?.shared && groups(rule.support.shared)],
+        ...Object.entries(rule.support?.slots ?? {}).map(([slot, alternatives]): [string, string] =>
+          [slot + ' 的依据', groups(alternatives)]),
         ['正式记录', source(id)],
       ])].join('\n\n');
     }
@@ -263,7 +273,7 @@ export function readingPages({ root, records: given, limited, paths, judged, una
           ['适用', record.applies_to && many(list(record.applies_to), record.id)], ['控制对象', record.controls && mention(record.controls, record.id)],
           ['范围', record.scope],
         ] as [string, string | undefined][],
-        ['待核', record.claims?.length ? '' : limits(record.unknown ?? []).join('；')],
+        ['待核', record.claims?.length ? '' : limits(record, record.unknown ?? []).join('；')],
         ['依据', record.claims?.length ? '' : proof(record.evidence)],
         ['正式记录', source(record.id)],
       ]);

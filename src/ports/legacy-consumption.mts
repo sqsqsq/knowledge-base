@@ -7,7 +7,7 @@ export type Scope = { use: string; state: '包含' | '不包含' | '待定'; own
 export type Change = { kind: string; item: string; from: string; to: string; joins?: string[] };
 export type RuleRow = Clause & { ref: string; applies_to?: string | string[]; controls?: string;
   stateless?: string; conditions?: RecordPage['conditions']; unknown?: string[]; approval?: RecordPage['approval'];
-  effective?: Approval; priorities?: Priority[]; limitations?: string[]; structured?: boolean };
+  effective?: Approval; priorities?: Priority[]; limitations?: string[]; structured?: boolean; slotLimits?: Record<string, string[]> };
 export type Issue = { id: string; topic: string; disposition: 'use' | 'exclude' | 'pending'; scope: string;
   clauses: string[]; basis: string; version: string; reason: string; unresolved: string[]; options: string[];
   owner: string; affects: string[]; decision?: string; choice?: string };

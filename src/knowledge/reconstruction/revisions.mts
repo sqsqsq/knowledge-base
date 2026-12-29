@@ -1,7 +1,9 @@
 import type { Row } from './inventory.mjs';
-import type { Cell, Rule } from './rules.mjs';
+import type { Branch, Cell, Rule } from './rules.mjs';
 import type { ConventionUseReference } from '../../ports/convention-installation.mjs';
 import { canonical, canonicalDigest } from '../../shared/values.mjs';
+import { normalizeEffect, type Limit } from '../model/semantics.mjs';
+import { combineSupport, coversSupport, supportRefs, validSlots } from '../model/result-support.mjs';
 
 export type Claim = {
   subject: string; form?: string; kind: string; scope: string; text: string; evidence: string[];
@@ -97,15 +99,59 @@ export function merge(previous: Candidate | undefined, current: Candidate): Cand
   if (current.authoring) for (const rule of rules(current)) {
     superseded.set(rule.subject, new Map(rule.detail.branches.flatMap(branch => branch.revises ? [[branch.revises, branch.id]] : [])));
   }
+  function sameAssertion(before: Branch, after: Branch) {
+    const meaning = (branch: Branch) => [branch.exit, branch.event, branch.stage, branch.state, branch.when, branch.effect,
+      branch.applies_to, branch.depends_on, branch.premises, branch.order];
+    return canonical(meaning(before)) === canonical(meaning(after));
+  }
   for (const incoming of rules(current)) {
     const existing = claims.get(incoming.subject);
     if (existing?.form === 'rule' && incoming.form === 'rule') {
       const old = existing as Rule;
       const next = incoming as Rule;
+      const point = (rule: Rule) => [rule.kind, rule.scope, rule.detail.controls, rule.detail.applies_to, rule.detail.stateless];
+      const samePoint = canonical(point(old)) === canonical(point(next));
+      const unresolved: Limit[] = [];
+      const confirmed = new Set<string>();
+      const branches = next.detail.branches.map(branch => {
+        const prior = old.detail.branches.find(item => item.id === branch.id);
+        const support = branch.support ?? prior?.support;
+        if (!prior || !support || !samePoint || !sameAssertion(prior, branch) ||
+            prior.replaces !== branch.replaces || prior.revises !== branch.revises) return branch;
+        const slots = Object.keys(normalizeEffect(branch.effect) ?? {});
+        const issue = canonicalDigest(['result support', next.subject, branch.id]);
+        const priorLimit = old.detail.unknown?.find(limit => limit.id === issue);
+        if (branch.support && priorLimit?.evidence.every(ref => branch.evidence.includes(ref))) confirmed.add(issue);
+        if (canonical(prior.stageEvidence ?? []) === canonical(branch.stageEvidence ?? [])) {
+          const left = prior.support ?? (coversSupport(support, slots, prior.evidence) ? { shared: [prior.evidence] } : undefined);
+          const right = branch.support ?? (coversSupport(support, slots, branch.evidence) ? { shared: [branch.evidence] } : undefined);
+          if (left && right) {
+            const combined = combineSupport(left, right, slots);
+            return { ...branch, evidence: supportRefs(combined), support: combined };
+          }
+        }
+        unresolved.push({ id: issue, text: '新增引文与分项依据的对应仍待核实', affects: [branch.id],
+          evidence: [...new Set([...priorLimit?.evidence ?? [], ...prior.evidence, ...branch.evidence])].sort() });
+        return branch.support ? branch : { ...branch, support: prior.support, evidence: prior.evidence,
+          stageEvidence: prior.stageEvidence };
+      });
+      const unknown = (old.detail.unknown ?? []).filter(limit => !confirmed.has(limit.id)).flatMap(limit => {
+        if (!limit.slots) return [limit];
+        const changed = limit.affects.filter(id => {
+          const prior = old.detail.branches.find(branch => branch.id === id);
+          const after = branches.find(branch => branch.id === id);
+          return after && (!samePoint || !validSlots(limit.slots, [normalizeEffect(prior?.effect), normalizeEffect(after.effect)]));
+        });
+        if (!changed.length) return [limit];
+        const scoped = limit.affects.filter(id => !changed.includes(id));
+        const { slots: _changed, ...whole } = limit;
+        const widened = { ...whole, id: scoped.length ? canonicalDigest([limit.id, changed.slice().sort()]) : limit.id, affects: changed };
+        return scoped.length ? [{ ...limit, affects: scoped }, widened] : [widened];
+      });
       claims.set(next.subject, {
         ...next, detail: { ...old.detail, ...next.detail, stateless: next.detail.stateless,
-          unknown: update(old.detail.unknown ?? [], next.detail.unknown ?? [], limit => limit.id),
-          branches: update(old.detail.branches, next.detail.branches, branch => branch.id) },
+          unknown: update(unknown, [...next.detail.unknown ?? [], ...unresolved], limit => limit.id),
+          branches: update(old.detail.branches, branches, branch => branch.id) },
       } as Rule);
     } else claims.set(incoming.subject, incoming);
   }
@@ -138,7 +184,16 @@ export function merge(previous: Candidate | undefined, current: Candidate): Cand
         ...rule.detail, branches,
         unknown: current.authoring ? rule.detail.unknown?.flatMap(limit => {
           const affects = limit.affects.flatMap(id => id === entry.id ? replacement ?? [] : id);
-          return affects.length ? [{ ...limit, affects }] : [];
+          if (!affects.length) return [];
+          if (!limit.slots || !limit.affects.includes(entry.id) || !replacement ||
+              validSlots(limit.slots, [normalizeEffect(previous && rules(previous).find(row => row.subject === entry.rule)
+                ?.detail.branches.find(row => row.id === entry.id)?.effect),
+                normalizeEffect(branches.find(row => row.id === replacement)?.effect)])) return [{ ...limit, affects }];
+          const { slots: _changed, ...whole } = limit;
+          const unchanged = limit.affects.filter(id => id !== entry.id && id !== replacement);
+          return unchanged.length ? [{ ...limit, affects: unchanged }, {
+            ...whole, id: canonicalDigest([limit.id, replacement]), affects: [replacement],
+          }] : [{ ...whole, affects }];
         }) : rule.detail.unknown,
       } } as Rule);
     } else if (!current.authoring) {

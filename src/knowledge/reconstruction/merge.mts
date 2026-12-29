@@ -7,12 +7,13 @@ import type { Changes, Clause, Field, Identity, Page, RecordPage, Relation } fro
 import { identifier, names as resolveNames } from '../identity.mjs';
 import type { Condition } from './inventory.mjs';
 import { differentEffects, overlap } from '../judgment/decide.mjs';
-import { clauseUse, ruleInput } from '../projection/clauses.mjs';
+import { clauseUse, namesClause, ruleInput } from '../projection/clauses.mjs';
 import { clauseId } from '../projection/formal-identity.mjs';
 import { objectType, relation, vocabulary, type Vocabulary } from '../model/vocabulary.mjs';
 import { dependencies } from '../ownership.mjs';
 import { fieldId, fieldReferences } from '../projection/formal-identity.mjs';
-import { object, scalar, sortScalars, type Scalar } from '../model/semantics.mjs';
+import { combineSupport, coversSupport, mapSupport, supportRefs, validSlots, validSupport } from '../model/result-support.mjs';
+import { normalizeEffect, object, scalar, sortScalars, type Scalar } from '../model/semantics.mjs';
 
 type CandidateHistory = { task: { item: string; scan?: Scan }; observations: EvidenceLocation[];
   submissions: Parameters<typeof revisions>[0] };
@@ -59,6 +60,26 @@ function attach<T extends { id: string; evidence: string[] }>(rows: T[], row: T,
 const claimSays = ['text', 'scope', 'kind', 'status'] as const;
 const linkSays = ['to', 'rel', 'scope', 'role', 'qualifier', 'kind', 'status'] as const;
 const fieldSays = ['name', 'value', 'unit', 'scope', 'qualifier', 'kind', 'status'] as const;
+
+function basisContext(page: RecordPage, clause: Clause) {
+  const { id: _, effect: __, evidence: ___, limitations: ____, slotLimits: _____, support: ______, ...point } = ruleInput(page, clause);
+  return canonical([point, clause.depends_on, clause.premises, clause.order, clause.status]);
+}
+
+function compatibleProofVersions(left: string[], right: string[], lookup: (ref: string) => RecordPage | undefined) {
+  const found = (refs: string[]) => refs.map(lookup);
+  const a = found(left);
+  const b = found(right);
+  const valid = (row: RecordPage | undefined): row is RecordPage & { source: string; version: string } =>
+    row?.type === 'Evidence' && !!row.source && !!row.version;
+  if (!a.every(valid) || !b.every(valid)) return false;
+  const old = Map.groupBy(a, row => row.source);
+  for (const [source, proofs] of Map.groupBy(b, row => row.source)) {
+    const prior = old.get(source);
+    if (prior && canonical(unique(prior.map(row => row.version))) !== canonical(unique(proofs.map(row => row.version)))) return false;
+  }
+  return true;
+}
 
 function compareRecords(before: RecordPage, after: RecordPage) {
   return canonical(before) === canonical(after);
@@ -358,13 +379,24 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
           const prior = old?.claims ?? [];
           const carried = old && prior.find(item => item.id === legacyId &&
             !clauseUse(old, item).ambiguous && canonical(clauseUse(old, item).uses) === canonical(selected));
+          const resolved = branch.support && new Map(branch.evidence.flatMap(ref =>
+            evidence(entry, [ref]).map(proof => [ref, proof])));
+          const support = branch.support && resolved && branch.evidence.every(ref => resolved.has(ref)) &&
+            validSupport(branch.support, Object.keys(normalizeEffect(branch.effect) ?? {}), branch.evidence)
+            ? mapSupport(branch.support, ref => resolved.get(ref)!) : undefined;
+          if (branch.support && !support) {
+            result.pending.push(branch.id + ' 的分项依据未能合入');
+            block(ruleId, 'pending', branch.id);
+            continue;
+          }
           const clause: Clause = {
             id: carried?.id ?? number('clause', [...key, selected]), label: branch.id,
             kind: document(claim) ? 'observation' : rule.kind, applies_to: selected,
             status: document(claim) ? 'approval_pending' : undefined, scope: rule.scope, text: branch.text ?? rule.text,
             event: branch.event, ...(branch.stage !== undefined ? { stage: branch.stage } : {}),
             state: branch.state?.slice().sort(), when: branch.when, effect: branch.effect,
-            evidence: evidence(entry, branch.evidence), premises: branch.premises, order: branch.order,
+            evidence: support ? supportRefs(support) : evidence(entry, branch.evidence), ...(support ? { support } : {}),
+            premises: branch.premises, order: branch.order,
             depends_on: branch.depends_on?.map(id => stable(id)),
           };
           const token = canonical([owner, claim.kind, claim.scope]);
@@ -385,7 +417,22 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
           const existingClause = record.claims?.find(item => item.id === clause.id);
           const sameEffect = existingClause && canonical(existingClause.effect) === canonical(clause.effect);
           const previous = replacement || existingClause;
-          if (previous && !sameEffect && (previous.kind === 'requirement' ||
+          const requirement = previous && (previous.kind ?? old?.kind ?? record.kind) === 'requirement';
+          const replacesSame = replacement?.id === clause.id;
+          if (replacesSame && replacement && requirement &&
+              (canonical(unique(replacement.evidence ?? [])) !== canonical(clause.evidence) ||
+                canonical(replacement.support) !== canonical(clause.support))) {
+            result.conflicts.push({ kind: 'support', id: replacement.id, before: replacement, after: clause });
+            block(ruleId, 'conflict', replacement.id);
+            continue;
+          }
+          if (replacesSame && !clause.evidence.length) {
+            result.pending.push(branch.id + ' 的替代依据未取得');
+            block(ruleId, 'pending', clause.id);
+            continue;
+          }
+          if (requirement && clause.support && canonical(previous!.support) !== canonical(clause.support) ||
+              previous && !sameEffect && (requirement ||
               revised.has(previous.id) || !replacement || !clause.evidence.length)) {
             result.conflicts.push({ kind: 'condition', id: previous.id, before: previous, after: clause });
             block(ruleId, 'conflict', previous.id);
@@ -413,11 +460,17 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
             if (retained) record.claims![index] = { ...remaining!, ...(remainder?.length ? { state: remainder } : {}),
               ...(remainderUses.length ? { applies_to: remainderUses } : {}) };
             else if (index >= 0) record.claims!.splice(index, 1);
-            for (const limit of record.unknown ?? []) {
-              if (typeof limit !== 'string' && limit.affects?.includes(replacement.id)) {
-                limit.affects = unique([...limit.affects.filter(id => retained || id !== replacement.id), clause.id]);
+            record.unknown = record.unknown?.flatMap(limit => {
+              if (typeof limit === 'string' || !limit.affects?.some(id => namesClause(old!, replacement, id))) return [limit];
+              const kept = limit.affects.filter(id => retained || !namesClause(old!, replacement, id));
+              if (!limit.slots || validSlots(limit.slots, [normalizeEffect(replacement.effect), normalizeEffect(clause.effect)])) {
+                return [{ ...limit, affects: unique([...kept, clause.id]) }];
               }
-            }
+              const { slots: _changed, ...whole } = limit;
+              return [...(kept.length ? [{ ...limit, affects: kept }] : []), {
+                ...whole, id: kept.length ? number('limit', [limit.id, clause.id]) : limit.id, affects: [clause.id],
+              }];
+            });
           }
           const overlapping = record.claims?.find(item => item.id !== clause.id && item.id !== replacement?.id &&
             competes(item, record, clause));
@@ -434,11 +487,39 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
               continue;
             }
             const index = record.claims!.findIndex(item => item.id === clause.id);
-            record.claims![index] = !sameEffect ? clause : {
-              ...existingClause, ...(existingClause.kind === 'requirement' ? {} : clause),
+            let retained = replacement ? clause.support : clause.support ?? existingClause.support;
+            if (sameEffect && retained && !replacement) {
+              const slots = Object.keys(normalizeEffect(clause.effect) ?? {});
+              const beforeRefs = existingClause.evidence ?? [];
+              const afterRefs = clause.evidence;
+              const formalPredecessor = old?.claims?.some(item => item.id === existingClause.id &&
+                canonical(item.evidence) === canonical(beforeRefs) && canonical(item.support) === canonical(existingClause.support));
+              const left = existingClause.support ?? (beforeRefs.length && (formalPredecessor ||
+                coversSupport(retained, slots, beforeRefs)) ? { shared: [beforeRefs] } : undefined);
+              const right = clause.support ?? (coversSupport(retained, slots, afterRefs) ? { shared: [afterRefs] } : undefined);
+              const unchanged = existingClause.support && canonical(unique(beforeRefs)) === canonical(unique(afterRefs)) &&
+                (!clause.support || canonical(clause.support) === canonical(existingClause.support));
+              const sameContext = basisContext(record, existingClause) === basisContext(record, clause);
+              if (unchanged && (requirement || sameContext)) retained = existingClause.support;
+              else if (!requirement && left && right && sameContext &&
+                  compatibleProofVersions(beforeRefs, afterRefs, ref => records.get(ref) ?? existing.get(ref))) {
+                retained = combineSupport(left, right, slots);
+              } else {
+                result.conflicts.push({ kind: 'support', id: clause.id, before: existingClause, after: clause });
+                result.pending.push(branch.id + ' 的分项依据或版本需独立核对');
+                block(ruleId, 'conflict', clause.id);
+                continue;
+              }
+            }
+            const { support: _priorSupport, ...withoutSupport } = existingClause;
+            if (requirement && (replacesSame || retained && !replacement)) record.claims![index] = existingClause;
+            else record.claims![index] = !sameEffect ? clause : {
+              ...(replacesSame ? withoutSupport : existingClause), ...(existingClause.kind === 'requirement' ? {} : clause),
               depends_on: unique([...existingClause.depends_on ?? [], ...clause.depends_on ?? []]),
               order: clause.order ?? existingClause.order,
-              evidence: unique([...existingClause.evidence ?? [], ...clause.evidence]),
+              ...(retained ? { support: retained } : {}),
+              evidence: replacesSame ? clause.evidence : retained ? supportRefs(retained) :
+                unique([...existingClause.evidence ?? [], ...clause.evidence]),
             };
           } else (record.claims ??= []).push(clause);
           if (keepReplacement && replacement && old && replacement.id !== clause.id &&
@@ -462,10 +543,11 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
           }
           const references = evidence(entry, limit.evidence);
           const item = { id: number('limit', [ruleId, limit.id]), text: limit.text,
-            affects: unique(affected as string[]), evidence: references };
+            affects: unique(affected as string[]), evidence: references,
+            ...(limit.slots !== undefined ? { slots: unique(limit.slots) } : {}) };
           const prior = record.unknown?.find(value => typeof value !== 'string' && value.id === item.id);
           if (prior && typeof prior !== 'string') {
-            if (prior.text !== item.text) {
+            if (prior.text !== item.text || canonical(prior.slots?.slice().sort()) !== canonical(item.slots)) {
               result.conflicts.push({ id: item.id, kind: 'limit', before: prior, after: item });
               block(record.id, 'conflict', item.id);
             }
@@ -596,13 +678,14 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
             record.unknown = record.unknown?.reduce<NonNullable<RecordPage['unknown']>>((limits, limit) => {
               if (typeof limit === 'string') limits.push(limit);
               else {
-                const affects = limit.affects.filter(id => id !== edit.member);
+                const member = record.claims?.find(clause => clause.id === edit.member);
+                const affects = limit.affects.filter(id => !member || !namesClause(record, member, id));
                 if (affects.length) limits.push({ ...limit, affects });
               }
               return limits;
             }, []);
           }
-          record.claims = alter(record.claims);
+          record.claims = alter(record.claims).map(row => row.support ? { ...row, evidence: supportRefs(row.support) } : row);
         }
       }
       record.evidence = unique([...record.evidence, ...proof]);

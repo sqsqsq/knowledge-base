@@ -9,6 +9,7 @@ import { ordinaryKey } from '../../knowledge/reconstruction/revisions.mjs';
 import { actions, asList, domain, states } from '../../knowledge/grid.mjs';
 import type { Values } from '../../knowledge/rules.mjs';
 import type { Page } from '../../knowledge/records.mjs';
+import { names as distinctNames, validSlots, validSupport } from '../../knowledge/model/result-support.mjs';
 import { normalizeEffect, scalar, type Effect } from '../../knowledge/model/semantics.mjs';
 import type { Incremental } from '../../investigation/incremental.mjs';
 import type { LocalObservation, LocalObservations } from '../../knowledge/reconstruction/local-observations.mjs';
@@ -324,7 +325,7 @@ export function validate(history: History, raw: string, readLocal?: (batch: unkn
         for (const value of branches) {
           const branch = object(value, ['id', 'exit', 'event', 'state', 'when', 'effect', 'evidence',
             'depends_on', 'premises', 'order', 'replaces', 'applies_to', 'stage', 'stageEvidence', 'replaceWhole',
-            'text', 'revises']);
+            'text', 'revises', 'support']);
           const id = text(branch.id);
           if (ids.has(id)) invalid('分支编号重复');
           ids.add(id);
@@ -341,6 +342,10 @@ export function validate(history: History, raw: string, readLocal?: (batch: unkn
           conditions(branch.when, !!authored);
           branchEffect(branch.effect, Boolean(authored));
           citations(branch.evidence);
+          if (branch.support !== undefined &&
+              !validSupport(branch.support, Object.keys(normalizeEffect(branch.effect) ?? {}), branch.evidence as string[])) {
+            invalid('分项依据须对应实际结果，且与分支已登记引用一致');
+          }
           if (branch.stage !== undefined || branch.stageEvidence !== undefined) {
             if (!authored) invalid('阶段须经业务编写入口核对原位依据');
             text(branch.stage);
@@ -364,13 +369,16 @@ export function validate(history: History, raw: string, readLocal?: (batch: unkn
         }
         const limits = new Set<string>();
         for (const value of list(detail.unknown ?? [])) {
-          const limit = object(value, ['id', 'text', 'affects', 'evidence']);
+          const limit = object(value, ['id', 'text', 'affects', 'evidence', 'slots']);
           const id = text(limit.id);
           if (limits.has(id)) invalid('公开限制编号重复');
           limits.add(id);
           text(limit.text);
           if (!list(limit.affects).length) invalid('公开限制缺少受影响分支');
           list(limit.affects).forEach(text);
+          if (limit.slots !== undefined && (!distinctNames(limit.affects) || !distinctNames(limit.slots))) {
+            invalid('分项限制须保留分支及非空结果项范围');
+          }
           citations(limit.evidence);
         }
         break;
@@ -612,15 +620,17 @@ function validateRules(inventory: Row[], candidate: Candidate, witnesses: Map<st
   }
   for (const rule of rules(candidate)) {
     for (const limit of rule.detail.unknown ?? []) {
-      if (limit.affects.some(id => !rule.detail.branches.some(branch => branch.id === id))) {
-        invalid('公开限制指向未登记分支 ' + limit.id);
+      const affected = limit.affects.map(id => rule.detail.branches.find(branch => branch.id === id));
+      if (affected.some(branch => !branch)) invalid('公开限制指向未登记分支 ' + limit.id);
+      if (limit.slots !== undefined && !validSlots(limit.slots, affected.map(branch => normalizeEffect(branch?.effect)))) {
+        invalid('分项限制必须指向每个受影响分支中含义相同的实际结果项 ' + limit.id);
       }
     }
     for (const branch of rule.detail.branches) {
       const exit = inventory.find(row => row.kind === 'exit' && row.id === branch.exit);
       if (!exit) invalid('未登记的出口 ' + branch.exit);
       if (exit.observedEffect && exit.on !== rule.detail.controls) invalid('出口的维护对象未对齐 ' + branch.exit);
-      const anchored = branch.evidence.some(id => {
+      const anchorsExit = (id: string) => {
         const ref = witnesses.get(id);
         if (!ref) return false;
         return exit.evidence.some(anchor => {
@@ -630,8 +640,19 @@ function validateRules(inventory: Row[], candidate: Candidate, witnesses: Map<st
           const [start, end] = ref.lines.split('-').map(Number);
           return exit.line >= start! && exit.line <= end!;
         });
-      });
-      if (!anchored) invalid('分支依据未覆盖出口 ' + branch.exit);
+      };
+      if (!branch.evidence.some(anchorsExit)) invalid('分支依据未覆盖出口 ' + branch.exit);
+      if (branch.support) {
+        const slots = Object.keys(normalizeEffect(branch.effect) ?? {});
+        if (!validSupport(branch.support, slots, branch.evidence)) invalid('分项依据已失去对应结果 ' + branch.id);
+        const { shared, slots: local } = branch.support;
+        const preserves = (check: (group: string[]) => boolean) =>
+          shared?.every(check) || slots.every(slot => Object.hasOwn(local ?? {}, slot) && local![slot]!.every(check));
+        if (!preserves(group => group.some(anchorsExit))) invalid('每组分项依据须可复核同一出口 ' + branch.exit);
+        if (branch.stageEvidence?.some(ref => !preserves(group => group.includes(ref)))) {
+          invalid('分项依据须保留已经核对的阶段依据 ' + branch.id);
+        }
+      }
       if (branch.event) verify(branch.event, rule.detail.controls, branch.state, branch.when, branch.effect.state);
       else if (branch.state || Object.keys(branch.when).length || branch.effect.state && branch.effect.state !== 'unchanged') {
         invalid('缺少动作，无法核对状态或条件');

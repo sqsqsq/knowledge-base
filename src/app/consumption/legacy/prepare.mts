@@ -24,7 +24,7 @@ type Choice = { rule: RuleRow; relevant: string[] };
 type Assessment = ReturnType<typeof assess>;
 
 function assess(rows: Choice[], priorities: Priority[], scope: Map<string, Scope>, request: Request,
-    hasEvidence: (ref: string) => boolean, at: string | undefined, complete: boolean) {
+    hasEvidence: (ref: string) => boolean, at: string | undefined, complete: boolean, completePoint: boolean) {
   const byId = new Map<string, { use?: string; matched: string; missing: string[]; different: string[];
     covered: string[]; blocked: string[]; authorized: string[] }[]>();
   const results = [];
@@ -32,13 +32,13 @@ function assess(rows: Choice[], priorities: Priority[], scope: Map<string, Scope
   // Unscoped v1 observations still have useful local evidence when no use can be derived.
   for (const use of uses.length ? uses : [undefined]) {
     const values = use ? { ...request.values, use } : request.values ?? {};
-    const context = { at, values, coverage: complete ? 'complete' : 'limited' } as const;
+    const context = { at, values, coverage: complete ? 'complete' : 'limited', completePoint, hasEvidence } as const;
     const groups = new Map<string, RuleInput[]>();
     for (const { rule, relevant } of rows) {
       if (relevant.length && (!use || !relevant.includes(use))) continue;
       const { ref, effective, valid, ...claim } = rule;
       const needs = [...rule.limitations ?? []];
-      if (!rule.evidence.length || !rule.evidence.every(hasEvidence) || effective?.evidence?.some(ref => !hasEvidence(ref))) {
+      if (!rule.support && (!rule.evidence.length || !rule.evidence.every(hasEvidence))) {
         needs.push('同版依据');
       }
       if (rule.status === 'approval_pending') needs.push('未核准的材料');
@@ -57,14 +57,16 @@ function assess(rows: Choice[], priorities: Priority[], scope: Map<string, Scope
         const covered = result.covered.filter(value => value.id === id).map(value => value.slot);
         const comparisons = [...result.disputes, ...result.undecided].filter(pair => pair.ids.includes(id));
         const cyclic = result.cycles.filter(cycle => cycle.ids.includes(id)).map(cycle => cycle.slot);
-        const limited = result.limited ? row.authorized : [];
-        const blocked = unique([...comparisons.flatMap(pair => pair.slots), ...cyclic, ...limited]);
+        const limited = result.limited || !completePoint && row.rule.kind === 'requirement' ? row.authorized : [];
+        const pending = Object.entries(row.pendingSlots ?? {});
+        const blocked = unique([...comparisons.flatMap(pair => pair.slots), ...cyclic, ...limited, ...pending.map(([slot]) => slot)]);
         const applicabilityPending = cyclic.length || limited.length || comparisons.some(pair => pair.why !== 'legacy_text');
         const authorized = row.rule.kind === 'requirement' ? result.values.filter(value => value.id === id)
           .map(value => value.slot) : [];
         const matched = row.state === 'excluded' ? '排除' : applicabilityPending || use && scope.get(use)?.state === '待定' ? '待定' :
           covered.length && covered.length === row.authorized.length ? '已被覆盖' : row.state === 'unknown' ? '待定' : '适用';
-        const assessment = { use, matched, missing: row.missing, different: row.different, covered, blocked, authorized };
+        const assessment = { use, matched, missing: unique([...row.missing, ...pending.flatMap(([slot, notes]) =>
+          notes.map(note => slot + ' ' + note))]), different: row.different, covered, blocked, authorized };
         byId.set(id, [...byId.get(id) ?? [], assessment]);
       }
     }
@@ -74,6 +76,7 @@ function assess(rows: Choice[], priorities: Priority[], scope: Map<string, Scope
 
 export function prepare(q: Request, send: Send, response: Response, binding?: Binding) {
   const gaps = new Set<string>();
+  let completePoint = true;
   const all = new Map<string, RuleRow>();
   const uses = new Map<string, Usage>();
   const evidence = new Map<string, { content?: string; evidence?: { locator: string; supports: string }[] }>();
@@ -89,8 +92,10 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
   const read = (op: string, args: object = {}, from?: string[]) => {
     const result = query({ v: 1, requestId: q.requestId, target: q.target, op,
       snapshot: response.snapshot ?? q.snapshot, ...args }, send, from);
+    if (op === 'context' && result.status === 'partial') completePoint = false;
     if (op === 'evidence' && result.status === 'denied' && 'ref' in args && typeof args.ref === 'string') {
       denied.add(args.ref);
+      completePoint = false;
       gaps.add('结果受查看范围限制');
       return [];
     }
@@ -107,12 +112,14 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
       response.gaps = result.gaps;
       if (result.snapshot && send.visiblePage && result.gaps.includes('结果受查看范围限制')) {
         response.snapshot = result.snapshot;
+        completePoint = false;
         gaps.add('结果受查看范围限制');
         return result.items;
       }
       if (op === 'page' && result.snapshot && !result.gaps.includes('结果受查看范围限制')) {
         result.gaps.forEach(gap => gaps.add(gap));
         if (result.items.some(item => !item.clauses && !item.used_by)) {
+          completePoint = false;
           gaps.add('未取得完整的用途与条款表，不能排除其他规则');
         }
         return result.items;
@@ -192,6 +199,7 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
     if (!result) return;
     const page = result[0];
     if (!page?.clauses || !page.usage) {
+      completePoint = false;
       gaps.add('未取得完整的用途与条款表');
       if (page?.content) response.findings.push({ object: id, content: page.content, complete: false });
       continue;
@@ -220,6 +228,7 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
     const page = result[0];
     const said = (page?.clauses as RuleRow[] | undefined ?? []).filter(rule => about(rule) || kept[id]?.some(row => key(row.ref) === key(rule.ref)));
     if (page?.content && !page.clauses && mentioned([page.content], subjects).length) {
+      completePoint = false;
       gaps.add('未取得完整的用途与条款表');
       response.findings.push({ object: id, content: page.content, complete: false });
     }
@@ -334,7 +343,7 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
   const assessments = new Map<string | undefined, Assessment>();
   const assessAt = (at = binding?.at): Assessment => {
     const result = assessments.get(at) ?? assess(choicesByRule, [...priorities.values()], scope, q,
-      ref => evidence.has(ref), at, complete);
+      ref => evidence.has(ref), at, complete, completePoint);
     assessments.set(at, result);
     return result;
   };

@@ -1,8 +1,10 @@
 import { canonical, digest } from '../../shared/values.mjs';
 import type { Scope } from './legacy/consume-contract.mjs';
 import { scopeAllowed } from './legacy/handoff.mjs';
-import { decide } from '../../knowledge/judgment/decide.mjs';
-import { condition, unique, type Inputs, type Priority } from '../../knowledge/model/semantics.mjs';
+import { decide, ruleLimitations } from '../../knowledge/judgment/decide.mjs';
+import { questionLimitations } from '../../knowledge/projection/clauses.mjs';
+import { mapSupport } from '../../knowledge/model/result-support.mjs';
+import { condition, normalizeEffect, unique, type Inputs, type Priority } from '../../knowledge/model/semantics.mjs';
 import type { ConsumeRegistrationV2, ConsumeRequestV2, SuiteBinding } from './contract.mjs';
 import type { Findings, VisibleRule } from './reading.mjs';
 
@@ -27,32 +29,48 @@ export function scopeFor(q: ConsumeRequestV2, local: Findings, binding?: SuiteBi
   });
 }
 
-const declaredUnknown = (row: VisibleRule) => (row.context?.unknown ?? []).map(item => typeof item === 'string' ? item : item.text);
+const declaredUnknown = (row: VisibleRule) => questionLimitations(row.context?.unknown ?? []);
 
 export function rowFor(row: VisibleRule): ConsumeRegistrationV2['rules'][number] {
   const { member, clause, rule, priorities, context } = row;
   return { ...clause, ref: member.ref, evidence: rule.evidence, controls: rule.controls, event: rule.event,
     stage: rule.stage, time_basis: rule.time_basis, zone: rule.zone, within: rule.within, when: rule.when,
     state: rule.state, applies_to: rule.use, kind: rule.kind, modality: rule.modality, effective: rule.effective,
-    priorities, structured: rule.structured, limitations: unique([...rule.limitations ?? [], ...declaredUnknown(row)]),
+    priorities, structured: rule.structured, limitations: unique([...rule.limitations ?? [], ...(!rule.slotLimits ? declaredUnknown(row) : [])]),
+    support: rule.support, slotLimits: rule.slotLimits,
     ...(context ? { context, stateless: context.stateless, conditions: context.conditions, unknown: declaredUnknown(row) } : {}) };
 }
 
-export function meaning(row: VisibleRule, local: Findings) {
-  const { evidence, effective, ...rule } = row.rule;
+export const hasResultDetails = ({ rule }: VisibleRule) => !!rule.support || !!rule.slotLimits;
+
+export function meaning(row: VisibleRule, local: Findings, slot?: string) {
+  const { evidence, effective, support, slotLimits, limitations: _, ...rule } = row.rule;
   const proof = (refs: string[]) => refs.map(ref => local.evidence.get(ref)?.member.digest).sort();
   const context = row.context;
-  const { rev: _, evidence: __, ...clause } = row.clause;
+  const { rev: __, evidence: ___, support: ____, approval, ...clause } = row.clause;
+  const effect = normalizeEffect(rule.effect, !rule.structured);
+  const result = slot && effect && Object.hasOwn(effect, slot) ? { [slot]: effect[slot] } : undefined;
+  const localSupport = slot && support?.slots && Object.hasOwn(support.slots, slot)
+    ? { [slot]: support.slots[slot]! } : undefined;
+  const selected = slot && support ? { shared: support.shared, slots: localSupport } : support;
+  const approvalSlots = (slots?: string[]) => slot && slots ? slots.filter(key => key === slot) : slots;
   return {
-    rule, clause, uses: row.uses, effective: effective && { ...effective, evidence: proof(effective.evidence ?? []) },
-    evidence: proof(unique([...row.evidence, ...evidence])),
+    rule: { ...rule, ...(slot ? { effect: result } : {}), limitations: ruleLimitations(row.rule),
+      slotLimits: slot ? Object.hasOwn(slotLimits ?? {}, slot) ? slotLimits![slot] : undefined : slotLimits },
+    clause: { ...clause, ...(slot ? { effect: result } : {}),
+      approval: approval && { ...approval, slots: approvalSlots(approval.slots) } },
+    uses: row.uses, support: selected && mapSupport(selected, ref =>
+      local.evidence.get(ref)?.member.digest ?? 'unavailable/' + ref.slice(ref.indexOf('/') + 1)),
+    effective: effective && { ...effective, slots: approvalSlots(effective.slots), evidence: proof(effective.evidence ?? []) },
+    evidence: support ? undefined : proof(unique(slot ? evidence : [...row.evidence, ...evidence])),
     context: context && { ...context,
       premises: context.premises.map(({ id, text, evidence }) => ({ id, text, evidence: proof(evidence) })),
-      unknown: context.unknown.map(item => typeof item === 'string' ? item : { ...item, evidence: proof(item.evidence) }),
+      unknown: context.unknown.filter(item => !slot || typeof item === 'string' || !item.slots || item.slots.includes(slot))
+        .map(item => typeof item === 'string' ? item : { ...item, slots: approvalSlots(item.slots), evidence: proof(item.evidence) }),
     },
-    priorities: row.priorities.map(({ evidence, ...edge }) => ({
-      ...edge, evidence: evidence.map(ref => local.evidence.get(ref)?.member.digest).sort(),
-    })).sort((a, b) => a.id.localeCompare(b.id)),
+    priorities: row.priorities.filter(edge => !slot || !edge.slots || edge.slots.includes(slot))
+      .map(({ evidence, ...edge }) => ({ ...edge, slots: approvalSlots(edge.slots), evidence: proof(evidence) }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
   };
 }
 
@@ -98,18 +116,20 @@ export function assessment(local: Findings, scope: Scope[], values: Inputs | und
       }
       const verifiedRows = rows.map(row => ({ ...row.rule,
         use: [use.use],
-        limitations: unique([...row.rule.limitations ?? [], ...declaredUnknown(row),
-          ...row.rule.effective?.evidence?.some(ref => !local.evidence.has(ref)) ? ['批准依据未取得'] : []]),
+        limitations: unique([...row.rule.limitations ?? [], ...(!row.rule.slotLimits ? declaredUnknown(row) : [])]),
       }));
       const point = canonical([controls, event, stage]);
-      const coverage = controls && rows.every(row => row.searches.length) &&
-        !local.limits.has(canonical([point, use.use])) && !local.limits.has(canonical([point, undefined])) ?
-        'complete' : 'limited';
+      const withheldAtPoint = local.restricted && local.relationLimits.some(gap =>
+        gap.relation === 'controls' && gap.direction === 'in' && !!controls && gap.roots.includes(controls));
+      const completePoint = !withheldAtPoint &&
+        !local.limits.has(canonical([point, use.use])) && !local.limits.has(canonical([point, undefined]));
+      const coverage = controls && rows.every(row => row.searches.length) && completePoint ? 'complete' : 'limited';
       const matches = (points ?? []).filter(point => point.controls === controls && point.event === event &&
         point.stage === stage && (point.use === undefined || point.use === use.use));
       const context = contextInputs({ ...(event ? { event } : {}), ...(stage ? { stage } : {}),
         ...(time_basis ? { time_basis } : {}), ...(zone ? { zone } : {}), ...values }, matches, use.use);
-      const result = decide(verifiedRows, [...priorities.values()], { at, values: context.values, coverage });
+      const result = decide(verifiedRows, [...priorities.values()], { at, values: context.values, coverage, completePoint,
+        hasEvidence: ref => local.evidence.has(ref) });
       return { use: use.use, coverage, ...result, ambiguousInputs: context.ambiguousInputs };
     });
   });
@@ -121,6 +141,7 @@ export function consequences(local: Findings, scope: Scope[]) {
     const values = unique(visible.map(({ rule, context, priorities }) => canonical({
       controls: rule.controls, condition: condition(rule, false), effect: rule.effect,
       kind: rule.kind, modality: rule.modality, from: rule.from, until: rule.until,
+      limitations: ruleLimitations(rule), slotLimits: rule.slotLimits, support: rule.support,
       approval: rule.effective && { scope: rule.effective.scope, from: rule.effective.from, until: rule.effective.until,
         when: rule.effective.when, slots: rule.effective.slots, authority: rule.effective.authority },
       priorities: priorities.map(({ evidence: _, ...edge }) => canonical(edge)).sort(),

@@ -1,7 +1,9 @@
 import type { Clause, RecordPage } from '../records.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
 import { effectReferences, owners } from '../ownership.mjs';
-import { approvals, clauseUse, precedence, ruleInput, usesFor } from './clauses.mjs';
+import { normalizeEffect } from '../model/semantics.mjs';
+import { mapSupport, validSupport } from '../model/result-support.mjs';
+import { approvals, clauseUse, openQuestions, precedence, questionLimitations, questionSlots, ruleInput, usesFor } from './clauses.mjs';
 import { objectType } from '../model/vocabulary.mjs';
 
 function original(clause: Clause) {
@@ -38,10 +40,19 @@ export function recordBody(record: RecordPage, complete = false, claims = record
     if (clause.when) rows.push('', '条件 ' + JSON.stringify(clause.when));
     if (clause.effect) rows.push('', '结果 ' + JSON.stringify(clause.effect));
     if (clause.depends_on?.length) rows.push('', '依赖 ' + clause.depends_on.join('、'));
-    if (clause.evidence?.length) rows.push('', '依据 ' + clause.evidence.join('、'));
-    for (const limit of record.unknown ?? []) {
+    if (clause.support !== undefined &&
+        validSupport(clause.support, Object.keys(normalizeEffect(clause.effect, record.format !== 'kb.record/2') ?? {}), clause.evidence)) {
+      if (clause.support.shared) rows.push('', '共同依据 ' + clause.support.shared.map(group => group.join(' 且 ')).join(' 或 '));
+      for (const [slot, groups] of Object.entries(clause.support.slots ?? {})) {
+        rows.push('', slot + ' 的依据 ' + groups.map(group => group.join(' 且 ')).join(' 或 '));
+      }
+    } else if (clause.evidence?.length) rows.push('', '依据 ' + clause.evidence.join('、'));
+    const questions = openQuestions(record, clause);
+    for (const limit of questions) {
+      if (typeof limit !== 'string' && limit.slots === undefined && !limit.affects?.includes(clause.id)) continue;
+      const slots = questionSlots(record, limit);
       if (typeof limit === 'string') rows.push('', '待核 ' + limit);
-      else if (limit.affects?.includes(clause.id)) rows.push('', '待核 ' + limit.text +
+      else rows.push('', '待核 ' + (slots ? slots.join('、') + '：' : '') + limit.text +
         (limit.evidence?.length ? '（依据 ' + limit.evidence.join('、') + '）' : '（未单列依据）'));
     }
   }
@@ -108,6 +119,7 @@ export function views(records: RecordPage[], version: string | null, selected?: 
     const priorities = ordersByClause.get(semantics.id) ?? [];
     return {
       ...clause, ref: evidenceRef(semantics.id), kind: semantics.kind, scope: semantics.scope,
+      support: semantics.support && mapSupport(semantics.support, evidenceRef), slotLimits: semantics.slotLimits,
       label: clause.label ?? clause.id, text: original(clause),
       applies_to: unchanged && scope.declared !== undefined ? scope.declared : semantics.use,
       controls: semantics.controls, stateless: row.stateless, event: semantics.event, when: semantics.when,
@@ -117,8 +129,7 @@ export function views(records: RecordPage[], version: string | null, selected?: 
       conditions: row.conditions, premises: premises(row, clause), approval: clause.approval ?? row.approval,
       effective: approval?.evidence ? { ...approval, evidence: approval.evidence.map(evidenceRef) } : approval,
       priorities: priorities.length ? priorities.map(order => ({ ...order, evidence: order.evidence.map(evidenceRef) })) : undefined,
-      unknown: (row.unknown ?? []).flatMap(limit => typeof limit === 'string' ? [limit]
-        : limit.affects?.includes(clause.id) ? [limit.text] : []),
+      unknown: questionLimitations(openQuestions(row, clause)),
       evidence: semantics.evidence.map(evidenceRef),
     };
   }

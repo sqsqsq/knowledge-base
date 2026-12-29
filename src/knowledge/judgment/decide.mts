@@ -1,16 +1,56 @@
-import { active, all, condition, differentUnits, incompatible, normalizeEffect, period, unique, unresolvedPermission,
-  type Approval, type Inputs, type Modality, type Point, type Predicate, type Priority, type Window } from '../model/semantics.mjs';
+import { active, all, condition, differentUnits, incompatible, normalizeEffect, object, period, unique, unresolvedPermission,
+  type Approval, type Inputs, type Modality, type Point, type Predicate, type Priority, type Support, type Window } from '../model/semantics.mjs';
 import { evaluate, intersect } from './conditions.mjs';
+import { names, supportGroups, supportRefs, validSupport } from '../model/result-support.mjs';
 
 export type RuleInput = Point & Window & {
   id: string; kind: string; scope: string; effect?: unknown; modality?: Modality; effective?: Approval;
   evidence: string[]; limitations?: string[]; structured?: boolean;
+  support?: Support; slotLimits?: Record<string, string[]>;
 };
-export type Context = { at?: string; values?: Inputs; coverage?: 'complete' | 'limited' };
+export type Context = { at?: string; values?: Inputs; coverage?: 'complete' | 'limited';
+  hasEvidence?: (ref: string) => boolean; completePoint?: boolean };
 type Finding = {
   rule: RuleInput; state: 'hit' | 'excluded' | 'unknown'; missing: string[]; different: string[];
   slots: Record<string, unknown>; authorized: string[];
+  pendingSlots?: Record<string, string[]>;
 };
+
+// Older readers recognize a whole-rule limit, even if they ignore the new fields.
+export const needsResultSupport = '当前读端须核对分项依据及限制';
+export const ruleLimitations = (rule: RuleInput) => (rule.limitations ?? []).filter(text =>
+  text !== needsResultSupport || rule.support === undefined && rule.slotLimits === undefined);
+
+function resultSupport(rule: RuleInput, slots: Record<string, unknown>, hasEvidence?: Context['hasEvidence']) {
+  const available = (ref: string) => rule.evidence.includes(ref) && (!hasEvidence || hasEvidence(ref));
+  const bySlot = new Map<string, string[]>();
+  const common: string[] = [];
+  const pending: [string, string[]][] = [];
+  const support = rule.support;
+  const scoped = rule.slotLimits;
+  if (support !== undefined) {
+    const declared = new Set(validSupport(support, Object.keys(slots)) ? supportRefs(support) : []);
+    if (!declared.size || rule.evidence.some(ref => !declared.has(ref))) {
+      common.push('分项依据结构无法核实');
+      return { common, pending, bySlot };
+    }
+  }
+  if (scoped !== undefined && (!object(scoped) || !Object.keys(scoped).length ||
+      Object.entries(scoped).some(([slot, limits]) => !Object.hasOwn(slots, slot) || !names(limits)))) {
+    common.push('分项限制范围无法核实');
+    return { common, pending, bySlot };
+  }
+  const shared = support?.shared?.find(group => group.every(available));
+  if (support?.shared && !shared) common.push('共同依据未取得');
+  for (const slot of Object.keys(slots)) {
+    const restrictions = scoped && Object.hasOwn(scoped, slot) ? [...scoped[slot]!] : [];
+    const own = support && supportGroups(support, slot).local.find(group => group.every(available));
+    if (support && !own) restrictions.push('本结果依据未取得');
+    if (restrictions.length) pending.push([slot, unique(restrictions)]);
+    if (support) bySlot.set(slot, unique([...shared ?? [], ...own ?? []]));
+  }
+  return { common, pending, bySlot };
+}
 type Pair = { ids: [string, string]; slots: string[]; why?: 'conditions' | 'comparability' | 'legacy_text' };
 type Witness = Pair & Window & { values: ReturnType<typeof intersect>['examples'][number] };
 type Outcome = { id: string; slot: string; value: unknown; modality: Modality; evidence: string[] };
@@ -50,16 +90,18 @@ export function differentEffects(a: RuleInput, b: RuleInput) {
   return incompatible(left, right, a.modality, b.modality).filter(slot => !ambiguousLegacyOutcome(a, b, slot));
 }
 
-export function applicability(rule: RuleInput, context: Context, withUse = true): Finding {
+export function evaluateRule(rule: RuleInput, context: Context, withUse = true) {
   const values = context.values ?? {};
   const { state, missing, different } = evaluate(condition(rule, withUse), values);
-  const gaps = [...missing, ...rule.limitations ?? []];
+  const gaps = [...missing, ...ruleLimitations(rule)];
   const exclusions = [...different];
   const time = active(rule, context.at);
   if (time === false) exclusions.push('生效时间');
   if (time === null) gaps.push('生效时间');
   if (rule.kind === 'proposal') gaps.push('未核准的材料');
   const slots = normalizeEffect(rule.effect, !rule.structured) ?? {};
+  const support = resultSupport(rule, slots, context.hasEvidence);
+  gaps.push(...support.common);
   if (rule.structured && !Object.keys(slots).length) gaps.push('结果项未能核实');
   let authorized = Object.keys(slots);
   if (rule.kind === 'requirement') {
@@ -68,6 +110,7 @@ export function applicability(rule: RuleInput, context: Context, withUse = true)
       gaps.push('批准依据');
       authorized = [];
     } else {
+      if (context.hasEvidence && approval.evidence?.some(ref => !context.hasEvidence!(ref))) gaps.push('批准依据未取得');
       const term = active(approval, context.at);
       if (term === false) exclusions.push('批准期限');
       if (term === null) gaps.push('批准期限');
@@ -78,8 +121,18 @@ export function applicability(rule: RuleInput, context: Context, withUse = true)
       if (!authorized.length) gaps.push('结果项缺少批准');
     }
   }
-  return { rule, state: state === 'no' || exclusions.length ? 'excluded' : gaps.length ? 'unknown' : 'hit',
-    missing: unique(gaps), different: unique(exclusions), slots, authorized };
+  const finding: Finding = { rule, state: state === 'no' || exclusions.length ? 'excluded' : gaps.length ? 'unknown' : 'hit',
+    missing: unique(gaps), different: unique(exclusions), slots, authorized,
+    ...(support.pending.length ? { pendingSlots: Object.fromEntries(support.pending) } : {}) };
+  return { finding, evidence: support.bySlot };
+}
+
+export function applicability(rule: RuleInput, context: Context, withUse = true) {
+  return evaluateRule(rule, context, withUse).finding;
+}
+
+function available(row: Finding, slot: string) {
+  return row.state === 'hit' && !Object.hasOwn(row.pendingSlots ?? {}, slot);
 }
 
 function connectedCycle(ids: Set<string>, orders: [string, string][]) {
@@ -100,7 +153,8 @@ function connectedCycle(ids: Set<string>, orders: [string, string][]) {
 
 function coversUnknown(option: Finding, winners: Finding[], slot: string, priorities: Priority[],
     context: Context, withUse: boolean) {
-  if (context.coverage === 'limited' || option.rule.limitations?.length) return false;
+  if (context.coverage === 'limited' || ruleLimitations(option.rule).length || !option.missing.length ||
+      Object.hasOwn(option.pendingSlots ?? {}, slot)) return false;
   const predicate = condition(option.rule, withUse);
   const known = context.values ?? {};
   const unknown = evaluate(predicate, known).missing;
@@ -120,10 +174,10 @@ function coversUnknown(option: Finding, winners: Finding[], slot: string, priori
 }
 
 export function decide(rows: RuleInput[], priorities: Priority[], context: Context, withUse = true) {
-  const findings = rows.map(rule => applicability(rule, context, withUse));
-  const hits = findings.filter(row => row.state === 'hit');
-  const requirements = hits.filter(row => row.rule.kind === 'requirement');
-  const possible = findings.filter(row => row.state === 'unknown' && row.rule.kind === 'requirement' &&
+  const checked = rows.map(rule => evaluateRule(rule, context, withUse));
+  const findings = checked.map(row => row.finding);
+  const evidence = new Map(checked.map(({ finding, evidence }) => [finding, evidence]));
+  const requirements = findings.filter(row => row.rule.kind === 'requirement' && row.state !== 'excluded' &&
     row.rule.effective?.authority && row.authorized.length);
   const byRule = new Map(requirements.map(row => [row.rule.id, row]));
   const orders = new Map<string, [string, string][]>();
@@ -142,7 +196,8 @@ export function decide(rows: RuleInput[], priorities: Priority[], context: Conte
     const match = evaluate(pointCondition(edge), valuesFor);
     const time = active(edge, context.at);
     if (match.state === 'no' || time === false) continue;
-    const slots = over.authorized.filter(slot => below.authorized.includes(slot) && (!edge.slots || edge.slots.includes(slot)));
+    const slots = over.authorized.filter(slot => below.authorized.includes(slot) &&
+      available(over, slot) && available(below, slot) && (!edge.slots || edge.slots.includes(slot)));
     if (!slots.length) continue;
     if (!edge.verified || time !== true || match.state !== 'yes') {
       if (context.coverage === 'limited' || edge.verified || edge.missingEvidence) undecided.push({ ids: [edge.over, under], slots });
@@ -152,7 +207,7 @@ export function decide(rows: RuleInput[], priorities: Priority[], context: Conte
   }
   const usable = new Map<string, Finding[]>();
   for (const slot of unique(requirements.flatMap(row => row.authorized))) {
-    const rows = requirements.filter(row => row.authorized.includes(slot));
+    const rows = requirements.filter(row => row.authorized.includes(slot) && available(row, slot));
     const edges = orders.get(slot) ?? [];
     const cycle = connectedCycle(new Set(rows.map(row => row.rule.id)), edges);
     if (cycle.size) cycles.push({ ids: unique([...cycle]), slot });
@@ -161,7 +216,7 @@ export function decide(rows: RuleInput[], priorities: Priority[], context: Conte
     usable.set(slot, rows.filter(row => !cycle.has(row.rule.id) && !hidden.has(row.rule.id)));
   }
   for (const [slot, rows] of usable) {
-    const candidates = possible.filter(option => option.authorized.includes(slot));
+    const candidates = requirements.filter(option => option.authorized.includes(slot) && !available(option, slot));
     const remaining = candidates.filter(option => {
       if (!coversUnknown(option, rows, slot, priorities, context, withUse)) return true;
       covered.push({ id: option.rule.id, slot });
@@ -195,11 +250,12 @@ export function decide(rows: RuleInput[], priorities: Priority[], context: Conte
         }
       }
       values.push({ id: left.rule.id, slot, value: left.slots[slot],
-        modality: left.rule.modality ?? 'must', evidence: left.rule.evidence });
+        modality: left.rule.modality ?? 'must', evidence: evidence.get(left)!.get(slot) ?? left.rule.evidence });
     }
   }
   const blocked = [...disputes, ...undecided];
-  const decided = values.filter(row => !blocked.some(pair => pair.ids.includes(row.id) && pair.slots.includes(row.slot)));
+  const decided = context.completePoint === false ? [] :
+    values.filter(row => !blocked.some(pair => pair.ids.includes(row.id) && pair.slots.includes(row.slot)));
   return { findings, values: decided, disputes, undecided, cycles, covered, limited: false };
 }
 
@@ -208,56 +264,64 @@ export function collisions(rows: RuleInput[], priorities: Priority[], context: C
   const unresolved: string[][] = [];
   const covered: Witness[] = [];
   if (rows.length > 512) return { witnesses, unresolved, covered, limited: true };
-  for (const [index, a] of rows.entries()) for (const b of rows.slice(index + 1)) {
-    const left = normalizeEffect(a.effect, !a.structured);
-    const right = normalizeEffect(b.effect, !b.structured);
-    const incomparable = left && right ? Object.keys(left).filter(slot => Object.hasOwn(right, slot) &&
-      (ambiguousLegacyOutcome(a, b, slot) || differentUnits(left[slot], right[slot]) ||
-        unresolvedPermission(left[slot], right[slot], a.modality, b.modality))) : [];
-    const slots = [...differentEffects(a, b) ?? [], ...incomparable].filter(slot =>
-      (!a.effective?.slots || a.effective.slots.includes(slot)) && (!b.effective?.slots || b.effective.slots.includes(slot)));
-    const whenA = condition(a);
-    const whenB = condition(b);
-    const time = period(a.effective ?? a, b.effective ?? b);
-    if (!sameScope(a, b) || separate(a, b) || !time || !slots.length) continue;
-    if (!whenA || !whenB || a.limitations?.length || b.limitations?.length ||
-        a.effective?.until === null || b.effective?.until === null) {
-      unresolved.push([a.id, b.id]);
-      continue;
-    }
-    const overlap = all(whenA, whenB, a.effective?.when, b.effective?.when,
-      useCondition(a.effective?.uses), useCondition(b.effective?.uses));
-    const known = context.values ?? {};
-    const matches = intersect(overlap, known);
-    if (matches.state === 'no') continue;
-    const ids: [string, string] = [a.id, b.id];
-    const possible = priorities.filter(edge => edge.verified && edgeScope(edge, a, b) &&
-      (edge.over === a.id && orderContains(edge, b.id) || edge.over === b.id && orderContains(edge, a.id)));
-    const concrete = active(time, context.at) === true && evaluate(overlap, known).state === 'yes';
-    for (const slot of slots) {
-      const edges = possible.filter(edge => !edge.slots || edge.slots.includes(slot));
-      if (priorities.some(edge => edge.missingEvidence && edgeScope(edge, a, b) &&
-          (!edge.slots || edge.slots.includes(slot)) &&
-          (edge.over === a.id && orderContains(edge, b.id) || edge.over === b.id && orderContains(edge, a.id)) &&
-          (!concrete || active(edge, context.at) !== false && evaluate(pointCondition(edge), known).state !== 'no'))) {
-        unresolved.push(ids);
+  const evaluated = rows.map(rule => {
+    const effect = normalizeEffect(rule.effect, !rule.structured);
+    return { rule, effect, basis: resultSupport(rule, effect ?? {}, context.hasEvidence) };
+  });
+  for (const [index, { rule: a, effect: left, basis: basisA }] of evaluated.entries()) {
+    for (const { rule: b, effect: right, basis: basisB } of evaluated.slice(index + 1)) {
+      const incomparable = left && right ? Object.keys(left).filter(slot => Object.hasOwn(right, slot) &&
+        (ambiguousLegacyOutcome(a, b, slot) || differentUnits(left[slot], right[slot]) ||
+          unresolvedPermission(left[slot], right[slot], a.modality, b.modality))) : [];
+      const slots = [...differentEffects(a, b) ?? [], ...incomparable].filter(slot =>
+        (!a.effective?.slots || a.effective.slots.includes(slot)) && (!b.effective?.slots || b.effective.slots.includes(slot)));
+      const whenA = condition(a);
+      const whenB = condition(b);
+      const time = period(a.effective ?? a, b.effective ?? b);
+      if (!sameScope(a, b) || separate(a, b) || !time || !slots.length) continue;
+      if (!whenA || !whenB || ruleLimitations(a).length || ruleLimitations(b).length || basisA.common.length || basisB.common.length ||
+          a.effective?.until === null || b.effective?.until === null) {
+        unresolved.push([a.id, b.id]);
         continue;
       }
-      const over = unique(edges.map(edge => edge.over));
-      const atPoint = concrete && edges.some(edge => active(edge, context.at) === true && evaluate(pointCondition(edge), known).state === 'yes');
-      if (concrete && !atPoint && !incomparable.includes(slot)) {
-        const values = { ...matches.examples[0], ...Object.fromEntries(Object.entries(known).map(([key, value]) => [key, [value]])) };
-        witnesses.push({ ids, slots: [slot], ...time, values });
-        continue;
+      const overlap = all(whenA, whenB, a.effective?.when, b.effective?.when,
+        useCondition(a.effective?.uses), useCondition(b.effective?.uses));
+      const known = context.values ?? {};
+      const matches = intersect(overlap, known);
+      if (matches.state === 'no') continue;
+      const ids: [string, string] = [a.id, b.id];
+      const possible = priorities.filter(edge => edge.verified && edgeScope(edge, a, b) &&
+        (edge.over === a.id && orderContains(edge, b.id) || edge.over === b.id && orderContains(edge, a.id)));
+      const concrete = active(time, context.at) === true && evaluate(overlap, known).state === 'yes';
+      for (const slot of slots) {
+        if ([...basisA.pending, ...basisB.pending].some(([name]) => name === slot)) {
+          unresolved.push(ids);
+          continue;
+        }
+        const edges = possible.filter(edge => !edge.slots || edge.slots.includes(slot));
+        if (priorities.some(edge => edge.missingEvidence && edgeScope(edge, a, b) &&
+            (!edge.slots || edge.slots.includes(slot)) &&
+            (edge.over === a.id && orderContains(edge, b.id) || edge.over === b.id && orderContains(edge, a.id)) &&
+            (!concrete || active(edge, context.at) !== false && evaluate(pointCondition(edge), known).state !== 'no'))) {
+          unresolved.push(ids);
+          continue;
+        }
+        const over = unique(edges.map(edge => edge.over));
+        const atPoint = concrete && edges.some(edge => active(edge, context.at) === true && evaluate(pointCondition(edge), known).state === 'yes');
+        if (concrete && !atPoint && !incomparable.includes(slot)) {
+          const values = { ...matches.examples[0], ...Object.fromEntries(Object.entries(known).map(([key, value]) => [key, [value]])) };
+          witnesses.push({ ids, slots: [slot], ...time, values });
+          continue;
+        }
+        const universal = edges.filter(edge => (!edge.from || !!time.from && edge.from <= time.from) &&
+          (!edge.until || !!time.until && edge.until >= time.until));
+        const rest = intersect(all(overlap, ...universal.map(edge => ({ not: pointCondition(edge) }))), known);
+        if (matches.state === 'yes' && rest.state === 'no' && over.length === 1) {
+          covered.push({ ids, slots: [slot], ...time, values: matches.examples[0]! });
+        } else if (rest.state === 'yes' && !edges.length && !incomparable.includes(slot)) {
+          witnesses.push({ ids, slots: [slot], ...time, values: rest.examples[0]! });
+        } else unresolved.push(ids);
       }
-      const universal = edges.filter(edge => (!edge.from || !!time.from && edge.from <= time.from) &&
-        (!edge.until || !!time.until && edge.until >= time.until));
-      const rest = intersect(all(overlap, ...universal.map(edge => ({ not: pointCondition(edge) }))), known);
-      if (matches.state === 'yes' && rest.state === 'no' && over.length === 1) {
-        covered.push({ ids, slots: [slot], ...time, values: matches.examples[0]! });
-      } else if (rest.state === 'yes' && !edges.length && !incomparable.includes(slot)) {
-        witnesses.push({ ids, slots: [slot], ...time, values: rest.examples[0]! });
-      } else unresolved.push(ids);
     }
   }
   return { witnesses, unresolved, covered, limited: false };

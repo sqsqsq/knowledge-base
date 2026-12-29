@@ -1,10 +1,10 @@
-import type { Approval, Effect, Limit, Modality, Predicate, Scalar, Window } from './model/semantics.mjs';
+import type { Approval, Effect, Limit, Modality, Predicate, Scalar, Support, Window } from './model/semantics.mjs';
 export type Condition = { named: Scalar[]; rest?: string; of?: string; unseen?: string[] };
 
 export type Identity = { namespace: string; key: string; period: string };
 export type Clause = {
   id: string; label: string; kind: string; text: string; scope: string;
-  evidence: string[]; event?: string; state?: string[]; when?: Predicate | string;
+  evidence: string[]; support?: Support; event?: string; state?: string[]; when?: Predicate | string;
   effect?: Effect | string | Record<string, unknown>; premises?: string[]; depends_on?: string[]; order?: string;
   from?: string; until?: string | null;
   status?: string; applies_to?: string | string[]; useUnresolved?: boolean; within?: Predicate; stage?: string; time_basis?: string;

@@ -1,6 +1,8 @@
 import type { CoveredMeaning, KnowledgeRevision, SourceAssertion } from '../../ports/source-coverage.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
 import { claimKey, ruleInput, usesFor } from '../projection/clauses.mjs';
+import { availableBases } from '../model/result-support.mjs';
+import { ruleLimitations } from '../judgment/decide.mjs';
 import { normalizeEffect, object, unique } from '../model/semantics.mjs';
 import { objectType } from '../model/vocabulary.mjs';
 import type { Page, RecordPage } from '../records.mjs';
@@ -110,7 +112,7 @@ export function inspectCoverage(pages: Page[], revision?: KnowledgeRevision) {
       if (rule.event !== meaning.event) return [];
       const misses = pointDifferences(meaning, rule, clause.premises, clause.order);
       return [{ reference: ref(page, claimKey(page.record, clause), { clause, rule }),
-        misses, effect: normalizeEffect(clause.effect), refs: clause.evidence }];
+        misses, effect: normalizeEffect(clause.effect), refs: clause.evidence, rule }];
     });
     const exactPoint = nearby.filter(row => !row.misses.length);
     const supportedPoint = exactPoint.filter(row => cites(row.refs));
@@ -123,13 +125,31 @@ export function inspectCoverage(pages: Page[], revision?: KnowledgeRevision) {
     }
     // Several clauses can carry different slots of the same effect at the same point.
     const members = supportedPoint.map(row => row.reference);
+    const scoped = supportedPoint.some(row => row.rule.support || row.rule.slotLimits);
+    const cited = new Set<string>();
+    const available = (id: string) => {
+      const proof = byId.get(id);
+      return proof?.type === 'Evidence' && isCurrent(proof.status);
+    };
     const differences = Object.entries(expected).flatMap(([slot, value]) => {
       const observed = exactPoint.flatMap(row => row.effect && Object.hasOwn(row.effect, slot) ? [row.effect[slot]] : []);
-      return !supportedPoint.some(row => row.effect && Object.hasOwn(row.effect, slot)) ||
-        observed.some(other => canonical(value) !== canonical(other)) ? ['effect.' + slot] : [];
+      const present = supportedPoint.filter(row => row.effect && Object.hasOwn(row.effect, slot));
+      if (!present.length || observed.some(other => canonical(value) !== canonical(other))) return ['effect.' + slot];
+      if (!scoped) return [];
+      let traced = false;
+      for (const { rule } of present) {
+        if (Object.hasOwn(rule.slotLimits ?? {}, slot)) continue;
+        const groups = rule.support ? availableBases(rule.support, slot, available) : [rule.evidence];
+        for (const group of groups) if (cites(group) && (rule.support || group.every(available))) {
+          traced = true;
+          for (const id of group) cited.add(id);
+        }
+      }
+      return traced ? [] : ['basis.' + slot];
     });
-    if (differences.length) return { state: 'mismatch', members, differences };
-    if (!covers(supportedPoint.flatMap(row => row.refs)) || !objects.has(meaning.controls) || !objects.has(meaning.use)) {
+    if (differences.length) return { state: differences.some(key => key.startsWith('effect.')) ? 'mismatch' : 'unsupported', members, differences };
+    const used = scoped ? [...cited] : supportedPoint.flatMap(row => row.refs);
+    if (!covers(used) || !objects.has(meaning.controls) || !objects.has(meaning.use)) {
       return { state: 'unsupported', members, differences: ['witness_or_endpoint'] };
     }
     return { state: 'traced', members, differences: [] };
@@ -150,7 +170,7 @@ function pointDifferences(expected: Extract<CoveredMeaning, { kind: 'rule' }>,
   if (canonical(predicate(actual.within)) !== canonical(predicate(expected.within))) differences.push('within');
   if (canonical(unique(premises)) !== canonical(unique(expected.premises ?? []))) differences.push('premises');
   if (order !== expected.order) differences.push('order');
-  if (actual.limitations?.length || !['implementation', 'observation', 'requirement'].includes(actual.kind)) {
+  if (ruleLimitations(actual).length || !['implementation', 'observation', 'requirement'].includes(actual.kind)) {
     differences.push('qualification');
   }
   return differences;

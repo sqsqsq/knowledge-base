@@ -29,16 +29,21 @@ function directory(records: readonly FormalMember[], hidden?: ReadonlySet<string
     const filter = <T extends { id: string },>(items: T[] | undefined, member: (item: T) => string) =>
       items?.filter(item => !hidden?.has(member(item)));
     const local = (item: { id: string }) => localId(record.id, item.id);
-    const row = hidden?.size ? { ...original, record: {
-      ...record,
-      claims: filter(record.claims, item => clauseId(record, item)),
-      fields: filter(record.fields, item => fieldId(record, item)),
-      premises: filter(record.premises, local),
-      links: filter(record.links, local),
-      states: filter(record.states, local),
-      scenarios: filter(record.scenarios, item => item.id),
-      key: hidden.has(record.id + '.key') ? undefined : record.key,
-    } } : original;
+    const row = hidden?.size ? {
+      ...original,
+      withheldRequirement: original.withheldRequirement || record.claims?.some(clause =>
+        (clause.kind ?? record.kind) === 'requirement' && hidden.has(clauseId(record, clause))),
+      record: {
+        ...record,
+        claims: filter(record.claims, item => clauseId(record, item)),
+        fields: filter(record.fields, item => fieldId(record, item)),
+        premises: filter(record.premises, local),
+        links: filter(record.links, local),
+        states: filter(record.states, local),
+        scenarios: filter(record.scenarios, item => item.id),
+        key: hidden.has(record.id + '.key') ? undefined : record.key,
+      },
+    } : original;
     selected.push(row);
     if (pages.has(row.record.id)) throw new Error('Duplicate member in the selected publication');
     pages.set(row.record.id, row);
