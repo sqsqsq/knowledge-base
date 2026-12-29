@@ -76,7 +76,9 @@ const server = createServer(async (req, res) => {
     appendFileSync(join(root, 'requests.ndjson'), JSON.stringify({ method: req.method, url: req.url,
       requestId: req.headers['x-kb-request-id'], authenticated: !!req.headers.authorization, socket, data: data?.select ? data : data?.view }) + '\n');
     const fault = read(join(root, 'fault.json'), {});
-    const active = (!fault.path || fault.path === req.url) && (!fault.snapshot || fault.snapshot === (data?.snapshot ?? data?.view?.snapshot)) &&
+    const snapshot = data?.snapshot ?? data?.view?.snapshot;
+    const active = (!fault.path || fault.path === req.url) && (!fault.snapshot || fault.snapshot === snapshot) &&
+      (!fault.formalOnly || snapshot && !snapshot.startsWith('candidate-')) &&
       (!fault.kind || fault.kind === data?.select?.kind) ? fault : {};
     if (active.delay) await setTimeout(active.delay);
     if (active.raw !== undefined) {
@@ -104,6 +106,8 @@ const server = createServer(async (req, res) => {
       if (active.ownerSuffix) events = events.map(event => event.kind === 'edge' && event.value.finishOwner
         ? { ...event, value: { ...event.value, owner: event.value.owner + '@1' } } : event);
       if (active.dropEdge) events = events.filter(event => event.kind !== 'edge' || !event.value.edge.ref.endsWith(active.dropEdge));
+      if (active.edgeScope) events = events.map(event => event.kind === 'edge' ?
+        { ...event, value: { ...event.value, edge: { ...event.value.edge, scope: active.edgeScope } } } : event);
       if (active.conflictingOwner && data.select.kind === 'edge' && data.select.roots.length > 1 && data.select.roots.includes(active.conflictingOwner)) {
         events = events.map(event => event.kind === 'edge' ? { ...event, value: { ...event.value, owner: event.value.owner + '@1' } } : event);
       }

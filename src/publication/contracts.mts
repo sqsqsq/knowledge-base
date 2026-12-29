@@ -122,6 +122,8 @@ export type Target = {
     view: Manifest; candidate: string; baseline: string | null; group: string; withdrawn: string[];
     coverageGaps?: readonly PublicationCoverageGap[];
   }) => void;
+  // This installed target needs the verified candidate to remain readable until its formal snapshot is checked.
+  retainVerifiedCandidate?: true;
   allowRetry?: (batch: string) => boolean;
   // Observes the original action. Only an explicit failed result authorizes nothing on its own.
   receipt?: (batch: string) => Receipt | undefined;

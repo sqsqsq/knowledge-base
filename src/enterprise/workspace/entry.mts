@@ -1,10 +1,9 @@
 import { runWorkspaceCli } from '../../cli/workspace-entry.mjs';
-import type { Ports } from '../../ports/workspace.mjs';
 import { localReadingInstallation, readingRootVariable } from '../access/installation.mjs';
-import { bindEnterpriseWorkspace, enterpriseWorkspacePorts } from './assembly.mjs';
+import { bindEnterpriseWorkspace, enterpriseWorkspacePorts, type EnterpriseWorkspacePorts } from './assembly.mjs';
 import { bindGitReview } from './git-review-command.mjs';
 
-type ConfigureWorkspace = (root: string, args: readonly string[]) => Partial<Ports> | undefined;
+type ConfigureWorkspace = (root: string, args: readonly string[]) => EnterpriseWorkspacePorts | undefined;
 
 export function runEnterpriseWorkspace(configure?: ConfigureWorkspace) {
   runWorkspaceCli((root, args) => {
@@ -23,7 +22,8 @@ export function runEnterpriseWorkspace(configure?: ConfigureWorkspace) {
       run: (input?: string) => ({
         ...request.run(input),
         enterprise: { reading: { status: installed.status, source: readingRootVariable,
-          ...('mode' in installed ? { mode: installed.mode } : {}) }, publication: 'unavailable' },
+          ...('mode' in installed ? { mode: installed.mode } : {}) },
+        publication: site?.graphPublication ? { status: 'configured', mode: 'isolated-trial' } : 'unavailable' },
       }),
     };
   });

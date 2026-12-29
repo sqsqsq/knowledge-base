@@ -148,7 +148,8 @@ function readbackWithdrawals(state: State, snapshot: string | undefined, inherit
   return [...new Set([...state.withdrawn, ...restricted, ...inherited.map(row => row.object)])];
 }
 
-function verifyGroup(target: Target, state: State, candidate: Candidate, item: Item, selected?: string, activation?: string) {
+function verifyGroup(target: Target, state: State, candidate: Candidate, item: Item, selected?: string, activation?: string,
+    readExisting = false) {
   if (paused(state,candidate,item)) return { checked: false, checks: [], reason: '当前回退状态已变化' };
   const objects = item.group.pages.filter(page => !selected || page.object === selected);
   const pagesInView = merge(state.active, item.group);
@@ -168,15 +169,16 @@ function verifyGroup(target: Target, state: State, candidate: Candidate, item: I
   const baseline = state.active?.snapshot ?? null;
   const projectionSnapshot = target.prepareReadback && !selected
     ? item.promoted ?? activation ?? 'candidate-' + digest(canonical([candidate.id,baseline,item.group.id])) : undefined;
-  const query = { target: target.id, audience: target.audience, candidate: candidate.id, baseline,
+  const readbackBaseline = item.promoted ? item.observation?.baseline ?? null : baseline;
+  const query = { target: target.id, audience: target.audience, candidate: candidate.id, baseline: readbackBaseline,
     group: item.group.id, revision: candidate.plan.revision, members: objects.map(pageIdentity),
     removed: selected ? [] : item.group.removed, projectionSnapshot };
   const readable = !target.authorizeRead || target.authorizeRead({ action: 'read', target: target.id,
-    audience: target.audience, manifest: candidate.id, objects: item.group.objects });
+    audience: target.audience, manifest: item.promoted ?? candidate.id, objects: item.group.objects });
   if (superseded(state,candidate,item)) return { checked: false, checks: [], reason: '已有更新意图' };
   const inherited = projectionSnapshot && !item.promoted ? carriedBlocks(state,item.group,projectionSnapshot) : [];
   const withdrawn = readbackWithdrawals(state, projectionSnapshot, inherited);
-  if (readable && projectionSnapshot && !item.promoted) {
+  if (readable && projectionSnapshot && !item.promoted && !readExisting) {
     try {
       if (!target.readback) throw new Error('Missing exact publication reader');
       const draft = { ...view, snapshot: projectionSnapshot, limited: candidate.plan.limited };
@@ -198,8 +200,7 @@ function verifyGroup(target: Target, state: State, candidate: Candidate, item: I
       }
     } catch { return { checked: false, checks: [], reason: '候选精确视图尚未核实' }; }
   }
-  const previousSnapshot = item.promoted ? item.observation?.baseline ?? null : baseline;
-  const observation = readable ? checkChannels(target, query, withdrawn, previousSnapshot, item.observation) : undefined;
+  const observation = readable ? checkChannels(target, query, withdrawn, readbackBaseline, item.observation) : undefined;
   const checks = objects.map(page => ({ object: page.object,
     status: !readable ? 'denied' : target.readback ? (observation?.exact === 'visible' ? 'visible' : 'unverified')
       : readBack(target, view, page) }));
@@ -505,9 +506,21 @@ export function activate(port: Publication, alias: string, id: string, groupId: 
   }
   requireAuthority(target, 'activate', { manifest: id, revision: candidate.plan.revision,
     objects: item.group.objects, key: candidate.plan.key });
-  const snapshot = randomUUID();
+  let snapshot: string;
+  if (target.retainVerifiedCandidate) {
+    if (!item.observation?.projectionDigest || item.observation.baseline !== (state.active?.snapshot ?? null) ||
+        !verifyGroup(target, state, candidate, item, undefined, undefined, true).checked) {
+      throw new Problem('stale_input', '候选投影或已核活动基线已变化');
+    }
+    // Retry the same formal UUID after a failed readback. Never overwrite it with different contents.
+    const hex = digest(canonical(['kb.graph-activation/1', candidate.id, groupId, state.active?.snapshot, candidate.plan.scope]));
+    snapshot = hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-8' + hex.slice(13, 16) +
+      '-8' + hex.slice(17, 20) + '-' + hex.slice(20, 32);
+  } else snapshot = randomUUID();
   const checked = verifyGroup(target,state,candidate,item,undefined,snapshot);
   if (!checked.checked) throw new Problem('stale_input', '实际读回已变化');
+  if (target.retainVerifiedCandidate) requireAuthority(target, 'activate', { manifest: id, revision: candidate.plan.revision,
+    objects: item.group.objects, key: candidate.plan.key });
   return port.ledger.update(storage, latest => {
     if (latest.version !== state.version) throw new Problem('stale_input', '切换前已有其他变更');
     const pages = merge(latest.active, item.group);
