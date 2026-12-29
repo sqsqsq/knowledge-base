@@ -2,7 +2,9 @@
 
 你在通用 KB 的研发仓。目标是让企业用已有 Agent 从多个来源建立有据、可修订的知识，帮助人查询和学习，让专业套件能独立读到适用条件并交接未决事项。任何一次实现都应能由只持有本仓的人接续。
 
-**当前版本为 0.14.4，在 [v3.13 改稿后的核对与合稿对照](docs/v313/README.md)上修复[专业准备把字面相近的命中当成必带](docs/v313/README.md#0.14.1-消费端修复)和[生产侧漏掉未查的实现与对应行](docs/v313/README.md#0.14.2-生产侧取材修复)，[认出带名字的取值](docs/v313/README.md#0.14.3-带名字的取值)，并[堵住停写后的迟到写入和变成问号的输入](docs/v313/README.md#0.14.4-停写与输入修复)。** 从[实际行为](docs/v313/README.md#实际行为)、[改动位置](docs/v313/README.md#改动位置)和[验收与实收](docs/v313/acceptance.md)接手。前版 0.13.0 加入 [v3.12 企业领域模型与知识演进](docs/v312/README.md)，见其[实际行为](docs/v312/runtime.md)和[实收记录](docs/v312/acceptance.md#0.13.0-实收)。0.12.0 包含 [v3.10 人可读知识仓](docs/v310/README.md)与 [v3.11 持续重建和写作复核](docs/v311/README.md)，见其[实际行为](docs/v311/runtime.md)和[实收记录](docs/v311/acceptance.md#0.12.0-实收)。
+**[v3.14 联合实施](docs/v314/README.md)** 从[四个 P0 反例](docs/v314/acceptance.md#p0-最小反例)开始。先保证旧知识在各入口结论一致并走企业本地闭环，再按[读写兼容](docs/contracts/interfaces.md#v3.14-记录与读取兼容)开放分项写入。企业按[同仓计划](docs/enterprise/plan.md)做四包、跨网接收及分模式验证。
+
+**运行基线为 0.14.4，在 [v3.13 改稿后的核对与合稿对照](docs/v313/README.md)上修复[专业准备把字面相近的命中当成必带](docs/v313/README.md#0.14.1-消费端修复)和[生产侧漏掉未查的实现与对应行](docs/v313/README.md#0.14.2-生产侧取材修复)，[认出带名字的取值](docs/v313/README.md#0.14.3-带名字的取值)，并[堵住停写后的迟到写入和变成问号的输入](docs/v313/README.md#0.14.4-停写与输入修复)。** 从[实际行为](docs/v313/README.md#实际行为)、[改动位置](docs/v313/README.md#改动位置)和[验收与实收](docs/v313/acceptance.md)接手。前版 0.13.0 加入 [v3.12 企业领域模型与知识演进](docs/v312/README.md)，见其[实际行为](docs/v312/runtime.md)和[实收记录](docs/v312/acceptance.md#0.13.0-实收)。0.12.0 包含 [v3.10 人可读知识仓](docs/v310/README.md)与 [v3.11 持续重建和写作复核](docs/v311/README.md)，见其[实际行为](docs/v311/runtime.md)和[实收记录](docs/v311/acceptance.md#0.12.0-实收)。
 
 更早的基线为设计 v3.9 的 0.10.1 生产者引导补丁，原始批次实收已封存。见[补丁范围](docs/v39/README.md#0.10.1-生产者引导补丁)、[补丁验收](docs/v39/acceptance.md#0.10.1-生产者引导补丁验收)和[独立实收](docs/v39/acceptance.md#0.10.1-原始批次实收)。
 
@@ -10,7 +12,7 @@
 
 ## 新会话怎样开始
 
-[当前版接续位置](docs/v313/README.md#改动位置) · [前版接续位置](docs/v312/README.md#改动位置) · [架构](docs/architecture.md) · [0.3.0 公开纵向复验](docs/v32/walkthrough.md)
+[v3.14 实施依赖与代码落点](docs/v314/plan.md) · [0.14.4 接续位置](docs/v313/README.md#改动位置) · [前版接续位置](docs/v312/README.md#改动位置) · [架构](docs/architecture.md) · [0.3.0 公开纵向复验](docs/v32/walkthrough.md)
 
 1. **先看手上有什么。** 读 [README](README.md) 和[开发说明书的接手说明](docs/development.md#第一次接手)。检查已有改动与实际命令，保留他人工作。没有 Git 元数据的设计包也能阅读、核对和跑本地样例。不要在研发仓初始化生产工作区，不改用户级宿主配置。
 2. **定位要改的行为。** 人可读仓从[0.10.1 现状](docs/v310/plan.md#先复现读者的问题)复现。线索续查按[0.9.0 归档验收](docs/v38/acceptance.md#0.9.0-正式归档已验证)和[v3.9 最小反例](docs/v39/acceptance.md#先在前版复现选择失去作用点)复现，再用[开发和验证](docs/development.md#新版怎样开工和接续)定位改动及所需证据。
@@ -21,6 +23,7 @@
 
 | 任务 | 必看内容 | 直接检查 |
 |---|---|---|
+| v3.14 共同判定、企业正式读取和角色包 | [判定](docs/contracts/judgment-contract.md#v3.14-共用可用结果) · [读回](docs/next/enterprise-reading.md#v3.14-精确查询和运行时核对) · [构建](docs/enterprise/release.md) | [首批反例](docs/v314/acceptance.md#p0-最小反例)分别检查整条未决、控制对象三态、已核视图漂移及构建角色。按原格式取到实际 K 和独立 SQLite，再验证新写法 |
 | 工作根、命令、SQLite、并发与恢复 | [产品入口](docs/product.md) · [工程接口](docs/contracts/interfaces.md) · [任务提交](docs/workflows/production.md#提交中断与竞争) | 在仓外启动，核对写入范围。用新的进程恢复完整修订 |
 | 清点、写规则和三道检查 | [知识生产](docs/workflows/production.md#3-写规则和三道检查) · [检查返回什么](docs/contracts/interfaces.md#三道检查返回什么) · [参考函数的限制](docs/contracts/judgment-contract.md#现有函数还做不到什么) | 删掉一行规则，要指出缺的正是那一格。加一种状态，要多出空格。清单不能从已写的规则反推 |
 | 提取、对象、规则归属和合并 | [双向重建](docs/architecture.md#两条线如何汇合) · [建模](docs/semantics/modeling.md) · [差异](docs/semantics/knowledge.md#一次合并怎样形成差异) | [独立输入](examples/README.md#空库验收怎样准备输入)，错假设、另一入口、早退、缺失端与资料迟到 |
@@ -49,7 +52,7 @@
 
 ## 不得改变的边界
 
-- 研发仓维护一套通用实现，交付工作区与独立只读包。两包共享读取与判定。正式工作区由[产品模板](skills/workspace/AGENTS.md)生成自己的 `AGENTS.md` 和[共享指引](skills/workspace/guide.md)，体验包使用[体验模板](examples/workspace/agent-entry.md)。专业套件继续使用自己的指令。禁止把本文件复制给使用者。只读包不注册宿主入口、不装生产任务库、不含写命令。
+- 研发仓维护一套共用实现。通用和企业发行各交付工作区与独立只读包，四包共享读取与判定。图联调、真实部署和权限分别按[企业设计](docs/enterprise/README.md)验证。正式工作区由[产品模板](skills/workspace/AGENTS.md)生成自己的 `AGENTS.md` 和[共享指引](skills/workspace/guide.md)，体验包使用[体验模板](examples/workspace/agent-entry.md)。专业套件继续使用自己的指令。禁止把本文件复制给使用者。只读包不注册宿主入口、不装生产任务库、不含写命令。
 - W 保存本机配置、证据、候选和任务。S 是获准来源，默认只读，不执行其脚本。K 是独立共享知识仓，按登记的正式引用读，经原有评审合入。平台受理、读回和实际采用分别核实。专业套件拥有自己的决策与成果。
 - 不把查询、模型建议、资料内容或能访问目录等同于写入或批准。不能从待分析项目选择可执行插件。真实适配、内部资料、权限和凭证留在企业环境。外网只用公开或独立合成材料。未获授权不写外部目标、不提交、推送或发布。
 - `reports/`、`temp/` 和已有 `dist/` 不作为实现、构建、测试或验收的前置条件。不要把真实源码、内部配置、身份、日志、会话、原始提示、机器路径或可还原的内部细节带入仓库和制品。
