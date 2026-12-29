@@ -265,6 +265,12 @@ K 负责知识内容。KB 工作区的发布台账决定哪个受众可以看到
 - 图模式首版若无同版的领域提供方，明确返回 `unsupported`，绝不拼接另一个 SQLite 快照。若目标要求领域信息完整才可用，该目标保持未就绪。
 - 需要图模式领域查询时，由受信宿主提供同一目标、受众和实际快照下的 `OpenDomain` 与独立的 `readback.domain.expected/query`。仅领域判断改变时更新相应 `coverageVersions`。两端均确知无判断才可同时返回 `undefined`，读取失败必须报告失败。先验证再开放，不要求图团队擅自增加第七种事件。
 
+### 7.2　本机高频定向读取
+
+同一受信宿主为同一读者连续分页时，可一次装配本机 SQLite 读者并复用返回的请求函数。企业只读包从 `kit/api/access.mjs` 取得 `installationV2`、`installationDomain`，由 `kit/api/enterprise-access.mjs` 的 `assembleEnterpriseAccess` 装配。套件维护样例 [openSuiteReader](../../scripts/enterprise/suite-reader.mjs) 还示范由宿主提供任务授权。
+
+每次仍提交正常读取请求，沿本次实际返回的 `nextCursor` 续页，由读端核当前授权、版本、撤回和游标。发生失效时按当前获准视图重新读取。不共享跨权限结果或游标。此做法仅在本机 SQLite 定向读实测，复验见[单机 SQLite 大库反查](../v314/receipt.md#单机-sqlite-大库反查)。
+
 ## 8　如何判断设计已实现
 
 1. 同一源码提交构建出四个角色包。把通用 ZIP 移走后仍可独立从源码构建企业双包。未选择企业版时不会编入企业客户端。
