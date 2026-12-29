@@ -62,12 +62,12 @@ try {
 
     copyFileSync(join(source, 'scripts', 'site-build.mjs'), join(maintenance, 'site-build.mjs'));
     const committedTools = join(source, 'scripts', 'transfer');
-    for (const filename of ['start.mjs', 'options.mjs', 'fs.mjs', 'git.mjs', 'build.mjs', 'receive.mjs', 'publish.mjs']) {
+    for (const filename of ['start.mjs', 'options.mjs', 'fs.mjs', 'git.mjs', 'build.mjs', 'receive.mjs', 'publish.mjs', 'graph.mjs']) {
       copyFileSync(join(committedTools, filename), join(tools, filename));
     }
     copyFileSync(join(committedTools, 'start.cmd'), join(pack, 'start.cmd'));
     const enterpriseTools = join(source, 'scripts', 'enterprise');
-    for (const filename of ['local-trial.mjs', 'suite-reader.mjs']) {
+    for (const filename of ['local-trial.mjs', 'suite-reader.mjs', 'graph-trial.mjs', 'graph-trial.example.json']) {
       copyFileSync(join(enterpriseTools, filename), join(trial, filename));
     }
     copyFileSync(join(enterpriseTools, 'consumer.mjs'), join(suite, 'consumer.mjs'));

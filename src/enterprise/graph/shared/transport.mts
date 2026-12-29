@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { MessageChannel, receiveMessageOnPort, Worker, type MessagePort } from 'node:worker_threads';
-import { graphSettings, type GraphConnection, type GraphDiagnostic } from './connection.mjs';
+import { graphHealthSettings, graphSettings, type GraphConnection, type GraphDiagnostic, type GraphHealthOptions, type GraphSettings } from './connection.mjs';
 
 type TransportReason = Extract<GraphDiagnostic['reason'], 'timeout' | 'transport' | 'oversize' | 'invalid_reply'>;
 export type WorkerReply = { httpStatus: number; body: unknown } | { reason: TransportReason; httpStatus?: number };
@@ -8,8 +8,7 @@ export type WorkerRequest = {
   operation: string; requestId: string; deadline: number; body?: unknown; signal: SharedArrayBuffer; port: MessagePort;
 };
 
-export function graphTransport(workerURL: URL, connection: GraphConnection) {
-  const settings = graphSettings(connection);
+function openTransport(workerURL: URL, settings: Pick<GraphSettings, 'baseUrl' | 'timeoutMs' | 'maxResponseBytes' | 'authorization'>) {
   let worker: Worker | undefined;
   let closed = false;
   function transport() {
@@ -58,4 +57,13 @@ export function graphTransport(workerURL: URL, connection: GraphConnection) {
       worker = undefined;
     },
   };
+}
+
+export function graphTransport(workerURL: URL, connection: GraphConnection) {
+  return openTransport(workerURL, graphSettings(connection));
+}
+
+export function graphHealthTransport(workerURL: URL, options: GraphHealthOptions) {
+  const transport = openTransport(workerURL, graphHealthSettings(options));
+  return { request: () => transport.request('health'), close: transport.close };
 }

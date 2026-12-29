@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { graphCommand } from './graph.mjs';
 import { cleanEnv, makeDirectory, realDirectory, repoDirectory, requireThat, run, tempAt, toolchain, writeJson } from './fs.mjs';
 import { importSource, repository } from './git.mjs';
 import { parseFlags } from './options.mjs';
@@ -81,7 +82,9 @@ async function execute(command, mode, options) {
   const delivery = transport(root, command === 'rebuild');
   const { source } = delivery;
   if (command === 'doctor') {
-    if (mode === 'graph') return { result: 'unavailable', mode, reason: 'Graph maintenance trial is not wired to a supported adapter.' };
+    if (mode === 'graph') return graphCommand(root, {
+      directory: transportCandidate(root), manifest: delivery.candidate,
+    }, 'doctor');
     const prerequisites = capability(() => localTrialPrerequisites(root));
     const local = localRoot(root);
     const configuration = join(local, 'trial.json');
@@ -94,7 +97,7 @@ async function execute(command, mode, options) {
     });
     return { result: 'checked', version: source.version, trial: prerequisites,
       rebuild: prerequisites.available ? offline : prerequisites,
-      graph: { available: false, reason: 'No supported graph trial is wired.' }, configuration };
+      graph: { status: 'not_checked', command: 'start.cmd doctor graph', example: 'trial/graph-trial.example.json' }, configuration };
   }
   if (command === 'status') {
     return repo ? describeStatus(repo, source) : { result: 'transport_only', ...source.source,
@@ -106,7 +109,7 @@ async function execute(command, mode, options) {
     requireThat(!!options.candidate === !!repo, 'Supply --repo and --candidate together when checking an internal candidate.');
     const selected = repo ? chosenCandidate(repo, options.candidate) :
       { directory: transportCandidate(root), manifest: delivery.candidate };
-    if (mode === 'graph') return { result: 'unavailable', mode, reason: 'Graph maintenance trial is not wired to a supported adapter.' };
+    if (mode === 'graph') return graphCommand(root, selected, 'trial', options['allow-trial-write']);
     requireThat(!options['allow-trial-write'], '--allow-trial-write only applies to graph mode.');
     const stage = mkdtempSync(join(makeDirectory(localRoot(root), 'runs'), 'trial-'));
     const outcome = await trialPair(root, selected.directory, selected.manifest, stage, fallbackTrial);
@@ -133,6 +136,11 @@ try {
   const [command = '--help', ...args] = process.argv.slice(2);
   if (command === '--help' || commands[command] && args.includes('--help')) {
     console.log(command === '--help' ? Object.values(commands).join('\n') : commands[command]);
+    if (command === 'doctor' || command === 'trial') console.log(
+      'For graph health, set graph.baseUrl in local/trial.json to the approved address, then run start.cmd doctor graph. ' +
+      'For a disposable graph trial, use trial/graph-trial.example.json. Supply the approved target, audience and authorization; ' +
+      'preview is the default. Loading requires an unexpired approval, an empty exclusive target and --allow-trial-write. '+
+      'Repeat with the original configuration to reconcile the same write run. Use a separate approved empty target for a new run.');
     if (command === 'publish') console.log('Set KB_RELEASE_TRUST_KEY to the independently provisioned Ed25519 public key PEM. '+
       'Use the authority-issued JSON and its raw 64-byte detached signature in <approval.json>.sig. '+
       'The signed record must bind format=1, action=release-software, an approval id, product, edition, release, version, '+
@@ -146,7 +154,7 @@ try {
     const options = parseFlags(args, [...values[command], 'root'], switches[command] ?? []);
     const result = await execute(command, mode, options);
     console.log(JSON.stringify(result, null, 2));
-    if (result.result === 'unavailable') process.exitCode = 5;
+    process.exitCode = ({ unavailable: 5, denied: 3, limited: 4, invalid_arguments: 2, failed: 1 })[result.result] ?? 0;
   }
 } catch (error) {
   if (error instanceof LocalTrialUnavailable) {

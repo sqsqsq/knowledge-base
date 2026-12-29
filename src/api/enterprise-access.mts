@@ -35,7 +35,7 @@ export function assembleEnterpriseAccess(ports?: EnterpriseReadingPorts) {
   return assemble(provider, providerV2, providerDomain);
 }
 
-export { createGraphReader, GraphReadError, type GraphReadOptions } from '../enterprise/graph/read/client.mjs';
+export { createGraphReader, GraphReadError, probeGraphHealth, type GraphReadOptions } from '../enterprise/graph/read/client.mjs';
 export type { GraphConnection, GraphDiagnostic, GraphReporter } from '../enterprise/graph/shared/connection.mjs';
 
 export type GraphAccessOptions = {

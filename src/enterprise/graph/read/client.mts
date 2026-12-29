@@ -7,9 +7,9 @@ import { canonical } from '../../../shared/values.mjs';
 import { normalized } from '../../../shared/search-terms.mjs';
 import { eventKey } from '../../../shared/projection-events.mjs';
 import { projectionSelects } from '../../../shared/projection-query.mjs';
-import { notifyGraph, type GraphConnection, type GraphDiagnostic, type GraphReporter } from '../shared/connection.mjs';
+import { notifyGraph, type GraphConnection, type GraphDiagnostic, type GraphHealthOptions, type GraphReporter } from '../shared/connection.mjs';
 import { graphEvent, graphView, hash } from '../shared/encoding.mjs';
-import { graphTransport } from '../shared/transport.mjs';
+import { graphHealthTransport, graphTransport } from '../shared/transport.mjs';
 
 type Select = ProjectionQuery['select'];
 type Reply = ReturnType<ReturnType<typeof graphTransport>['request']>;
@@ -74,42 +74,58 @@ export type GraphReadOptions = {
   report?: GraphReporter;
 };
 
+function diagnostic(report: GraphReporter | undefined, reply: Reply, status: GraphDiagnostic['status'], reason?: GraphDiagnostic['reason'],
+    serviceStatus?: GraphDiagnostic['serviceStatus']) {
+  const { requestId, operation, elapsedMs, httpStatus } = reply;
+  const info = { requestId, operation, elapsedMs, httpStatus, status, reason, serviceStatus };
+  notifyGraph(report, info);
+  return info;
+}
+type Failure = (reply: Reply, status: ProjectionFailureStatus, reason: GraphDiagnostic['reason'], serviceStatus?: string) => never;
+function successful(reply: Reply, fail: Failure) {
+  if (reply.httpStatus === 401 || reply.httpStatus === 403) fail(reply, 'denied', 'http');
+  if (reply.httpStatus !== undefined && (reply.httpStatus < 200 || reply.httpStatus >= 300)) {
+    fail(reply, 'unavailable', 'http');
+  }
+  if ('reason' in reply) fail(reply, 'unavailable', reply.reason);
+  const body = reply.body;
+  if (!object(body)) fail(reply, 'unavailable', 'invalid_reply');
+  switch (body.status) {
+    case 'ok': return body;
+    case 'denied': return fail(reply, 'denied', 'service', 'denied');
+    case 'version_mismatch': return fail(reply, 'version_mismatch',
+      body.view === null && Array.isArray(body.events) && body.events.length === 0 ? 'snapshot_missing' : 'service',
+      'version_mismatch');
+    case 'error': return fail(reply, 'unavailable', 'service', 'error');
+    default: return fail(reply, 'unavailable', 'invalid_reply');
+  }
+}
+
+/** Probe only GET /api/health. No snapshot selection, scope or credentials are involved. */
+export function probeGraphHealth(options: GraphHealthOptions, report?: GraphReporter) {
+  const transport = graphHealthTransport(new URL('./worker.mjs', import.meta.url), options);
+  try {
+    const reply = transport.request();
+    successful(reply, (row, status, reason, serviceStatus) => {
+      throw new GraphReadError(status, diagnostic(report, row, status, reason, serviceStatus));
+    });
+    diagnostic(report, reply, 'ok', undefined, 'ok');
+    return { status: 'ok' as const, observedAt: new Date().toISOString() };
+  } finally { transport.close(); }
+}
 export function createGraphReader({ connection, authorize, report }: GraphReadOptions) {
   const transport = graphTransport(new URL('./worker.mjs', import.meta.url), connection);
   const trial = connection.trial && { ...connection.trial };
   let head: { key: string; view: ProjectionSlice['view']; projectionDigest?: string } | undefined;
 
-  function diagnostic(reply: Reply, status: GraphDiagnostic['status'], reason?: GraphDiagnostic['reason'],
-      serviceStatus?: GraphDiagnostic['serviceStatus']) {
-    const { requestId, operation, elapsedMs, httpStatus } = reply;
-    const info = { requestId, operation, elapsedMs, httpStatus, status, reason, serviceStatus };
-    notifyGraph(report, info);
-    return info;
-  }
-  function fail(reply: Reply, status: ProjectionFailureStatus, reason: GraphDiagnostic['reason'], serviceStatus?: string): never {
-    throw new GraphReadError(status, diagnostic(reply, status, reason, serviceStatus));
-  }
-  function successful(reply: Reply) {
-    if (reply.httpStatus === 401 || reply.httpStatus === 403) fail(reply, 'denied', 'http');
-    if (reply.httpStatus !== undefined && (reply.httpStatus < 200 || reply.httpStatus >= 300)) {
-      fail(reply, 'unavailable', 'http');
-    }
-    if ('reason' in reply) fail(reply, 'unavailable', reply.reason);
-    const body = reply.body;
-    if (!object(body)) fail(reply, 'unavailable', 'invalid_reply');
-    switch (body.status) {
-      case 'ok': return body;
-      case 'denied': return fail(reply, 'denied', 'service', 'denied');
-      case 'version_mismatch': return fail(reply, 'version_mismatch',
-        body.view === null && Array.isArray(body.events) && body.events.length === 0 ? 'snapshot_missing' : 'service',
-        'version_mismatch');
-      case 'error': return fail(reply, 'unavailable', 'service', 'error');
-      default: return fail(reply, 'unavailable', 'invalid_reply');
-    }
-  }
+  const observe = (reply: Reply, status: GraphDiagnostic['status'], reason?: GraphDiagnostic['reason'], serviceStatus?: string | number) =>
+    diagnostic(report, reply, status, reason, serviceStatus);
+  const fail: Failure = (reply, status, reason, serviceStatus) => {
+    throw new GraphReadError(status, observe(reply, status, reason, serviceStatus));
+  };
   function exactSelection(key: ProjectionKey, select: Select, visit: Visit): ProjectionSlice {
     const reply = transport.request('query', { op: 'select', ...key, select: wire(select) });
-    const body = successful(reply);
+    const body = successful(reply, fail);
     const { view, events, complete, projectionDigest } = body;
     if (!graphView(view) || typeof complete !== 'boolean' || !Array.isArray(events) ||
         projectionDigest !== undefined && !hash(projectionDigest)) fail(reply, 'unavailable', 'invalid_reply');
@@ -132,7 +148,7 @@ export function createGraphReader({ connection, authorize, report }: GraphReadOp
     }
     visit.view = view;
     visit.digest ??= projectionDigest;
-    diagnostic(reply, complete ? 'ok' : 'partial', complete ? undefined : 'truncated', 'ok');
+    observe(reply, complete ? 'ok' : 'partial', complete ? undefined : 'truncated', 'ok');
     return { view, events: matches, complete, projectionDigest };
   }
   function leg(key: ProjectionKey, select: Select, visit: Visit): ProjectionSlice {
@@ -169,8 +185,8 @@ export function createGraphReader({ connection, authorize, report }: GraphReadOp
     query,
     health() {
       const reply = transport.request('health');
-      successful(reply);
-      diagnostic(reply, 'ok', undefined, 'ok');
+      successful(reply, fail);
+      observe(reply, 'ok', undefined, 'ok');
       return { status: 'ok' as const, observedAt: new Date().toISOString() };
     },
     close() { head = undefined; transport.close(); },

@@ -32,19 +32,19 @@ function verifyRole(root, expected) {
   return metadata;
 }
 
+export function unpackRole(dir, manifest, stage, role) {
+  const path = join(stage, role);
+  unzip(join(dir, archiveName(role)), path);
+  const metadata = verifyRole(path, {
+    edition: 'enterprise', role, version: manifest.version,
+    commit: manifest.source.buildCommit, fingerprint: manifest.source.fingerprint,
+  });
+  requireThat(isDeepStrictEqual(metadata, manifest.archives[role].metadata), 'Exact package metadata differs for ' + role);
+  return path;
+}
+
 export function unpackPair(dir, manifest, stage) {
-  const pair = {};
-  for (const role of roles) {
-    const path = join(stage, role);
-    unzip(join(dir, archiveName(role)), path);
-    const metadata = verifyRole(path, {
-      edition: 'enterprise', role, version: manifest.version,
-      commit: manifest.source.buildCommit, fingerprint: manifest.source.fingerprint,
-    });
-    requireThat(isDeepStrictEqual(metadata, manifest.archives[role].metadata), 'Exact package metadata differs for ' + role);
-    pair[role] = path;
-  }
-  return pair;
+  return Object.fromEntries(roles.map(role => [role, unpackRole(dir, manifest, stage, role)]));
 }
 
 export function candidateSites(manifest) {

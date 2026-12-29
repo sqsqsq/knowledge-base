@@ -1,0 +1,17 @@
+{
+  "graph": {
+    "format": 1,
+    "expiresAt": "",
+    "exclusive": false,
+    "emptyTarget": false,
+    "connection": {
+      "baseUrl": "",
+      "mode": "isolated-trial",
+      "trial": {
+        "target": "",
+        "audience": "",
+        "approval": ""
+      }
+    }
+  }
+}
