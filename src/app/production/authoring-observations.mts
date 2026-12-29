@@ -1,4 +1,4 @@
-import type { WriteIntent, WriteStatus } from '../../ports/authoring.mjs';
+import type { WriteIntent, WriteReference, WriteStatus } from '../../ports/authoring.mjs';
 import type { Condition } from '../../knowledge/records.mjs';
 import type { Effect, Scalar } from '../../knowledge/model/semantics.mjs';
 import { normalizeEffect, object, scalar, sortScalars } from '../../knowledge/model/semantics.mjs';
@@ -6,6 +6,7 @@ import type { Values } from '../../knowledge/reconstruction/rules.mjs';
 import { asList, domain } from '../../knowledge/grid.mjs';
 
 export class WriteIssue extends Error {
+  choices?: WriteReference[];
   constructor(readonly status: WriteStatus, message: string) {
     super(message);
   }
@@ -28,7 +29,7 @@ function comparison(text: string) {
   return { field, symbol: match[2]!, value: match[3]! };
 }
 
-function explicitScalar(text: string): Scalar | undefined {
+export function explicitScalar(text: string): Scalar | undefined {
   if (!text.startsWith('json:')) return;
   let value: unknown;
   try { value = JSON.parse(text.slice(5)); }

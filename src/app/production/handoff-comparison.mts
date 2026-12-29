@@ -1,5 +1,5 @@
 import { canonical, Problem } from '../../shared/values.mjs';
-import { deliveryFields, deliveryText, type DeliveryEvidence, type DeliveryMember, type DeliveryView } from './delivery-view.mjs';
+import { deliveryFields, deliveryText, type DeliveryEvidence, type DeliveryLink, type DeliveryMember, type DeliveryView } from './delivery-view.mjs';
 import { fitsJson, reviewPage, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
 
 export const handoffInputBytes = 512 * 1024;
@@ -12,15 +12,29 @@ const address = (value: unknown): value is string => typeof value === 'string' &
 
 type HandoffRecord = { key: string; path: string; value?: DeliveryMember; detail?: unknown };
 type HandoffPage = { mode: 'page'; section: typeof section; revision: string; records: HandoffRecord[];
-  more: boolean; nextCursor?: string; handoffV: 1; space?: string; scope?: typeof scope; coverage?: 'complete' | 'limited' };
-export type HandoffInput = HandoffPage | { review: HandoffPage; targetRevision?: string };
+  more: boolean; nextCursor?: string; handoffV: 1; space?: string; scope?: typeof scope; coverage?: 'complete' | 'limited';
+  /** Relations of the objects on this page. A page without `links` says nothing about them. */
+  links?: DeliveryLink[]; linkCoverage?: 'complete' | 'limited' };
+export type HandoffInput = HandoffPage | { workspace?: string; task?: string; review: HandoffPage; targetRevision?: string;
+  /** The draft that is meant to receive this one. */
+  target?: { workspace?: string; task?: string } };
 
 export function handoffPage(identity: { workspace: string; task: string; result: 'ok' }, options: ReviewOutput,
-    view: DeliveryView, space: string) {
+    view: DeliveryView, space: string, links: readonly DeliveryLink[] = []) {
   validateReviewOutput(options);
   const page = reviewPage({ ...identity, handoff: view.members }, { ...options, section }, view.revision);
   const coverage = view.complete && page.review.records.every(row => 'value' in row) ? 'complete' : 'limited';
-  return { ...page, review: { ...page.review, handoffV: 1, scope, space, coverage } };
+  const described = new Set(view.members.map(row => row.record));
+  const here = new Set(page.review.records.map(row => 'value' in row && object(row.value) ? row.value.record : undefined));
+  // An object without a clause of its own stands on no page, so its relations go with the last one.
+  const wanted = links.filter(row => here.has(row.from.ref) || !page.review.more && !described.has(row.from.ref));
+  let left = handoffInputBytes - 4096 - Buffer.byteLength(JSON.stringify(page));
+  let shown = wanted.filter(row => (left -= Buffer.byteLength(JSON.stringify(row)) + 1) >= 0);
+  const filled = () => ({ ...page, review: { ...page.review, handoffV: 1, scope, space, coverage, links: shown,
+    linkCoverage: view.complete && shown.length === wanted.length ? 'complete' as const : 'limited' as const } });
+  // Whoever reads this page back measures it more strictly than by its bytes.
+  while (shown.length && !fitsJson(filled(), handoffInputBytes)) shown = shown.slice(0, Math.floor(shown.length * 0.9));
+  return filled();
 }
 
 function invalidHandoff(): never {
@@ -39,6 +53,12 @@ function isMember(row: unknown): row is DeliveryMember {
       Array.isArray(row.evidence) && row.evidence.every(isEvidence));
 }
 
+function isLink(row: unknown): row is DeliveryLink {
+  const end = (value: unknown) => object(value) && address(value.ref) && (value.name === undefined || address(value.name));
+  return object(row) && address(row.ref) && address(row.rel) && end(row.from) && object(row.from) && address(row.from.name) && end(row.to) &&
+    (row.fields === undefined || object(row.fields)) && (row.evidence === undefined || Array.isArray(row.evidence) && row.evidence.every(isEvidence));
+}
+
 export function handoffInput(input: unknown) {
   let value = input;
   if (typeof input === 'string') {
@@ -47,25 +67,32 @@ export function handoffInput(input: unknown) {
   }
   if (!object(value) || !fitsJson(value, handoffInputBytes)) invalidHandoff();
   const page = Object.hasOwn(value, 'review') ? value.review : value;
-  const targetRevision = value.targetRevision;
+  const { targetRevision, target } = value;
+  const from = page === value ? {} : { workspace: value.workspace, task: value.task };
   if (!object(page) || page.handoffV !== 1 || page.section !== section || page.mode !== 'page' || !address(page.revision) ||
       typeof page.more !== 'boolean' || (page.more ? !address(page.nextCursor) : page.nextCursor !== undefined) ||
       page.space !== undefined && !address(page.space) ||
       targetRevision !== undefined && !address(targetRevision) ||
+      [from.workspace, from.task].some(row => row !== undefined && !address(row)) ||
+      target !== undefined && (!object(target) || !Object.keys(target).length ||
+        Object.entries(target).some(([name, row]) => !['workspace', 'task'].includes(name) || !address(row))) ||
+      page.links !== undefined && (!Array.isArray(page.links) || !page.links.every(isLink)) ||
       !Array.isArray(page.records) || page.records.length > 200) invalidHandoff();
   let complete = page.coverage === 'complete' && page.scope === scope && !page.more;
+  let whole = true;
   const members: DeliveryMember[] = [];
   const seen = new Set<string>();
   for (const [index, item] of page.records.entries()) {
     if (!object(item) || !address(item.key) || seen.has(item.key)) invalidHandoff();
     seen.add(item.key);
-    if (item.key !== String(index)) complete = false;
+    if (item.key !== String(index)) complete = whole = false;
     if (isMember(item.value)) members.push(item.value);
     else if (item.value === undefined && object(item.detail)) complete = false;
     else invalidHandoff();
   }
   return { revision: page.revision, members, complete, space: page.space as string | undefined, targetRevision,
-    more: page.more, nextCursor: page.nextCursor as string | undefined };
+    from: from as { workspace?: string; task?: string }, target: target as { workspace?: string; task?: string } | undefined,
+    links: page.links as DeliveryLink[] | undefined, linksComplete: page.links !== undefined && page.linkCoverage === 'complete' && whole && !page.more, more: page.more, nextCursor: page.nextCursor as string | undefined };
 }
 
 function anchor(proof: DeliveryEvidence) {
@@ -134,3 +161,29 @@ export function compareHandoff(peer: DeliveryView & { space?: string }, current:
       current.complete ? 'peer_only' : 'scope_limited', candidates, moreCandidates: choices.length > candidates.length || undefined };
   });
 }
+
+/** Compares relations by their two ends. Ends with the same name in another space are candidates, not proof of one object. */
+export function compareLinks(peer: { links?: readonly DeliveryLink[]; space?: string }, current: readonly DeliveryLink[],
+    known: { names: ReadonlySet<string>; complete: boolean }, space: string) {
+  if (!peer.links) return;
+  const end = (left: DeliveryLink['from' | 'to'], right: DeliveryLink['from' | 'to']) =>
+    peer.space === space && left.ref === right.ref || left.name !== undefined && left.name === right.name;
+  const records = peer.links.map(link => {
+    const ahead = current.filter(row => end(link.from, row.from) && end(link.to, row.to));
+    const back = current.filter(row => end(link.from, row.to) && end(link.to, row.from));
+    const differing = (row: DeliveryLink) => [...row.rel === link.rel ? [] : ['rel'], ...deliveryFields(asMember(link), asMember(row))];
+    const same = ahead.find(row => !differing(row).length);
+    const near = same ? [] : [...ahead.map(row => ({ ref: row.ref, rel: row.rel, changed: differing(row) })), ...back.map(row => ({ ref: row.ref, rel: row.rel, changed: ['direction'] }))];
+    const absent = [link.from, link.to].flatMap(({ name }) => name !== undefined && !known.names.has(name) ? [name] : []);
+    // Only a `uses` relation takes a reader from one end to the conditions of the other.
+    const uses = [peer.links!.some(row => row.rel === 'uses' && end(row.from, link.from) && end(row.to, link.to)), ahead.some(row => row.rel === 'uses')];
+    const brings = link.to.unavailable || uses[0] === uses[1] ? undefined : uses[0] ? 'peer' as const : 'current' as const;
+    return { ref: link.ref, from: link.from.name, rel: link.rel, to: link.to.name ?? link.to.ref,
+      state: same ? 'same' as const : link.to.unavailable ? 'scope_limited' as const : near.length ? 'different' as const :
+        known.complete ? 'peer_only' as const : 'scope_limited' as const,
+      ...(near.length ? { candidates: near.slice(0, 4) } : {}), ...(absent.length ? { absent } : {}), ...(!same && brings ? { brings } : {}) };
+  });
+  return { same: records.filter(row => row.state === 'same').length, records: records.filter(row => row.state !== 'same') };
+}
+
+const asMember = ({ ref, fields }: DeliveryLink): DeliveryMember => ({ ref, text: '', fields });

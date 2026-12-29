@@ -7,15 +7,29 @@ import { authorizedScopeGap, type ReadV2 } from '../../ports/reading.mjs';
 import { assessment, consequences, meaning, questionKey, questionPrompt, rowFor, scopeFor } from './assessment.mjs';
 import { verifyArtifact } from './artifact.mjs';
 import { traceHandoff } from './handoff-trace.mjs';
-import { consumeV2, validV2, type ConsumeRegistrationV2, type ConsumeRequestV2, type ConsumeResponseV2, type SuiteBinding } from './contract.mjs';
+import { consumeV2, validV2, type ConsumeRegistrationV2, type ConsumeRequestV2, type ConsumeResponseV2, type SearchSummary, type SuiteBinding } from './contract.mjs';
+import { enterDomain } from './domain-starts.mjs';
+import type { ReadDomain } from '../../ports/domain.mjs';
 import { readFindings, type Findings } from './reading.mjs';
 
 type BindingPort = (target: string, task: string) => SuiteBinding | undefined;
 const fingerprint = (value: unknown) => digest(canonical(value ?? null));
 const byValue = (list: unknown[]) => list.map(canonical).sort();
+const searchLimits: Partial<Record<SearchSummary['action'], string>> = {
+  retry: '本次检索没有取得有效应答，未命中不能说明知识中没有相关内容',
+  resolve: '本次检索没有返回完整候选，可能还有相关内容未列出',
+  rebind: '检索结果不属于本次固定的知识版本，未采用。已指明的成员仍按原版本核实',
+};
+const searchSteps: Partial<Record<SearchSummary['action'], string>> = {
+  retry: '在同一版本重试检索，或用已知的正式引用直接取证',
+  rebind: '重新打开原请求的知识版本后再检索，保留已核实的引用',
+  refine: '换用业务对象、入口或上下游的说法再检索，也可从已核实的引用反查关系',
+  resolve: '本次检索结果不完整，用已知的正式引用或关系继续取证',
+  stop: '检索仍未恢复，先按已核实的内容回答，并保留未查清的范围',
+};
 const stableRef = (ref: string) => ref.slice(ref.indexOf('/') + 1).replace(/@\d+$/, '');
 
-export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): ConsumeResponseV2 {
+export function consume(input: unknown, read?: ReadV2, bind?: BindingPort, domain?: ReadDomain): ConsumeResponseV2 {
   const q = input as ConsumeRequestV2;
   const response: ConsumeResponseV2 = {
     v: consumeV2, op: text(q?.op) ? q.op : null, requestId: text(q?.requestId) ? q.requestId : null,
@@ -26,7 +40,7 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     if (q?.eventAt !== undefined && !date(q.eventAt)) response.gaps.push(eventDateFormat);
     return response;
   }
-  if (!read) { response.status = 'unsupported'; return response; }
+  if (!read || q.domainStarts && !domain) { response.status = 'unsupported'; return response; }
   try {
     const binding = q.task && bind ? bind(q.target, q.task) : undefined;
     if (q.task && binding?.task !== q.task) { response.status = 'denied'; return response; }
@@ -35,7 +49,8 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     const checked = { ...q, changes: binding?.changes ?? q.changes };
     const currentRead = { ...checked, scope: [...checked.scope, ...binding?.scope ?? original?.scope ?? []] };
     const originalRefs = original?.rules.map(rule => q.op === 'receive' ? stableRef(rule.ref) : rule.ref);
-    const local = readFindings(q.op === 'receive' ? { ...currentRead, snapshot: undefined } : currentRead, read, response, originalRefs);
+    const local = readFindings(q.op === 'receive' ? { ...currentRead, snapshot: undefined } : currentRead, read, response, original?.knowledge, originalRefs,
+      q.domainStarts && (snapshot => enterDomain(q, snapshot, domain!)));
     if (!local) return response;
     if (q.op === 'receive' && q.snapshot && q.snapshot !== local.snapshot && q.snapshot !== original?.knowledge.snapshot) {
       response.status = 'version_mismatch';
@@ -47,14 +62,20 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
       else {
         const old = { ...response };
         before = readFindings({ ...checked, snapshot: original.knowledge.snapshot, changes: original.changes,
-          scope: original.scope }, read, old, original.rules.map(rule => rule.ref));
+          scope: original.scope }, read, old, original.knowledge, original.rules.map(rule => rule.ref));
       }
     }
     const scope = scopeFor(checked, local, binding);
-    const registration: ConsumeRegistrationV2 = { knowledge: { target: q.target, snapshot: local.snapshot }, scope,
+    const registration: ConsumeRegistrationV2 = { knowledge: { target: q.target, snapshot: local.snapshot, ...local.confirmed }, scope,
       changes: checked.changes, rules: local.rules.map(rowFor), items: [] };
     const judgments = assessment(local, scope, q.values, q.eventAt ?? binding?.at, binding?.points);
     const gaps = new Set(local.gaps);
+    // A failed or withheld search cannot show that a fact found earlier has disappeared.
+    // With nothing named beforehand, an incomplete search also leaves the range of an explanation open.
+    const undiscovered = local.search.action === 'retry' || local.search.action === 'rebind' ||
+      !!q.purpose && !q.changes.length && !q.scope.length && local.search.candidateState === 'limited';
+    if (undiscovered) gaps.add(searchLimits[local.search.action]!);
+    for (const note of local.notes) gaps.add(note);
     if (local.restricted) gaps.add(authorizedScopeGap);
     if (!q.purpose && !checked.changes.length) gaps.add('尚未核对实际改动');
     if (!q.purpose && scope.some(row => row.state === '待定')) gaps.add('尚有用途待原任务选择');
@@ -108,8 +129,9 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     if (q.op === 'receive') actions.push({ id: 'receipt', item, kind: 'receive',
       equivalence: revisionInput, resolved: !!artifact?.check.observed, reason: '请原应用核实实收副本、位置与内容核对值' });
     if ([...gaps].some(gap => gap !== '尚有用途待原任务选择') || artifact && !artifact.check.usable) {
+      if (local.search.action === 'retry' && prior?.step.input === revisionInput) local.search.action = 'stop';
       actions.push({ id: 'investigate', item, kind: 'agent', equivalence: revisionInput,
-        reason: '继续核实当前缺口，从返回的证据与实际位置对照反例' });
+        reason: [searchSteps[local.search.action], '继续核实当前缺口，从返回的证据与实际位置对照反例'].filter(Boolean).join('。') });
     }
     const suggest = q.suggestion;
     const suggested = suggest && suggest.evidence.every(ref => local.evidence.has(ref)) ?
@@ -141,11 +163,16 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
       id: 'use:' + row.use, claim: fingerprint(row),
       outcome: row.state === '待定' ? 'unknown' : row.state === '不包含' ? 'excluded' : 'supported',
     })));
+    // An entry chosen earlier, or a question that once had no answer, comes up again when what answers it has changed.
+    if (response.domain) for (const { via, ref, state, members } of response.domain.starts) obligations.push({ id: 'domain:' + fingerprint([via, ref && stableRef(ref)]),
+      claim: fingerprint([state, members.map(stableRef)]), outcome: state === 'held' || !ref && members.length ? 'supported' : ref ? 'unknown' : 'excluded',
+      queries: [{ id: digest(canonical(['domain', via])) }] });
     if (gaps.size) obligations.push({ id: 'coverage', claim: fingerprint([...gaps].sort()),
       outcome: 'unknown', reasons: [...gaps] });
     const transition = advance(prior, {
       step, authority, pauseQuestions: q.op === 'prepare' && (!binding?.canAsk || local.gaps.length > 0),
-      deferJudgmentChanges: q.op === 'prepare' && local.gaps.length > 0,
+      deferJudgmentChanges: undiscovered || q.op === 'prepare' && local.gaps.length > 0,
+      partial: response.domain?.starts.some(row => row.ref !== undefined && row.state !== 'held'),
       obligations, actions, capabilities: ['agent', 'question', 'receive', ...(binding?.canReview ? ['review' as const] : [])],
       replies: [...trusted, ...suggested ? [suggested] : []],
       // The strict input still has exact refs. A judgment compares group membership and stable evidence content.
@@ -168,12 +195,12 @@ export function consume(input: unknown, read?: ReadV2, bind?: BindingPort): Cons
     response.findings = [...consequences(local, scope),
       ...local.rules.map(row => ({ rule: rowFor(row), required: true, reasons: row.searches, uses: row.uses })),
       ...judgments.map(judgment => ({ judgment })),
-      { starts: local.roots, evidence: [...local.evidence.values()], coverage: local.queries,
+      { starts: local.roots, ...local.unproven, evidence: [...local.evidence.values()], coverage: local.queries,
         ...(local.relationLimits.length ? { relationLimits: local.relationLimits } : {}) }];
     response.registration = registration;
     if (q.purpose) {
       response.findings.push({ materials: local.materials });
-      response.grounding = { authority, complete: !local.gaps.length && !local.restricted,
+      response.grounding = { authority, complete: !local.gaps.length && !local.notes.length && !local.restricted && !undiscovered,
         items: [
           ...local.materials.map(({ member, record }) => ({ id: member.id, digest: fingerprint(record) })),
           ...local.rules.map(row => ({ id: row.member.id, digest: fingerprint([meaning(row, local),

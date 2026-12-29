@@ -4,6 +4,7 @@ import { projectionFormat } from '../ports/enterprise-reading.mjs';
 import type { PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
 import { eventKey, projectionFile } from '../shared/projection-events.mjs';
 import { canonical } from '../shared/values.mjs';
+import { validView } from '../knowledge/domain/view.mjs';
 
 type Select = ProjectionQuery['select'];
 const batchSize = 128;
@@ -25,6 +26,15 @@ function previousSelections(file: ProjectionFile | undefined, access: Projection
     members: members.filter(row => readable(row.member.id, row.accesses)).map(row => row.member),
     rules: events.flatMap(event => event.kind === 'rule' && readable(event.value.id, event.value.accesses) ? [event] : []),
   };
+}
+
+export function checkDomain(binding: NonNullable<PublicationReadback['domain']>, { target, audience, projectionSnapshot: snapshot }: ReadbackRequest) {
+  if (!snapshot) return false;
+  const [expected, actual] = [binding.expected, binding.query].map(read => read({ target, audience, snapshot }));
+  // A version without judgements has none to show. Anything else, on either side only, has not been confirmed.
+  if (expected === undefined && actual === undefined) return true;
+  return validView(expected) && validView(actual) && expected.target === target && expected.audience === audience &&
+    expected.snapshot === snapshot && actual.digest === expected.digest;
 }
 
 export function checkProjection(

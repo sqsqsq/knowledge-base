@@ -105,6 +105,34 @@ async function publishKnownGap(report, check) {
   assert.ok(answer.findings.flatMap(row => row.relationLimits ?? []).some(limit =>
     limit.roots.includes(member) && limit.relation === 'uses' && limit.direction === 'in'));
   assert.ok(answer.registration.scope.some(row => row.use === id('keep')));
+
+  // A judgement about an object changes no page. It is still published as a new snapshot, and only once it reads back whole.
+  const { domainView } = await kit('knowledge/domain/view.mjs');
+  const { endpointOf, memberDigest, memberOf, proposalDigest } = await kit('knowledge/domain/statement.mjs');
+  const { identities } = await kit('knowledge/projection/formal-identity.mjs');
+  const revision = report.formal.revision, records = loadPages({ root: knowledge, commit: revision }).map(row => row.record);
+  const pages = new Map(records.map(row => [row.id, row])), refs = new Map(records.flatMap(row => identities(row, revision)).map(row => [row.id, row.ref]));
+  const subject = records.find(row => row.type !== 'Evidence' && row.claims?.length && row.evidence?.length), [basis] = subject.evidence;
+  const said = { format: 'kb.domain-statement/1', id: 'ds.called', kind: 'label', space: 'clinic', valid: { from: null, until: null }, label: 'sign-in',
+    subject: endpointOf(subject, subject.id + '/' + subject.claims[0].id), basis: [{ member: basis, digest: memberDigest(memberOf(pages.get(basis), basis)) }], reason: 'The desk calls it so.' };
+  const statement = { ...said, decision: 'review#' + proposalDigest(said) };
+  const expected = ({ snapshot }) => domainView([statement], { pages }, { target, audience, snapshot, knownAt: '2026-04-01T00:00:00.000Z', ref: id => refs.get(id), statementRef: id => revision + '/' + id }).view;
+  let served = () => undefined;
+  hooks.readback.domain = { expected, query: key => served(key) };
+  publicationTarget.coverageVersions = { ...publicationTarget.coverageVersions, [subject.id]: 'with-judgements' };
+  const third = proposed();
+  assert.equal(third.groups.length, 1);
+  for (const missing of [() => undefined, key => ({ ...expected(key), rows: [] }), key => expected({ snapshot: key.snapshot + '0' })]) {
+    served = missing;
+    assert.equal(verification(third).result, 'unverified');
+  }
+  served = expected;
+  activate(third, verification(third));
+  const next = bind(), now = access.enterpriseReading({ bind, query: hooks.readback.projection.query, cursorKey: Buffer.alloc(32, 2) });
+  assert.notEqual(next.current, binding.current);
+  const both = access.assemble(() => { throw new Error('No older reader'); }, now, key => key.snapshot === next.current ? { view: served(key), cursorKey: Buffer.alloc(32, 3), scope: 'operator', visible: () => true } : 'version_mismatch');
+  const asked = snapshot => both({ domainV: 1, requestId: 'called', target, snapshot, op: 'lookup', name: 'sign-in', space: 'clinic', asOf: '2026-05-01T00:00:00Z' });
+  assert.deepEqual([asked(next.current).status, asked(next.current).items.map(row => row.id), asked(binding.current).status], ['ok', [subject.id], 'version_mismatch']);
 }
 
 function git(directory, ...args) {

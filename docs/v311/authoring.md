@@ -1,6 +1,6 @@
 # 自然编写、任务记忆与中断恢复
 
-**待实施。** 继续用 W、[编写请求](../../src/ports/authoring.mts)、[分组事务](../../src/adapters/workspace/tasks.mts)和[原始回执](../v32/write-recovery.md)。不要求插件、常驻服务或第二个模型。以下新字段、操作及简稿均为拟议增量，老包只接受[原接口](../v32/authoring.md)。
+**设计篇，已实现范围见[实际行为](runtime.md#简稿、任务记忆与回包)。** 继续用 W、[编写请求](../../src/ports/authoring.mts)、[分组事务](../../src/adapters/workspace/tasks.mts)和[原始回执](../v32/write-recovery.md)。不要求插件、常驻服务或第二个模型。以下新字段、操作及简稿均为拟议增量，老包只接受[原接口](../v32/authoring.md)。
 
 ## 1　普通工作流
 

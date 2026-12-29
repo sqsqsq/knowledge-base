@@ -1,6 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { lstatSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { capture } from './capture.mjs';
 import { directory } from './directory.mjs';
 
 function executable() {
@@ -28,13 +30,41 @@ export function gitEnvironment() {
   return { git, env };
 }
 
+/** NUL-separated rows of a listing, read as a stream where the host allows it. */
+export async function* gitRows(root: string, args: string[]) {
+  const { git, env } = gitEnvironment();
+  const full = ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args];
+  const failure = () => new Error('Could not finish the fixed Git listing');
+  let child;
+  try { child = spawn(git, full, { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    const { status, stdout } = capture(git, full, { cwd: root, env });
+    const rows = new TextDecoder('utf-8', { fatal: true }).decode(stdout).split('\0');
+    if (status !== 0 || rows.pop()) throw failure();
+    yield* rows;
+    return;
+  }
+  const completion = once(child, 'close').then(([code]) => code === 0, () => false);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let remainder = '';
+  try {
+    for await (const chunk of child.stdout) {
+      const rows = (remainder + decoder.decode(chunk, { stream: true })).split('\0');
+      remainder = rows.pop()!;
+      yield* rows;
+    }
+    if (remainder || decoder.decode() || !await completion) throw failure();
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await completion;
+  }
+}
+
 function gitAt(root: string) {
   const { git, env } = gitEnvironment();
   function bytes(args: string[], allowMissing = false, input?: string) {
-    const result = spawnSync(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
-      cwd: root, env, windowsHide: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], input,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    const result = capture(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], { cwd: root, env, input });
     if (result.status === 0) return result.stdout;
     if (allowMissing && result.status === 1) return undefined;
     throw new Error('Git inspection failed');
@@ -136,4 +166,17 @@ export function blobs(root: string, files: ReturnType<typeof tree>) {
 
 export function ancestor(root: string, commit: string, head: string) {
   return gitAt(root).run(['merge-base', '--is-ancestor', commit, head], true) !== undefined;
+}
+
+/** Every commit that touched the given paths, newest first, with the files it changed. A merge is listed once for each parent it differs from. */
+export function changesOf(root: string, commit: string, paths: string[]) {
+  const { bytes } = gitAt(root);
+  const rows = bytes(['--literal-pathspecs', 'log', '-z', '--topo-order', '-m', '--format=%x01%H', '--name-only', '--no-renames', commit, '--', ...paths])!.toString('utf8');
+  const changes: { commit: string; files: string[] }[] = [];
+  for (const raw of rows.split('\0')) {
+    const row = raw.replace(/^\n+/, '');
+    if (row.startsWith('\x01')) changes.push({ commit: row.slice(1).trim(), files: [] });
+    else if (row) changes.at(-1)!.files.push(row);
+  }
+  return changes;
 }

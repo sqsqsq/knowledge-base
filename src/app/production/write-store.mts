@@ -1,5 +1,7 @@
 import { advance, locations, type History, type Observation, type validate } from './item.mjs';
 import type { WriteItem } from '../../ports/authoring.mjs';
+import type { CarryResult } from './working-memory.mjs';
+import type { DomainResult } from './domain-proposals.mjs';
 import { names } from '../../knowledge/identity.mjs';
 import type { Page } from '../../knowledge/records.mjs';
 import { shareableClaim } from '../../knowledge/reconstruction/merge.mjs';
@@ -21,6 +23,8 @@ export type WriteGroup = {
   items: WriteIntentResult[];
   requires?: string[];
   gaps?: string[];
+  carries?: CarryResult[];
+  domain?: DomainResult[];
 };
 export type WriteBatch = {
   workspace: string;
@@ -40,6 +44,8 @@ export type WriteGroupReceipt = {
   steps: WriteGuard[];
   stale?: { expected: WriteGuard; current: WriteGuard }[];
   gaps?: string[];
+  carries?: CarryResult[];
+  domain?: DomainResult[];
 };
 export type WriteReceipt = Pick<WriteBatch, 'request' | 'at' | 'input' | 'scope' | 'frame' | 'access'> & {
   groups: WriteGroupReceipt[];
@@ -47,6 +53,8 @@ export type WriteReceipt = Pick<WriteBatch, 'request' | 'at' | 'input' | 'scope'
 };
 export type WriteStore = {
   read(workspace: string, task: string, request: string): WriteReceipt | undefined;
+  /** This task first, then the tasks it continues. */
+  list(workspace: string, task: string): { task: string; receipts: WriteReceipt[] }[];
   commit(batch: WriteBatch): { receipt: WriteReceipt; replay: boolean };
 };
 

@@ -4,7 +4,8 @@ import { directory, load } from '../adapters/workspace/registration.mjs';
 import { question } from '../app/ask.mjs';
 import { parseSaved } from '../app/configuration.mjs';
 import { workspace as applyWorkspace, workspaceWrite, type WorkspaceAction } from '../app/production/workspace.mjs';
-import { assemble as assembleAccess, installation, installationV2, provider } from './access.mjs';
+import { handover } from '../app/production/tasks.mjs';
+import { assemble as assembleAccess, installation, installationDomain, installationV2, provider } from './access.mjs';
 import { productionRuntime } from './production-runtime.mjs';
 import type { Ports } from '../ports/workspace.mjs';
 import { workspaceApiVersion, workspaceCompatibility, type WorkspaceVersions } from '../ports/workspace-version.mjs';
@@ -17,7 +18,9 @@ import type { HandoffInput } from '../app/production/handoff-comparison.mjs';
 import type { WriteRequest } from '../ports/authoring.mjs';
 import { parseUseCheck } from './use-check-request.mjs';
 import { authorCheckFrame } from './use-check-frame.mjs';
-import { automaticCheckResult, automaticUseCheck, computeAuthorCheck, computeAuthorCheckFromEvidence, displayCheckPage, limitCheck, readUseCheck,
+import { hintBytes, reviewHint, type Lead, type ReviewHint } from './review-hint.mjs';
+import type { Unwritten } from './use-check-unwritten.mjs';
+import { automaticCheckResult, automaticUseCheck, checkpoint, computeAuthorCheck, computeAuthorCheckFromEvidence, displayCheckPage, limitCheck, readUseCheck,
   saveAuthorCheck } from './use-check-workspace.mjs';
 import type { UseCheckCapture, UseCheckRequest, UseCheckSelection, UseCheckSummary } from '../ports/use-check.mjs';
 import type { WorkspaceRuntime } from '../app/production/workspace.mjs';
@@ -29,7 +32,10 @@ export { ledger as publicationLedger } from '../adapters/publication/ledger.mjs'
 export { activate, reading as publicationReader, reconcile, restore, resume, retry, withdraw } from '../publication/release.mjs';
 export type { Publication, PublicationChanges, Target as PublicationTarget } from '../publication/contracts.mjs';
 export type { PublicationCoverageGap, PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
-export { applyProjectionDifference, bindPublished, projectAudience, projectPublished, projectionDifference } from '../adapters/publication/enterprise-projection.mjs';
+export { readingCopy } from '../app/organize.mjs';
+export type { OrganizeRequest } from '../app/organize.mjs';
+export type { Layout } from '../knowledge/projection/layout.mjs';
+export { applyProjectionDifference, audienceRecords, bindPublished, projectAudience, projectPublished, projectionDifference } from '../adapters/publication/enterprise-projection.mjs';
 export type { WorkspaceVersions } from '../ports/workspace-version.mjs';
 export type { TrialAuthority, TrialDisclosure, TrialQuestion, TrialReaderGrant, TrialSession, TryReadRequest } from '../ports/try-read.mjs';
 export type { AuthoringIdentity, WriteDraft, WriteDraftQuery, WriteIntent, WriteItem, WriteReference, WriteRequest } from '../ports/authoring.mjs';
@@ -41,12 +47,16 @@ export const capabilities = Object.freeze({
 });
 
 export function negotiate(versions: WorkspaceVersions = {}) {
-  const { apiVersion, workspaceFormat, migration, useCheckV, handoffCompareV } = versions;
+  const { apiVersion, workspaceFormat, migration, useCheckV, handoffCompareV, proseV, workingV, layoutV, domainWriteV } = versions;
   if (apiVersion !== undefined && apiVersion !== capabilities.apiVersion ||
       workspaceFormat !== undefined && workspaceFormat !== capabilities.workspaceFormat ||
       migration !== undefined && migration !== capabilities.migration ||
       useCheckV !== undefined && useCheckV !== capabilities.useCheckV ||
-      handoffCompareV !== undefined && handoffCompareV !== capabilities.handoffCompareV) {
+      handoffCompareV !== undefined && handoffCompareV !== capabilities.handoffCompareV ||
+      proseV !== undefined && proseV !== capabilities.proseV ||
+      workingV !== undefined && workingV !== capabilities.workingV ||
+      layoutV !== undefined && layoutV !== capabilities.layoutV ||
+      domainWriteV !== undefined && domainWriteV !== capabilities.domainWriteV) {
     return { status: 'unsupported' as const, capabilities };
   }
   return { status: 'ok' as const, capabilities };
@@ -102,22 +112,45 @@ function withLocalUseCheck<T extends object>(root: string, runtime: WorkspaceRun
       prepared && { kind: 'prepared', key: prepared.key }, prepared, capture?.kind === 'scan-ready',
       capture?.kind === 'reviewed' ? capture : undefined);
     const observed = automaticCheckResult(frame, work, result as Record<string, unknown>);
-    return observed ? workspaceResponseWithUseCheck(result, 'entry' in observed ? saveAuthorCheck(frame, observed) : observed) : result;
+    if (!observed) return result;
+    const open = checkpoint(frame, capture, observed)?.();
+    return 'entry' in observed ? workspaceResponseWithUseCheck(result, saveAuthorCheck(frame, observed),
+      'lead' in observed ? observed.lead : undefined, open) : workspaceResponseWithUseCheck(result, observed, undefined, open);
   } catch (error) {
     return workspaceResponseWithUseCheck(result, limitCheck(error));
   }
 }
 
-export function workspaceResponseWithUseCheck<T extends object>(response: T, useCheck: UseCheckSummary): T & { useCheck: UseCheckSummary } {
+export function workspaceResponseWithUseCheck<T extends object>(response: T, useCheck: UseCheckSummary,
+    lead?: Lead, open?: Unwritten): T & { reviewHint?: ReviewHint; useCheck: UseCheckSummary; unwritten?: Unwritten } {
   // Keep identity and the review together in JSON previews, before any long receipt fields.
   const heading: Record<string, unknown> = {};
-  for (const key of ['workspace', 'task', 'result', 'item', 'request', 'at', 'revision', 'version', 'key', 'base'] as const) {
-    if (Object.hasOwn(response, key)) heading[key] = response[key as keyof T];
+  const keys = ['workspace', 'task', 'result', 'reviewHint', 'item', 'request', 'at', 'revision', 'version', 'key', 'base'] as const;
+  const identity = Object.fromEntries(keys.flatMap(key => Object.hasOwn(response, key) ? [[key, response[key as keyof T]]] : []));
+  const hint = reviewHint(response, useCheck, lead, Math.max(hintBytes, 1023 - Buffer.byteLength(JSON.stringify(identity))));
+  for (const key of keys) {
+    if (key === 'reviewHint') { if (hint) heading.reviewHint = hint; }
+    else if (Object.hasOwn(response, key)) heading[key] = response[key as keyof T];
   }
-  return Object.assign({ ...heading, useCheck }, response, { useCheck });
+  // The last field a long reply is sure to show is the next step, so that is where the comparison is asked for.
+  const places = open && (open.conditions || open.uncited || open.unlinked || open.stated || open.doubts || open.revised);
+  const next = !open || !('next' in response) || response.next !== handover ? undefined : { next: places ?
+    `先按 unwritten 对照原件，${open.revised ? '核对换稿后不再限定的旧句，' : ''}补上会改变读者结论的条件${open.unlinked ? '和对象间的使用关系' : ''}${open.stated || open.doubts ? '，核对称呼和分类' : ''}并重新准备。都不影响时` + handover :
+    open.reread ? '先看 unwritten 的 reread，改后的句子与原件结果接对、邻处仍成立时，' + handover : handover + '。交付前对照不完整，见 unwritten' };
+  return Object.assign({ ...heading, useCheck }, response, { useCheck }, open && { unwritten: open }, next);
 }
 
 export function workspaceResponse(response: ReturnType<typeof applyWorkspace>, action: WorkspaceAction) {
+  if (action.command === 'prepare' && action.summary && 'patch' in response) {
+    // The patch and the task review keep every detail. A caller that only hands over needs the identity and the counts.
+    const { preview: _preview, changes, gaps, preparation, coverage, decisions: _decisions, conventionUses: _uses, ...rest } = response as Record<string, any>;
+    const count = (rows: unknown) => Array.isArray(rows) ? rows.length : 0;
+    return { ...rest, changes: { added: count(changes?.added), modified: count(changes?.modified), conflicts: count(changes?.conflicts) },
+      preparation: { eligible: count(preparation?.eligible), held: (preparation?.held ?? []).slice(0, 8), heldCount: count(preparation?.held),
+        limits: (preparation?.limits ?? []).slice(0, 8) },
+      ...(coverage && { coverage: { pending: count(coverage.pending), recheck: count(coverage.recheck) } }),
+      gaps: gaps.slice(-4), gapCount: gaps.length, details: '缺口见 review <任务> --section /gaps。逐条变更、留置和覆盖明细见不带 --summary 的 prepare' } as unknown as typeof response;
+  }
   if (!['build', 'resume', 'status', 'submit'].includes(action.command) || !('task' in response) ||
       typeof response.task !== 'string' || fitsJson(response)) return response;
   const { task, workspace, result } = response;
@@ -168,7 +201,7 @@ function ask(root: string, request: Request, input: string, ports?: Ports) {
   } catch {
     send = () => { throw new Error('Installation unavailable'); };
   }
-  const run = assembleAccess(send, indexed);
+  const run = assembleAccess(send, indexed, ports?.providerV2 || ports?.provider ? ports.providerDomain : installationDomain(root));
   if (request.requestFile) {
     try { return run(JSON.parse(input)); } catch { return run(null); }
   }

@@ -225,7 +225,10 @@ function shortActions(active: readonly Action[], proposed: readonly Action[], fa
         reason: heading + hints.join('，') });
     }
   }
-  for (const action of active) if (!grouped.has(action.id)) add(action);
+  // The caller proposes in order of use. An arbitrary identifier order could drop the comparison it relies on.
+  const place = new Map(proposed.map((action, index) => [action.id, index]));
+  const position = (id: string) => id === pendingId ? -1 : place.get(id) ?? proposed.length;
+  for (const action of [...active].sort((a, b) => position(a.id) - position(b.id))) if (!grouped.has(action.id)) add(action);
   const rows = [...next.values()];
   const lead = primary && (directions.size || exactLead) ? facts.get(primary.item) :
     rows.flatMap(action => action.items.flatMap(id => facts.get(id) ?? [])).find(fact => fact.probe);

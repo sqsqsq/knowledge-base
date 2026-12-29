@@ -21,6 +21,52 @@ const exists = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
 
 export { retired };
 
+/** Setting the stop mark and saving exclude each other. A writer that was already under way either comes first and is noticed here, or finds the mark. */
+function watch(root: string) {
+  const files = ['tasks.sqlite', 'publication.sqlite'].map(name => join(root, '.kb', name)).filter(exists);
+  // Opening one for writing would settle what a broken save left. That is not for a preview to do.
+  if (files.some(path => exists(path + '-journal'))) throw failure('存在未识别状态或运行中的事务');
+  // The registration, patches and a first database are saved outside of these transactions. Their writers look for the mark last.
+  // Locking an empty database already leaves a journal. A real one was refused above.
+  const others = () => canonical([load(root), readdirSync(join(root, '.kb'), { recursive: true }).map(String)
+    .filter(name => name !== 'migrated.json' && !name.endsWith('-journal')).sort()]);
+  const before = others();
+  const open: { db: DatabaseSync; seen: unknown }[] = [];
+  const close = () => { for (const { db } of open) db.close(); };
+  try {
+    for (const path of files) {
+      const db = new DatabaseSync(path);
+      open.push({ db, seen: undefined });
+      db.exec('PRAGMA busy_timeout = 5000');
+      open.at(-1)!.seen = version(db);
+    }
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return {
+    close,
+    stop(mark: object) {
+      try {
+        for (const { db, seen } of open) {
+          db.exec('BEGIN IMMEDIATE');
+          if (version(db) !== seen) throw failure('核对期间工作区仍有写入，请先停写');
+        }
+      } catch (error) {
+        throw (error as { errcode?: number }).errcode === 5 ? failure('仍有提交未结束，请先停写') : error;
+      }
+      writeFileSync(marker(root), JSON.stringify(mark), { flag: 'wx' });
+      if (others() !== before) {
+        unlinkSync(marker(root));
+        throw failure('核对期间工作区仍有写入，请先停写');
+      }
+    },
+  };
+}
+
+/** Changes when any other connection has saved. */
+const version = (db: DatabaseSync) => db.prepare('PRAGMA data_version').get()!.data_version;
+
 function owned(root: string) {
   const raw = load(root);
   if (!raw) throw new Problem('invalid_arguments', '原工作区未登记');
@@ -131,15 +177,20 @@ function rollback(oldRoot: string, newRoot: string, options: Options) {
   const previous = JSON.parse(readFileSync(marker(oldRoot), 'utf8')) as Marker;
   if (previous.target !== newRoot || previous.workspace !== options.identity || source.workspace !== options.identity ||
       target.workspace !== options.identity || retired(newRoot)) throw failure('原迁移记录不一致');
-  const current = state(newRoot, target);
-  if (previous.digest !== current.fingerprint || previous.original !== state(oldRoot, source).fingerprint) {
-    throw failure('迁移后工作区已发生变化，须先保全或兼容迁回');
+  const writers = watch(newRoot);
+  try {
+    const current = state(newRoot, target);
+    if (previous.digest !== current.fingerprint || previous.original !== state(oldRoot, source).fingerprint) {
+      throw failure('迁移后工作区已发生变化，须先保全或兼容迁回');
+    }
+    verifyRoots(newRoot, oldRoot, target);
+    if (!options.apply) return { result: 'preview', workspace: source.workspace, tasks: current.tasks.length, gaps: [], next: '确认停写后应用回退' };
+    writers.stop({ target: oldRoot, workspace: source.workspace, digest: current.fingerprint });
+    unlinkSync(marker(oldRoot));
+    return { result: 'restored', workspace: source.workspace, gaps: [], next: 'doctor' };
+  } finally {
+    writers.close();
   }
-  verifyRoots(newRoot, oldRoot, target);
-  if (!options.apply) return { result: 'preview', workspace: source.workspace, tasks: current.tasks.length, gaps: [], next: '确认停写后应用回退' };
-  writeFileSync(marker(newRoot), JSON.stringify({ target: oldRoot, workspace: source.workspace, digest: current.fingerprint }), { flag: 'wx' });
-  unlinkSync(marker(oldRoot));
-  return { result: 'restored', workspace: source.workspace, gaps: [], next: 'doctor' };
 }
 
 export function checkRoots(from: string, root: string) {
@@ -177,9 +228,11 @@ export function migrate(root: string, options: Options) {
   if (!options.apply) return { ...summary, result: 'preview', next: '确认停写后应用迁移' };
   const stage = join(root, '.migration-' + randomUUID());
   mkdirSync(stage);
+  let writers: ReturnType<typeof watch> | undefined;
   let marked = false;
   let moved = false;
   try {
+    writers = watch(from);
     save(stage, undefined, JSON.stringify(mapped, null, 2) + '\n');
     const local = join(stage, '.kb');
     if (old.files.some(file => file.startsWith('changes/'))) mkdirSync(join(local, 'changes'));
@@ -198,8 +251,7 @@ export function migrate(root: string, options: Options) {
     }
     const installedState = copied.publicationFormat === 1 ? state(stage, mapped) : copied;
     checkTargetDuringApply(root, stage);
-    writeFileSync(marker(from), JSON.stringify({ workspace: mapped.workspace, target: root,
-      digest: installedState.fingerprint, original: old.fingerprint }), { flag: 'wx' });
+    writers.stop({ workspace: mapped.workspace, target: root, digest: installedState.fingerprint, original: old.fingerprint });
     marked = true;
     renameSync(local, join(root, '.kb'));
     moved = true;
@@ -212,6 +264,7 @@ export function migrate(root: string, options: Options) {
     }
     throw error;
   } finally {
+    writers?.close();
     if (exists(stage)) {
       const local = join(stage, '.kb');
       if (exists(local)) for (const file of new Set([...old.files, 'publication-v1.backup.sqlite'])) {

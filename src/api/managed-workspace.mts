@@ -5,11 +5,13 @@ import { conventionCheckKey, conventionPreparationInput, parseConventionUses, re
   '../app/production/convention-use.mjs';
 import type { ConventionChecks, PreparedConventionUse } from '../app/production/convention-use.mjs';
 import { advance, type History } from '../app/production/item.mjs';
+import { parseOrganize } from '../app/organize.mjs';
 import { coverageDelivery, preparationSelection } from '../app/production/coverage-delivery.mjs';
 import { mergeProductionCandidates } from '../app/production/coverage.mjs';
 import { observedConventionUses, reviewCoverageImpact, type CoverageChange } from '../app/production/coverage-impact.mjs';
 import { workspace as applyWorkspace, workspaceContext, workspaceWrite } from '../app/production/workspace.mjs';
 import { loadTaskContext, loadWriteScope, writeHistories } from '../app/production/tasks.mjs';
+import { sourcePosition } from '../app/production/authoring-form.mjs';
 import { beginWrite, completeWrite, readWriteRequest, receiptItems } from '../app/production/write-service.mjs';
 import { applyScope } from '../knowledge/conventions/scope.mjs';
 import type { ConventionUse, ConventionUseReference } from '../ports/convention-installation.mjs';
@@ -20,7 +22,7 @@ import { canonical, canonicalDigest, Problem } from '../shared/values.mjs';
 import type { assembleConventionInstallation } from './convention-installation.mjs';
 import { assembleWorkspaceConventions, type WorkspaceConventionReceipt } from './convention-workspace.mjs';
 import { conventionsV, recognizeConventions, summarizeConventionEvidence } from './conventions.mjs';
-import { productionRuntime } from './production-runtime.mjs';
+import { productionRuntime as standalone } from './production-runtime.mjs';
 import { parseCommand } from './workspace-request.mjs';
 import { assemble, bindLauncher, workspaceResponse, workspaceResponseWithUseCheck } from './workspace.mjs';
 import { trialStore } from '../adapters/workspace/try-read-store.mjs';
@@ -32,12 +34,19 @@ import { bindTrialObserver } from './try-read-observer.mjs';
 import { authorCheckFrame, authorCheckRows } from './use-check-frame.mjs';
 import type { AuthorCheckAccess } from './use-check-frame.mjs';
 import { parseUseCheck } from './use-check-request.mjs';
-import { automaticCheckResult, automaticUseCheck, computeAuthorCheck, displayCheckPage, limitCheck,
+import { automaticCheckResult, automaticUseCheck, checkpoint, computeAuthorCheck, displayCheckPage, limitCheck,
   readUseCheck, saveAuthorCheck } from './use-check-workspace.mjs';
 import type { UseCheckCapture } from '../ports/use-check.mjs';
 import type { WorkspaceAction } from '../app/production/workspace.mjs';
 import type { WriteDraftQuery, WriteRequest } from '../ports/authoring.mjs';
 import type { WriteOutputOptions } from '../app/production/write-output.mjs';
+
+/** Every command of a managed workspace answers to the installation, not to what the workspace says about itself. */
+function productionRuntime(...given: Parameters<typeof standalone>) {
+  const runtime = standalone(...given);
+  runtime.production.managed = true;
+  return runtime;
+}
 export type { WriteOutputOptions } from '../app/production/write-output.mjs';
 
 type Installation = Pick<ReturnType<typeof assembleConventionInstallation>, 'select' | 'recheck'>;
@@ -177,7 +186,7 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     return { binding: canonicalDigest([rootGrant.actor, rootGrant.scope]), access };
   }
 
-  async function recheckedAuthoring(task: string, requested: readonly string[] = [], receipt?: string) {
+  async function recheckedAuthoring(task: string, requested: readonly string[] = [], receipt?: string, positions = false) {
     const { pin, grant } = await reviewAuthority(task);
     const context = workspaceContext(runtime);
     const saved = receipt && state.write?.read(pin.workspace, task, receipt);
@@ -187,6 +196,11 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     const authority = await writeAuthority(rows, grant);
     const allowed = rows.filter(row => authority.access.has(row.task.item));
     const verified = await checks(allowed, currentUses(allowed), false);
+    const originals = new Set<string>();
+    if (positions) for (const row of allowed) {
+      const read = await host.grant(taskPin(row), 'investigate');
+      if (read?.actor === grant.actor && read.scope) originals.add(row.task.item);
+    }
     const rootGrant = await host.grant(pin, 'review');
     if (!rootGrant?.actor || !rootGrant.scope || canonicalDigest([rootGrant.actor, rootGrant.scope]) !== authority.binding) throw denied();
     const fresh = writeHistories(workspaceContext(runtime), task, items).filter(row => authority.access.has(row.task.item));
@@ -195,13 +209,15 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     execution.production.conventions = verified;
     execution.production.authoringAuthority = authority.binding;
     execution.production.authoringAccess = authority.access;
+    execution.production.authoringOriginals = originals;
     return execution;
   }
 
   async function managedWrite(task: string, value: unknown, recover?: string, draft?: WriteDraftQuery, output?: WriteOutputOptions) {
     const request = recover === undefined && !draft ? readWriteRequest(value) : undefined;
     const items = request?.intents.flatMap(intent => intent.item ?? []) ?? (draft?.item ? [draft.item] : []);
-    const execution = await recheckedAuthoring(task, items, recover ?? (request?.mode === 'apply' ? request.request : undefined));
+    const execution = await recheckedAuthoring(task, items, recover ?? (request?.mode === 'apply' ? request.request : undefined),
+      request?.intents.some(intent => [...intent.basis ?? [], ...intent.stageBasis ?? []].some(value => sourcePosition(value))));
     if (!request) return workspaceWrite(execution, task, undefined, recover, draft, output);
     const store = execution.production.state.write;
     if (!store) throw new Problem('unavailable', '当前工作区未接入编写存储');
@@ -292,9 +308,12 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
         prepared && { kind: 'prepared', key: prepared.key }, prepared, capture?.kind === 'scan-ready', reviewed);
       const observed = automaticCheckResult(frame, work, response);
       if (!observed) return result;
-      if (!('entry' in observed)) return workspaceResponseWithUseCheck(result, observed);
-      if (!equal(await checkAuthority(work.task, receipt), access)) throw denied();
-      return workspaceResponseWithUseCheck(result, saveAuthorCheck(frame, observed));
+      const open = checkpoint(frame, capture, observed);
+      // Everything taken from an original is shown only while the same grants still hold.
+      if (('entry' in observed || open) && !equal(await checkAuthority(work.task, receipt, false, reviewed), access)) throw denied();
+      const shown = open?.();
+      if (!('entry' in observed)) return workspaceResponseWithUseCheck(result, observed, undefined, shown);
+      return workspaceResponseWithUseCheck(result, saveAuthorCheck(frame, observed), 'lead' in observed ? observed.lead : undefined, shown);
     } catch (error) {
       return workspaceResponseWithUseCheck(result, limitCheck(error));
     }
@@ -349,6 +368,20 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     if (action.command === 'try-read' && action.task) {
       return action.useCheck ? managedUseCheck(action, input) : managedTrial(action.task, readTrialInput(input));
     }
+    if (action.command === 'organize') {
+      const { action: step, target, base: from } = parseOrganize(input);
+      const allow = async () => {
+        const grant = await host.organize?.({ action: step, target, base: from });
+        if (!grant?.actor || !grant.scope || 'records' in grant && !(Array.isArray(grant.records) && grant.records.every(id => typeof id === 'string'))) {
+          throw new Problem('out_of_scope', '当前未获准组织正式知识');
+        }
+        return grant;
+      };
+      const grant = await allow();
+      const answer = applyWorkspace({ ...productionRuntime(base, ports), readable: grant.records }, action, input);
+      if (!equal(await allow(), grant)) throw stale();
+      return answer;
+    }
     if (action.command === 'doctor') {
       const execution = productionRuntime(base, ports);
       execution.production.authoringBlocked = true;
@@ -357,7 +390,7 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
     if (action.command === 'init') {
       let config;
       try { config = parseInput(input); } catch { /* The workspace reports configuration errors. */ }
-      if (config?.authoring !== undefined) throw new Problem('out_of_scope', '受管编写策略须从可信安装取得');
+      if (config?.authoring !== undefined || config?.domain !== undefined) throw new Problem('out_of_scope', '受管编写策略须从可信安装取得');
     }
     if (action.task && (action.command === 'read' || action.command === 'resume' && action.independent)) {
       const selection = { task: action.task, item: action.item ?? action.result };
@@ -398,7 +431,7 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
       if (['prepare', 'review'].includes(action.command) || ports?.sourceCoverage && action.command === 'status') {
         const grant = await host.grant(taskPin(rows[0]!), 'review');
         if (!grant?.actor || !grant.scope) throw denied();
-        if (action.command === 'review' && (!action.review?.section || action.review.section.startsWith('/write'))) {
+        if (action.command === 'review' && (!action.review?.section || /^\/(?:write|working)/u.test(action.review.section))) {
           authoringAuthority = await writeAuthority(rows, grant);
         }
       }

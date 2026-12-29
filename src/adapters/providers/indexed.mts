@@ -3,11 +3,13 @@ import { join, resolve } from 'node:path';
 import { readFailure, validRead } from '../../access/reading.mjs';
 import { readCursor, sealScope } from '../../access/read-cursor.mjs';
 import { authorizedScopeGap, readOps, type ReadOp, type ReadStatus, type RequestV2, type SendV2 } from '../../ports/reading.mjs';
+import { statementId } from '../../knowledge/domain/statement.mjs';
+import type { DomainView, OpenDomain } from '../../ports/domain.mjs';
 import { compareKnownAt } from '../../shared/reading-time.mjs';
 import { openIndex, type Slice, type Visibility } from '../index/read/store.mjs';
 import { diff, history, impact } from './history.mjs';
 
-type Entry = { snapshot: string; path: string; knownAt: string };
+type Entry = { snapshot: string; path: string; knownAt: string; domain?: { path: string; digest: string } };
 type Target = {
   id: string; audience: string; current: string; snapshots: Entry[];
   allowed?: string[]; withdrawn?: string[];
@@ -40,7 +42,8 @@ function binding(root: string) {
         target.withdrawn !== undefined && !list(target.withdrawn) || !validPrincipal(target.principal)) return noTarget();
     const seen = new Set();
     for (const item of target.snapshots) {
-      if (!item || !text(item.snapshot) || !text(item.path) || !text(item.knownAt) || !Number.isFinite(Date.parse(item.knownAt)) || seen.has(item.snapshot)) return noTarget();
+      if (!item || !text(item.snapshot) || !text(item.path) || !text(item.knownAt) || !Number.isFinite(Date.parse(item.knownAt)) || seen.has(item.snapshot) ||
+          item.domain !== undefined && !(item.domain && text(item.domain.path) && text(item.domain.digest))) return noTarget();
       seen.add(item.snapshot);
     }
     if (!seen.has(target.current)) return noTarget();
@@ -85,7 +88,8 @@ function result(request: RequestV2, index: Store, slice: Slice<unknown>, next?: 
     providerV: 2 as const, requestId: request.requestId, op: request.op, target: request.target,
     snapshot: index.metadata.snapshot, items: slice.items, gaps,
     status: gaps.length ? 'partial' : slice.items.length ? 'ok' : 'no_match',
-    coverage: { scope: request.op, state: cover }, ...(next ? { nextCursor: next } : {}),
+    coverage: { scope: request.op, state: cover }, ...(slice.candidateState ? { candidateState: slice.candidateState } : {}),
+    ...(next ? { nextCursor: next } : {}),
   };
 }
 
@@ -97,6 +101,31 @@ function query(index: Store, request: RequestV2, after: string) {
     case 'rulesFor': return index.rulesFor(request, after);
     case 'fetch': return index.fetch(request);
   }
+}
+
+/** The view is trusted only as far as this installation names its digest. A file beside the index says nothing by itself. */
+export function installationDomain(root: string): OpenDomain {
+  return ({ target: id, snapshot }) => {
+    try {
+      const config = binding(root);
+      if (!config) return 'unsupported';
+      const target = config.targets.find(item => item.id === id);
+      if (!target) return 'denied';
+      const entry = target.snapshots.find(item => item.snapshot === snapshot);
+      if (!entry) return 'version_mismatch';
+      if (!entry.domain) return 'unsupported';
+      const view = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(resolve(root, entry.domain.path)))) as DomainView;
+      if (view.digest !== entry.domain.digest || view.audience !== target.audience) return 'version_mismatch';
+      const key = Buffer.from(config.cursorKey, 'hex'), allowed = target.allowed && new Set(target.allowed), withdrawn = new Set(target.withdrawn);
+      return { view, cursorKey: key,
+        scope: sealScope(key, ['domain', id, target.audience, target.principal ? [target.principal.tenant, target.principal.reader] : null,
+          allowed ? [...allowed].sort() : null, [...withdrawn].sort()]),
+        // Access names records. A statement follows the records it speaks about, and can be withdrawn by its own name.
+        visible: (name, record = name) => !withdrawn.has(name) && !withdrawn.has(record) && (statementId(name) || !allowed || allowed.has(record)) };
+    } catch {
+      return 'unavailable';
+    }
+  };
 }
 
 export function installationV2(root: string): SendV2 {

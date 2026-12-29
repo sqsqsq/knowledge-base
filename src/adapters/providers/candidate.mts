@@ -9,7 +9,7 @@ import { recordBody } from '../../knowledge/projection/pages.mjs';
 import type { RecordPage } from '../../knowledge/records.mjs';
 import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
 import type { FormalMember, ProjectedMember } from '../../ports/projection.mjs';
-import type { ReadStatus, RuleContextV2, SendV2 } from '../../ports/reading.mjs';
+import type { ReadStatus, RuleContextV2, SendV2, Slice } from '../../ports/reading.mjs';
 import { trialReadOps, type TrialReaderGrant } from '../../ports/try-read.mjs';
 import { projectionFileQuery } from '../../shared/projection-query.mjs';
 import { canonical, digest } from '../../shared/values.mjs';
@@ -130,7 +130,7 @@ export function candidateView(contents: CandidateContents, grant?: TrialReaderGr
           const index = projectionIndex(projection.view, { withdrawn: [] }, query);
           if (!index.available()) return failure('unavailable');
           const { after } = position;
-          const finish = (slice: { items: object[]; gaps: string[]; next?: string; stale?: boolean }, refs: string[] = []) => {
+          const finish = (slice: Slice<object>, refs: string[] = []) => {
             if (slice.stale) return failure('version_mismatch');
             const found = checkIssues(refs);
             for (const issue of found) reportIssue?.(issue);
@@ -140,7 +140,8 @@ export function candidateView(contents: CandidateContents, grant?: TrialReaderGr
               items: slice.items, status: gaps.length ? 'partial' : slice.items.length ? 'ok' : 'no_match',
               coverage: { scope: request.op, state: slice.next ? 'more' : gaps.length ? 'limited' : 'complete',
                 restricted },
-              gaps, ...(slice.next ? { nextCursor: pager.write(slice.next, gaps) } : {}) };
+              gaps, ...(slice.candidateState ? { candidateState: slice.candidateState } : {}),
+              ...(slice.next ? { nextCursor: pager.write(slice.next, gaps) } : {}) };
           };
           switch (request.op) {
             case 'open': return finish({ items: [{ semanticVersion: task.guide, capabilities: [...trialReadOps],

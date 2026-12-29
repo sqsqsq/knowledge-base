@@ -3,7 +3,7 @@ import { canonical, canonicalDigest, digest } from '../../shared/values.mjs';
 import { exitAlternatives, sourceLines } from './exploration.mjs';
 import type { Fact, Row, Scan } from './inventory.mjs';
 import type { Expression } from './model.mjs';
-import { sourceRelations } from './source-relations.mjs';
+import { sourceRelations, type Takes } from './source-relations.mjs';
 import { anchorPreference, readPositions, type SourceAnchorHints } from './source-relation-terms.mjs';
 import { lineSpan, sourceWindowInput, sourceWindows, type SourceWindow } from './source-windows.mjs';
 export { lineSpan } from './source-windows.mjs';
@@ -11,7 +11,7 @@ export type { SourceAnchorHints } from './source-relation-terms.mjs';
 
 type Excerpt = { position: UseCheckPosition; content: string; ref?: string };
 type Probe = UseCheckSourceProbe;
-type Ranked = Probe & { priority: number; joint?: true };
+type Ranked = Probe & { priority: number; joint?: true; yields?: true };
 type Ranking = { items: Ranked[]; excludeIds?: ReadonlySet<string> };
 type Located = { source?: string; path?: string; evidence: string[] };
 type Scope = { start: Row | Fact; rows: Row[]; facts: Fact[]; priority: number };
@@ -320,7 +320,7 @@ function registrationPairs(result: Ranking, scopes: readonly Scope[], site: Site
 }
 
 function structured(result: Ranking, scan: Scan, anchors: readonly UseCheckPosition[], goal: string, investigate: boolean,
-    preference: ReturnType<typeof anchorPreference>, relation?: string, draftUsed?: readonly UseCheckPosition[]) {
+    preference: ReturnType<typeof anchorPreference>, relation?: string, draftUsed?: readonly UseCheckPosition[], takes?: Takes) {
   const ranges = new Map(scan.ranges.map(range => [fileKey(range), range]));
   const original = new Map(scan.locations.map(ref => [ref.id, ref]));
   const site: Site = (point, role) => {
@@ -424,7 +424,7 @@ function structured(result: Ranking, scan: Scan, anchors: readonly UseCheckPosit
   endpoints(result, scan, choices, site, factScope);
   declarations(result, scan, choices, site);
   return investigate ? sourceRelations(scan, anchors, site, scopeKey, factScope, fixedGuard, result.excludeIds, preference,
-    undefined, draftUsed) : [];
+    undefined, draftUsed, takes) : [];
 }
 
 const suffix = (name: string) => name.split('.').at(-1)!;
@@ -578,9 +578,9 @@ function declarations(result: Ranking, scan: Scan, choices: readonly Scope[], si
   }
 }
 
-export function sourceProbes({ goal, anchor, anchors = [], anchorHints, excludeIds, relation, scan, excerpts, limit }: { goal: string; anchor?: UseCheckPosition;
+export function sourceProbes({ goal, anchor, anchors = [], anchorHints, excludeIds, relation, scan, excerpts, limit, takes }: { goal: string; anchor?: UseCheckPosition;
     anchors?: readonly UseCheckPosition[]; anchorHints?: SourceAnchorHints; excludeIds?: ReadonlySet<string>; scan?: Scan;
-    relation?: string; excerpts: readonly Excerpt[]; limit: number }): Probe[] {
+    relation?: string; excerpts: readonly Excerpt[]; limit: number; takes?: Takes }): Probe[] {
   if (limit <= 0) return [];
   const query = sourceWindowInput(goal);
   const raw: Ranking = { items: [], excludeIds };
@@ -600,7 +600,7 @@ export function sourceProbes({ goal, anchor, anchors = [], anchorHints, excludeI
       if (discovery?.input !== query.input) continue;
       for (const window of discovery.windows) rawProbe(raw, { source, path, snapshot, version: discovery.version }, window);
     }
-    related = structured(statics, scan, positions, goal, anchors.length > 0 || excerpts.length > 0, preference, undefined, anchorHints?.draftUsed);
+    related = structured(statics, scan, positions, goal, anchors.length > 0 || excerpts.length > 0, preference, undefined, anchorHints?.draftUsed, takes);
   }
   const first = statics.items[0];
   const other = raw.items.find(item => !first?.probe.sites.some(site => sameFile(site, item.probe.sites[0]!))) ?? raw.items[0];
@@ -608,7 +608,7 @@ export function sourceProbes({ goal, anchor, anchors = [], anchorHints, excludeI
     Number(!!other && sameFile(a.probe.sites[0]!, other.probe.sites[0]!)) - Number(!!other && sameFile(b.probe.sites[0]!, other.probe.sites[0]!)));
   const previous = [...first ? [first] : [], ...other ? [other] : [], ...statics.items.slice(1), ...nextRaw];
   const primary = related[0];
-  const representatives = [...Map.groupBy(related, row => row.probe.direction).values()].map(rows => rows[0]!);
+  const representatives = [...Map.groupBy(related, row => row.yields ? '' : row.probe.direction).values()].map(rows => rows[0]!);
   const ranked = anchors.length && primary ? [...representatives, ...previous,
     ...related.filter(row => !representatives.includes(row))] : primary && excerpts.length &&
     (primary.joint || !(first?.probe.sites.some(site => site.role === '区分条件') || raw.items[0]?.priority === 1000)) ? [primary, ...previous] : previous;

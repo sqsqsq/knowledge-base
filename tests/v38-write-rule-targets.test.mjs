@@ -131,4 +131,22 @@ test('a formal rule replacement occupies its target until the candidate branch i
   }
   const transferred = transfer.changes.modified.find(row => row.id === rule.id)?.after.claims;
   assert.deepEqual(new Set(transferred?.map(row => row.text)), new Set(['入口有夹签可登记。', otherText]));
+
+  // Taken back and told again within one task, the clause stays under its own number.
+  const again = start('再次核对夹签规则');
+  const only = again.next.item;
+  const c = proofs(again.task, only, 'first.jsonl');
+  const now = run(['review', again.task, '--section', '/writeReferences', '--page-size', '100']).review.records.map(row => row.value);
+  const [control, use] = [event, '封套交接'].map(label => now.find(value => value.kind === 'object' && value.name === label).ref);
+  const gone = write(again.task, 'gone', [{ id: 'gone', op: 'withdraw', item: only, reason: '误记', basis: [c[0]],
+    target: now.find(value => value.kind === 'rule' && value.name === original).ref }]);
+  assert.equal(gone.items[0].status, 'saved', JSON.stringify(gone.items));
+  const told = write(again.task, 'told-again', [...actions('rule', only, control, c), ...c.map((proof, index) => ({ id: 'rule-' + index, group: 'rule', item: only,
+    op: 'rule', target: control, use, name, event, scope, kind: 'implementation', state: 'stateless', exit: '@exit-' + index,
+    when: [index ? '夹签 = false' : '夹签 = true'], effect: [index ? '返回 = HOLD' : '返回 = OPEN'],
+    text: index ? unchanged : original, basis: [proof], stage: '核验', stageBasis: [proof] }))]);
+  assert.match(told.items.find(row => row.id === 'rule-0').reason, /恢复/u, JSON.stringify(told.items));
+  const kept = run(['prepare', again.task]);
+  const after = kept.changes?.modified?.find(row => row.id === rule.id)?.after.claims ?? rule.claims;
+  assert.deepEqual(after.map(row => row.id).sort(), rule.claims.map(row => row.id).sort(), JSON.stringify(kept.changes));
 });

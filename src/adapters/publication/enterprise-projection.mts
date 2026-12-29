@@ -1,4 +1,6 @@
 import type { Manifest } from '../../ports/legacy-reading.mjs';
+import type { RecordPage } from '../../knowledge/records.mjs';
+import { openQuestions } from '../../knowledge/projection/clauses.mjs';
 import type { Publication } from '../../publication/contracts.mjs';
 import { key } from '../../publication/lifecycle.mjs';
 import { allowedObjects } from '../../publication/plan.mjs';
@@ -100,6 +102,36 @@ function directory(records: readonly FormalMember[], hidden?: ReadonlySet<string
 export function projectAudience(view: ViewInput, members: readonly FormalMember[],
     gaps: readonly CoverageGap[] = [], hidden?: ReadonlySet<string>): ProjectionFile {
   return projectRows(view, members, gaps, hidden);
+}
+
+/**
+ * The records an audience may read as text, cut by the same rules as the machine projection:
+ * a clause whose basis or condition is withheld is withheld too, and a record that is only partly
+ * disclosed keeps no name of its own.
+ */
+export function audienceRecords(members: readonly FormalMember[], hidden?: ReadonlySet<string>): RecordPage[] {
+  const source = directory(members, hidden);
+  const seen = new Set<string>();
+  const proofs = new Map<string, boolean>();
+  const state: ProjectionState = { hasMember: id => seen.has(id), markMember: id => { seen.add(id); },
+    noteProof: (id, visible) => { proofs.set(id, proofs.get(id) === true || visible); }, proofUse: id => proofs.get(id) };
+  for (const _ of projectFormal(source, state, { restricted: true })) { /* Members are marked as they are disclosed. */ }
+  return [...source.members()].filter(row => row.visible).flatMap(({ record }) => {
+    const keep = <T,>(items: T[] | undefined, id: (item: T) => string) => items?.filter(item => seen.has(id(item)));
+    if (record.type === 'Evidence') return seen.has(record.id) ? [record] : [];
+    const claims = keep(record.claims, item => clauseId(record, item));
+    const parts = { claims, fields: keep(record.fields, item => fieldId(record, item)),
+      links: keep(record.links, item => localId(record.id, item.id))?.filter(link => source.lookup(link.to)?.visible),
+      premises: keep(record.premises, item => localId(record.id, item.id)), states: keep(record.states, item => localId(record.id, item.id)),
+      scenarios: keep(record.scenarios, item => item.id) };
+    if (seen.has(record.id) && !record.claims?.some(item => !seen.has(clauseId(record, item)))) return [{ ...record, ...parts }];
+    if (!claims?.length) return [];
+    const { id, type, format, status, controls, stateless, event, stage, time_basis, zone, modality, kind, scope, applies_to, within, approval, conditions } = record;
+    const mentioned = canonical([claims.map(item => [item.when, item.within]), within])!;
+    return [{ id, type, name: '', format, status, controls, stateless, event, stage, time_basis, zone, modality, kind, scope, applies_to, within, approval, evidence: [],
+      ...parts, conditions: Object.fromEntries(Object.entries(conditions ?? {}).filter(([key]) => mentioned.includes(JSON.stringify(key)))),
+      unknown: record.unknown?.filter(item => claims.some(row => openQuestions(record, row).includes(item))) }];
+  });
 }
 
 function projectRows(view: ViewInput, members: readonly FormalMember[], gaps: readonly CoverageGap[],

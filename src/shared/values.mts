@@ -62,3 +62,6 @@ export function canonicalDigest(value: unknown) {
   }
   return hash.update(buffer).digest('hex');
 }
+
+/** Windows PowerShell 5.1 pipes each Chinese character as `?` unless it is told otherwise. What arrives is valid text, only the content is gone. JSON that spells such a character out has lost nothing. */
+export const garbled = (text: string) => !/[^\x00-\x7f]|\\u(?!00[0-7])[\da-f]{4}/iu.test(text) && /\?{3,}|^\s*\?+\s*$/u.test(text);

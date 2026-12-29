@@ -22,7 +22,7 @@ const maximumLineLength = 560;
 const maximumSpan = 7;
 const heading = /^\s*(?:#{1,6}\s|=+\s|§\s*)\S/u;
 const adornment = /^\s*([=~^_+`:'".*#<>-])\1{2,}\s*$/u;
-const separator = /^\s*\|?[:|-][\s:|-]*$/u;
+export const separator = /^\s*\|?[:|-][\s:|-]*$/u;
 const action = /(?:(?:^|[{};])\s*(?:if|elif|else|except|catch|raise|throw|return|continue)\b|\b[A-Za-z_$][\w.$]*\s*=(?!=|>)|[.][A-Za-z_$][\w$]*\s*\()/u;
 const boilerplate = /^\s*(?:import\s|from\s+\S+\s+import\b|export\s+\{|(?:class|def|function)\s+[^\s(]+\s*[(:{]|\[!|[-*=_#~`{};]+\s*$)/u;
 
@@ -37,7 +37,7 @@ export function sourceWindowInput(goal: string) {
   return { terms, input: canonicalDigest(['source-windows/2', goal]) };
 }
 
-function tableRow(line: string) {
+export function tableRow(line: string) {
   return !separator.test(line) && (/^\s*\|[^|]+\|/.test(line) || line.trim().includes('\t'));
 }
 

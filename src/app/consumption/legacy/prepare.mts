@@ -3,9 +3,10 @@ import { query } from '../../../access/query-v1.mjs';
 import type { Send, Usage } from '../../../ports/legacy-reading.mjs';
 import { canonical, digest } from '../../../shared/values.mjs';
 import type { Request, Response, RuleRow, Scope, Binding } from './consume-contract.mjs';
+import { candidates, concerns, mentioned, type Unproven } from '../confirmed-starts.mjs';
 import { decide, type RuleInput } from '../../../knowledge/judgment/decide.mjs';
 import { unique, type Priority } from '../../../knowledge/model/semantics.mjs';
-import { decisionEvidence, semanticClause } from '../../../knowledge/projection/clauses.mjs';
+import { axes, decisionEvidence, semanticClause } from '../../../knowledge/projection/clauses.mjs';
 
 export const key = (ref: string) => ref.slice(ref.indexOf('/') + 1);
 export const same = (a: unknown, b: unknown) => canonical(a) === canonical(b);
@@ -85,9 +86,9 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
   const requested = new Set(entry.flatMap(row => row.joins!));
   const reference = (ref: string) => send.reference ?
     send.reference(q.target, response.snapshot!, ref) : response.snapshot + '/' + key(ref);
-  const read = (op: string, args: object = {}) => {
+  const read = (op: string, args: object = {}, from?: string[]) => {
     const result = query({ v: 1, requestId: q.requestId, target: q.target, op,
-      snapshot: response.snapshot ?? q.snapshot, ...args }, send);
+      snapshot: response.snapshot ?? q.snapshot, ...args }, send, from);
     if (op === 'evidence' && result.status === 'denied' && 'ref' in args && typeof args.ref === 'string') {
       denied.add(args.ref);
       gaps.add('结果受查看范围限制');
@@ -130,34 +131,58 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
   const directory = read('list');
   if (!directory) return;
   const catalog = new Map(directory.map(row => [row.object, row]));
-  const context = read('context', { question: q.goal });
-  if (!context) return;
-  const starts = new Set(context.filter(row => row.via?.length === 1).map(row => row.object));
-  for (const row of context) needed.add(row.object);
+  const owner = (ref: string) => [ref, ref.split('/')[0]!, key(ref).split('/')[0]!].find(id => catalog.has(id));
   for (const row of q.scope) {
     if (catalog.has(row.use)) needed.add(row.use);
     for (const id of row.uses ?? []) needed.add(id);
   }
   for (const id of requested) if (catalog.has(id)) needed.add(id);
-  for (const rule of q.registration?.rules ?? []) {
-    const id = key(rule.ref).split('/')[0]!;
-    if (catalog.has(id)) needed.add(id);
-  }
+  let placed = true;
   for (const row of changed) {
-    if (row.joins) continue;
+    const item = owner(row.item);
+    if (item) needed.add(item);
+    if (row.joins) {
+      placed &&= !!item || row.joins.some(id => catalog.has(id));
+      continue;
+    }
     if (row.item.includes('/')) {
       affected.add(row.item);
       needed.add(row.item.split('/')[0]!);
+      placed &&= !!item;
       continue;
     }
     const index = read('page', { object: 'depends/' + row.item });
     if (!index) return;
-    if (catalog.has(row.item)) needed.add(row.item);
     for (const result of index) for (const item of (result.used_by ?? []) as { clause: string; pages: string[] }[]) {
       affected.add(item.clause);
       item.pages.forEach(id => needed.add(id));
     }
+    placed &&= !!item || index.some(result => (result.used_by as unknown[] | undefined)?.length);
   }
+  // As in the current port, what the task names, chooses or changes is a start and a hit that only shares words is shown.
+  const known = (id: string) => ({ id, name: catalog.get(id)!.name!, aliases: catalog.get(id)!.aliases });
+  const everything = [...catalog.keys()].map(known);
+  const written = mentioned([q.goal, ...changed.flatMap(row => [row.item, ...row.joins ?? []])], everything);
+  for (const { id } of written) needed.add(id);
+  const chosen = q.scope.filter(row => row.state === '包含').flatMap(row => owner(row.use) ?? []);
+  const registration = q.registration;
+  const origin = registration?.knowledge;
+  const begun = origin?.starts?.filter(id => catalog.has(id));
+  for (const id of begun ?? []) needed.add(id);
+  const kept = Object.groupBy(registration?.rules ?? [], rule => key(rule.ref).split('/')[0]!);
+  const settled = !!written.length || !origin?.unconfirmed && !!(origin?.starts ?? registration?.rules)?.length ||
+    placed && (!!changed.length || !!chosen.length);
+  const subjects = [...new Set([...written.map(row => row.id), ...chosen, ...begun ?? [],
+    ...changed.flatMap(row => [row.item, ...row.joins ?? []].flatMap(ref => owner(ref) ?? []))])].map(known);
+  const about = (rule: RuleRow) => concerns(rule.text, [rule.controls ?? [], rule.applies_to ?? [], rule.depends_on ?? [], axes(rule.when)].flat(), subjects, everything);
+  // The application that wrote the registration may not have kept its starts. A page then counts as one, unless all it holds is what it says about this task's subject.
+  if (!begun) for (const [id, rules] of Object.entries(kept)) if (catalog.has(id) && !needed.has(id) && !rules!.every(about)) needed.add(id);
+  const own = [...needed].filter(id => catalog.has(id));
+  const context = read('context', { question: q.goal }, settled ? own : undefined);
+  if (!context) return;
+  const hits = context.filter(row => row.via?.length === 1).map(row => row.object);
+  for (const row of context) if (!settled || row.via?.length !== 1) needed.add(row.object);
+  const starts = new Set(settled ? own : hits);
   for (const id of needed) {
     if (!catalog.has(id)) {
       gaps.add('未找到关联页');
@@ -186,6 +211,23 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
       for (const id of [rule.applies_to ?? []].flat()) if (catalog.has(id)) needed.add(id);
       if (rule.approval?.authority && catalog.has(rule.approval.authority)) needed.add(rule.approval.authority);
     }
+  }
+  // Of the hits that no relation reached, only clauses about this task's subject are taken in.
+  const left: string[] = [];
+  for (const id of settled ? new Set([...hits, ...Object.keys(kept)]) : []) if (catalog.has(id) && !needed.has(id)) {
+    const result = read('page', { object: id });
+    if (!result) return;
+    const page = result[0];
+    const said = (page?.clauses as RuleRow[] | undefined ?? []).filter(rule => about(rule) || kept[id]?.some(row => key(row.ref) === key(rule.ref)));
+    if (page?.content && !page.clauses && mentioned([page.content], subjects).length) {
+      gaps.add('未取得完整的用途与条款表');
+      response.findings.push({ object: id, content: page.content, complete: false });
+    }
+    for (const rule of said) {
+      if (reference(rule.ref) !== rule.ref) { response.status = 'version_mismatch'; return; }
+      all.set(rule.ref, rule);
+    }
+    left.push(id);
   }
   const refs = new Set([
     ...[...uses.values(), ...all.values()].flatMap(row => row.evidence),
@@ -221,6 +263,10 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
     for (const ref of evidence.keys()) if (!disclosed.has(ref)) evidence.delete(ref);
     response.findings = [];
   }
+  // Counted once what this reader may not see is gone.
+  const shown = left.map(id => ({ ...known(id), brought: [...all.keys()].filter(ref => key(ref).startsWith(id + '/')).length }))
+    .filter(row => row.brought || hits.includes(row.id));
+  const unproven: Unproven = { ...(shown.length ? { candidates: candidates(q.goal, shown) } : {}), ...(!settled && hits.length ? { unconfirmed: true } : {}) };
   const unique = new Map<string, RuleRow>();
   const registered = new Set(q.registration?.rules.map(rule => rule.ref));
   for (const rule of all.values()) {
@@ -361,8 +407,11 @@ export function prepare(q: Request, send: Send, response: Response, binding?: Bi
   const transition = q.answer ? advance(initial.checkpoint, { ...round, replies: [{ ...step, action: 'answer',
     kind: 'suggestion', value: digest(canonical([q.answer.suggestion, q.answer.evidence])) }] }) : initial;
   response.progress = { ...transition.checkpoint.step, asked };
-  response.findings = [...response.findings, ...choices, ...rules,
-    ...current.results.map(judgment => ({ judgment })), { starts: [...starts], pages: [...pages], evidence: [...evidence.values()] }];
+  // One choice of use may rest on several relations. Each keeps the scope its author wrote and its own basis.
+  const relations = (use: string) => [...uses.values()].filter(row => row.use === use)
+    .map(({ use: _, name: __, ...relation }) => relation);
+  response.findings = [...response.findings, ...choices.map(row => ({ ...row, relations: relations(row.use) })), ...rules,
+    ...current.results.map(judgment => ({ judgment })), { starts: [...starts], pages: [...pages], evidence: [...evidence.values()], ...unproven }];
   response.gaps = [...gaps];
   response.status = gaps.size ? 'partial' : 'ok';
   if (transition.next.some(action => action.kind === 'question')) response.next = { ...step, kind: 'need_user',

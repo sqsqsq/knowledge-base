@@ -1,3 +1,4 @@
+import type { DomainView } from './domain.mjs';
 import type { ProjectionFile, ProjectionKey, QueryProjection } from './enterprise-reading.mjs';
 import type { ProjectionEvent } from './projection.mjs';
 
@@ -52,4 +53,7 @@ export type PublicationReadback = {
     expected: (key: ProjectionKey) => ProjectionFile | undefined;
     query: QueryProjection;
   };
+  /** Judgements served beside the same snapshot. Set only where this target offers them. A group then waits until they read back whole.
+   * `undefined` says that this version holds no judgements. A side that cannot be read throws. */
+  domain?: { expected: (key: ProjectionKey) => DomainView | undefined; query: (key: ProjectionKey) => DomainView | undefined };
 };

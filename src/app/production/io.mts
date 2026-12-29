@@ -1,3 +1,4 @@
+import type { PreparedReading, ReadingPlan, ReadingStore } from '../../ports/layout.mjs';
 import type { Difference, Page } from '../../knowledge/records.mjs';
 import type { Row, Scan, Work } from '../../knowledge/inventory.mjs';
 import type { Program } from '../../knowledge/reconstruction/model.mjs';
@@ -10,6 +11,7 @@ import type { CoveragePreparation } from './coverage-delivery.mjs';
 import type { CoverageViews, reviewSourceCoverage } from './coverage.mjs';
 import type { UseCheckCapture } from '../../ports/use-check.mjs';
 import type { WriteStore } from './write-store.mjs';
+import type { Member as FormalMember, Statement } from '../../knowledge/domain/statement.mjs';
 
 type Step = ReturnType<typeof advance>;
 export type Phase = 'listing' | 'scanning' | 'checking' | 'linking' | 'ready';
@@ -32,6 +34,9 @@ export type Prepared = {
   conventionInput?: string;
   coverage?: CoveragePreparation;
   held?: string[];
+  reading?: PreparedReading;
+  /** Statements that go into K beside the records, by content. */
+  domain?: { id: string; path: string; before: string | null; after: string }[];
   changes: { id: string; path: string; before: string | null; after: string }[];
 };
 export type Target = Task['knowledge'];
@@ -40,6 +45,9 @@ export type Inspection = {
   sources: { id: string; kind: Source['kind']; status: string; commit?: string }[];
   knowledge: Target; gaps: string[]; problems: string[];
 };
+/** Stored in place of a member's names while its content could not be read. No name is spelled this way. */
+export const unreadKey = '?';
+export type KeyCursor = { source: number; cursor: number };
 export type ScanStore = {
   pending(): { task: Task; state: Checkpoint; plan: ScanPlan } | undefined;
   progress(): ScanProgress;
@@ -50,6 +58,16 @@ export type ScanStore = {
   member(source: string, path: string): Member | undefined;
   memberScan(source: number, paths: string[]): Scan;
   project<T>(read: (parts: ScanParts) => T): T;
+  /** Where the rebuildable key lookup stopped, or nothing while the scan itself is unfinished. */
+  keyCursor(): KeyCursor | undefined;
+  saveKeys(from: KeyCursor, next: KeyCursor,
+    rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]): void;
+  unkeyed(limit: number): { source: number; ordinal: number; member: Member }[];
+  rekey(rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]): void;
+  findAll(groups: readonly { id: string; keys: readonly string[] }[]):
+    { group: string; source: number; member: number; path: string; done: boolean; lines: number[][] }[];
+  findKeys(keys: readonly string[], limit: number): { members: number;
+    matches: Map<string, { source: number; path: string; lines: number[] }[]> };
   comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T): T | undefined;
   advance(state: Checkpoint, next: Checkpoint): void;
   include(source: SourceVersion, path: string): void;
@@ -68,7 +86,11 @@ export type Production = {
   conventions?: ConventionChecks;
   authoringAuthority?: string;
   authoringAccess?: ReadonlyMap<string, string>;
+  /** Items whose originals this author may also open by position. */
+  authoringOriginals?: ReadonlySet<string>;
   authoringBlocked?: boolean;
+  /** Set for every command of a managed workspace. Settings kept in the workspace itself then decide nothing. */
+  managed?: boolean;
   trialBlocked?: boolean;
   coverage?(check: Inspection, histories: History[], views?: CoverageViews): ReturnType<typeof reviewSourceCoverage>;
   state: {
@@ -111,7 +133,10 @@ export type Production = {
   knowledge: {
     pages(target: Target): Page[];
     historical(root: string, commit: string, current: string): boolean;
-    patch(target: Target, pages: Page[], changes: Difference[], sources: string[]): Prepared;
+    patch(target: Target, pages: Page[], changes: Difference[], sources: string[], reading?: ReadingPlan, statements?: Statement[]): Prepared;
+    /** Judgements about objects that K holds at this revision, and how to open what it held before. */
+    domain?(target: Target): { statements: Statement[]; problems: { path: string; reason: string }[]; history(ref: string): FormalMember | undefined };
+    reading?: ReadingStore;
     patchIntact(prepared: Prepared): boolean;
     adoption(prepared: Prepared, target: Target, pages: Page[]): {
       result: string; records: { id: string; status: string }[]; commit?: string; base?: string | null;

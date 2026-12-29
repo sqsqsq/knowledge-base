@@ -373,10 +373,13 @@ export function convertPublication(file: string) {
 
 export function ledger(root: string): Ledger {
   const file = join(root,'.kb','publication.sqlite');
-  function open(write: boolean) {
+  function checkActive() {
     if (lstatSync(join(root,'.kb','migrated.json'), { throwIfNoEntry: false })) {
       throw new Problem('stale_input', '原工作区台账已停用，请通过新根重新绑定');
     }
+  }
+  function open(write: boolean) {
+    checkActive();
     const entry = lstatSync(file, { throwIfNoEntry: false });
     if (!entry && !write) return undefined;
     if (entry && !entry.isFile()) throw new Problem('out_of_scope', '台账位置无效');
@@ -461,6 +464,7 @@ export function ledger(root: string): Ledger {
           ? db.prepare('SELECT active FROM pub_scope WHERE scope=?').get(key)?.active as string | null | undefined
           : state.active?.snapshot;
         persist(db,key,before,state,active ?? null);
+        checkActive();
         db.exec('COMMIT');
         return result;
       } finally { db.close(); }

@@ -1,6 +1,7 @@
 import type { EvidenceLocation, Program } from '../knowledge/reconstruction/model.mjs';
 import type { Send } from './legacy-reading.mjs';
 import type { SendV2 } from './reading.mjs';
+import type { OpenDomain } from './domain.mjs';
 import type { Fact, Row } from '../knowledge/inventory.mjs';
 import type { Claim } from '../knowledge/revisions.mjs';
 import type { Publication } from '../publication/contracts.mjs';
@@ -32,13 +33,14 @@ export type Ports = {
   };
   sourceCoverage?: SourceCoverageHost;
   useFeedback?: UseFeedbackPort;
-  authoring?: { identity: AuthoringIdentity };
+  authoring?: { identity: AuthoringIdentity; /** Whose review decides on judgements about objects, and for which scopes. */ domain?: { review: string; spaces: readonly string[] } };
   mapping?: (input: Investigation) => Claim[];
   guidance?: (input: Investigation) => Advice[];
   semantics?: Vocabulary;
   fieldRoutes?: FieldRoute[];
   provider?: Send;
   providerV2?: SendV2;
+  providerDomain?: OpenDomain;
   queryTarget?: string;
   publication?: Publication;
 };

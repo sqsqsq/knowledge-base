@@ -2,10 +2,11 @@ import { changes, list, object, registration, scopes, text, type Binding, type C
   type Registration, type RuleRow, type Scope } from './legacy/consume-contract.mjs';
 import { date, object as fields, scalar, type Inputs } from '../../knowledge/model/semantics.mjs';
 import type { Checkpoint, Intent, Reply, Step } from '../../investigation/advance.mjs';
-import type { RuleContextV2 } from '../../ports/reading.mjs';
+import type { CandidateState, CoverageV2, ReadStatus, RuleContextV2 } from '../../ports/reading.mjs';
 import { validKnownAt } from '../../shared/reading-time.mjs';
 
 import { consumeV2 } from '../../ports/access.mjs';
+import type { DomainStarts } from './domain-starts.mjs';
 
 export { consumeV2 };
 
@@ -82,10 +83,19 @@ export type ConsumeRequestV2 = {
   progress?: Step;
   suggestion?: Step & { action: string; text: string; evidence: string[] };
   actual?: Actual;
+  /** Entries found through `domainV`, only where that was negotiated. They name places to start. They choose no use and change nothing else. */
+  domainStarts?: DomainStart[];
 };
+/** `via` repeats the question that led to `ref`, without its envelope. The reader asks it again before anything rests on the entry. */
+export type DomainStart = { ref?: string; via: { op: 'lookup' | 'parents' | 'members' | 'successors'; [field: string]: unknown } };
 
 export type ConsumeRegistrationV2 = Omit<Registration, 'rules'> & { rules: (RuleRow & { context?: RuleContextV2 })[] };
 
+/** How the discovery search ended. It is not evidence for or against any business fact. */
+export type SearchSummary = {
+  status: ReadStatus; coverage: CoverageV2['state']; candidateState?: CandidateState;
+  action: 'retry' | 'rebind' | 'refine' | 'resolve' | 'continue' | 'stop';
+};
 export type ConsumeResponseV2 = {
   v: typeof consumeV2;
   requestId: string | null;
@@ -96,6 +106,7 @@ export type ConsumeResponseV2 = {
   snapshot: string | null;
   findings: unknown[];
   gaps: string[];
+  search?: SearchSummary;
   progress?: Step;
   next: Intent | null;
   check?: Record<string, unknown>;
@@ -106,8 +117,14 @@ export type ConsumeResponseV2 = {
     stop: string;
   };
   registration?: ConsumeRegistrationV2;
+  domain?: DomainStarts;
   grounding?: { authority: string; complete: boolean; items: { id: string; digest: string }[] };
 };
+
+const envelope = ['domainV', 'requestId', 'target', 'snapshot', 'pageSize', 'cursor'];
+const domainStart = (value: DomainStart) => object(value) && Object.keys(value).every(key => key === 'ref' || key === 'via') &&
+  (value.ref === undefined || text(value.ref)) && object(value.via) && ['lookup', 'parents', 'members', 'successors'].includes(value.via.op) &&
+  !envelope.some(key => Object.hasOwn(value.via, key));
 
 function step(value: Step) {
   return object(value) && text(value.item) && text(value.input) && Number.isSafeInteger(value.revision) && value.revision >= 0;
@@ -135,6 +152,8 @@ export function validV2(q: ConsumeRequestV2) {
       q.task !== undefined && !text(q.task) || q.snapshot !== undefined && !text(q.snapshot) ||
       q.knownAt !== undefined && !validKnownAt(q.knownAt) || q.eventAt !== undefined && !date(q.eventAt) ||
       q.progress !== undefined && !step(q.progress) ||
+      q.domainStarts !== undefined && (q.op !== 'prepare' || !Array.isArray(q.domainStarts) || !q.domainStarts.length ||
+        q.domainStarts.length > 16 || !q.domainStarts.every(domainStart)) ||
       q.suggestion !== undefined && (!step(q.suggestion) || !text(q.suggestion.action) ||
         !text(q.suggestion.text) || !list(q.suggestion.evidence)) ||
       q.values !== undefined && (!fields(q.values) || !Object.values(q.values).every(value => scalar(value) ||
@@ -142,7 +161,7 @@ export function validV2(q: ConsumeRequestV2) {
           scalar(value.value) && text(value.unit)))) return false;
   const allowed = ['v', 'requestId', 'target', 'task', 'op', 'goal', 'purpose', 'snapshot', 'knownAt', 'eventAt',
     'changes', 'scope', 'values', 'progress', 'suggestion'];
-  if (q.op !== 'prepare') allowed.push('actual');
+  allowed.push(q.op === 'prepare' ? 'domainStarts' : 'actual');
   if (q.op === 'verify') allowed.push('stage');
   return Object.keys(q).every(key => allowed.includes(key)) && (q.op === 'prepare' ||
     (q.op === 'receive' || q.stage === 'input' || q.stage === 'artifact') && !!q.actual && validActual(q.actual));

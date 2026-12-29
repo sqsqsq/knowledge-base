@@ -16,6 +16,19 @@ const uniq = <T,>(items: readonly T[]) => [...new Set(items)];
 const fields = (row: ProjectedMember) => row.payload.field ? row.member.page + '.' + row.payload.field.name : undefined;
 
 export class ProjectionMismatch extends Error {}
+
+/** Only a well-formed answer for the bound view can describe candidates. Everything else is a channel state. */
+function candidateAnswer(value: unknown, key: Pick<ProjectionView, 'target' | 'audience' | 'snapshot'>):
+    { refs: string[]; complete: boolean } | { failed: 'unavailable' | 'denied' | 'version_mismatch' } {
+  if (typeof value !== 'object' || value === null) return { failed: 'unavailable' };
+  const row = value as Record<string, unknown>;
+  if ('status' in row) return { failed: row.status === 'denied' || row.status === 'version_mismatch' ? row.status : 'unavailable' };
+  if (row.target !== key.target || row.audience !== key.audience) return { failed: 'unavailable' };
+  if (row.snapshot !== key.snapshot) return { failed: 'version_mismatch' };
+  if (!Array.isArray(row.refs) || !row.refs.every(ref => typeof ref === 'string' && ref) ||
+      row.complete !== undefined && typeof row.complete !== 'boolean') return { failed: 'unavailable' };
+  return { refs: row.refs, complete: row.complete !== false };
+}
 type Entry<T> = { key: string; row: T };
 function page<T>(rows: Entry<T>[], after: string, count: number | undefined, gaps: string[] = []): Slice<T> {
   const size = count ?? 25;
@@ -28,7 +41,7 @@ function page<T>(rows: Entry<T>[], after: string, count: number | undefined, gap
 export function enterpriseIndex(view: PublishedView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
   const { exact: exactChannel, search: searchChannel, commitment, withdrawn: withheld, ...metadata } = view;
   return projectionIndex(metadata, access, backend, candidates && (request =>
-    searchChannel === 'verified' ? candidates(request) : undefined));
+    searchChannel === 'verified' ? candidates(request) : { status: 'unavailable' }));
 }
 
 export function projectionIndex(view: ProjectionView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
@@ -133,14 +146,21 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
   function search(request: RequestV2<'search'>, after: string): Slice<ItemsV2['search']> {
     const terms = tokens(request.question).slice(0, 32);
     let rows: ProjectedMember[];
+    let partial = false;
     if (candidates) {
-      const result = candidates({ ...key, question: request.question, types: request.filters?.types });
-      rows = result && result.target === key.target && result.audience === key.audience && result.snapshot === key.snapshot
-        ? catalog(result.refs).filter(row => result.refs.includes(row.member.id) || result.refs.includes(row.member.ref)) : [];
+      const result: unknown = candidates({ ...key, question: request.question, types: request.filters?.types });
+      const answer = candidateAnswer(result, key);
+      if ('failed' in answer) return { items: [], gaps: [], failed: answer.failed };
+      const { refs } = answer;
+      rows = refs.length ? catalog(refs).filter(row => refs.includes(row.member.id) || refs.includes(row.member.ref)) : [];
+      partial = !answer.complete || !restricted && refs.some(ref => !rows.some(row => row.member.id === ref || row.member.ref === ref));
     } else rows = terms.length ? visible(found(select({ kind: 'search', terms, types: request.filters?.types }))) : [];
     const items = rows.filter(row => !request.filters?.types || request.filters.types.includes(row.member.type)).map(row =>
       ({ key: row.member.id, row: { ...row.member, source: 'indexed_content' as const } }));
-    return page(items, after, request.pageSize, [...listGaps(), hint]);
+    // A limited reader cannot be told whether nothing matched or something was withheld.
+    const candidateState = partial || incomplete || !items.length && (restricted || rows.length > 0) ? 'limited' as const :
+      items.length ? 'hits' as const : 'empty' as const;
+    return { ...page(items, after, request.pageSize, [...listGaps(), hint]), candidateState };
   }
 
   function dependencyKeys(root: string) {

@@ -3,13 +3,15 @@ import { authoringIdentity, exploreTaskSources, investigate, listTasks, loadWrit
 import type { ExplorationAuthority } from './exploration.mjs';
 import { canonical, Problem } from '../../shared/values.mjs';
 import { choices } from '../../access/judge.mjs';
+import { organize, parseOrganize } from '../organize.mjs';
+import type { Page, RecordPage } from '../../knowledge/records.mjs';
 import type { Ports } from '../../ports/workspace.mjs';
 import type { Inspection, Production } from './io.mjs';
 import { draftWrite, recoverWrite, writeTask } from './write-service.mjs';
 import type { WriteDraftQuery } from '../../ports/authoring.mjs';
 import type { WriteOutputOptions } from './write-output.mjs';
 import { useCheckV, type UseCheckPage } from '../../ports/use-check.mjs';
-import { handoffCompareV } from '../../ports/workspace-version.mjs';
+import { domainWriteV, handoffCompareV, layoutV, proseV, workingV } from '../../ports/workspace-version.mjs';
 
 
 export type Migration = { from: string; identity: string; apply: boolean; stopped: boolean; rollback: boolean };
@@ -27,6 +29,10 @@ export type WorkspaceRuntime = {
   sameRoot(old: string, candidate: string): boolean;
   retired(): boolean;
   migrate(options: Migration): Operation;
+  /** Cuts formal records to what one audience may read, by the rules of the machine projection. */
+  audience?: (pages: Page[], visible: ReadonlySet<string>) => RecordPage[];
+  /** Set by a managed host that discloses only part of K to this caller. */
+  readable?: readonly string[];
   publish?: (source: Knowledge, selection: Selection) => Operation;
   verify?: (selection: Selection) => Operation;
 };
@@ -65,6 +71,7 @@ function changes({ sameRoot }: WorkspaceRuntime, current: Registration | undefin
     knowledge: current?.knowledge ? null : mapping.knowledge ?? null,
     authoring: mapping.authoring === undefined || canonical(mapping.authoring) === canonical(current?.authoring) ?
       undefined : mapping.authoring,
+    ...(mapping.domain === undefined || canonical(mapping.domain) === canonical(current?.domain) ? {} : { domain: mapping.domain }),
   };
 }
 
@@ -72,8 +79,8 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
   const { version, ports, production } = runtime;
   const details = {
     version, runtime: runtime.runtime, capabilities: ['init', 'status', 'doctor', 'build', 'resume', 'read', 'submit',
-      ...(production.state.write ? ['write'] : []), 'try-read', 'review', 'prepare', 'ask', 'judge', 'migrate'],
-    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified', useCheckV, handoffCompareV,
+      ...(production.state.write ? ['write'] : []), 'try-read', 'review', 'prepare', ...(production.knowledge.reading ? ['organize'] : []), 'ask', 'judge', 'migrate'],
+    parsers: ['JavaScript/TypeScript', 'Python AST', 'Markdown'], hosts: 'unverified', useCheckV, handoffCompareV, proseV, workingV, layoutV, domainWriteV,
   };
   const { command, apply } = action;
   if (command === 'migrate' && action.migration) return runtime.migrate(action.migration);
@@ -99,6 +106,14 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     }
     const check = runtime.inspect(current);
     const context = { current, check, version, ports, io: production };
+    if (command === 'organize') {
+      const { knowledge: io } = production;
+      if (!io.reading || !runtime.audience) throw new Problem('unavailable', '当前工作区未接入阅读组织');
+      if (!current.knowledge) throw new Problem('invalid_arguments', '请先登记知识目标');
+      const target = { ...check.knowledge, root: check.knowledgeRoot };
+      return organize({ target, pages: io.pages(target), reading: io.reading, patch: io.patch, audience: runtime.audience, allowed: runtime.readable,
+        roots: [...check.sourceRoots.values()] }, parseOrganize(input ?? ''));
+    }
     if (command === 'publish' || command === 'verify') {
       if (!action.target || command === 'publish' && !action.publishRevision ||
           command === 'verify' && (!!action.publishRevision === !!action.manifest || action.items?.length && action.items.length > 1)) {
@@ -137,7 +152,7 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     return { ...report, result: 'configuration_conflict', gaps: ['既有来源或知识目标被移除或改写'], next: '请保留原登记并核对新增项' };
   }
   if (!apply) return { ...report, result: 'preview', changes: plan, next: '请核对范围后明确授权应用' };
-  if (!plan.create && !plan.sources.length && !plan.knowledge && plan.authoring === undefined) {
+  if (!plan.create && !plan.sources.length && !plan.knowledge && plan.authoring === undefined && plan.domain === undefined) {
     return { ...report, result: 'unchanged', changes: plan, next: 'doctor' };
   }
   const identity = current?.workspace ?? production.state.newId();
@@ -146,6 +161,7 @@ export function workspace(runtime: WorkspaceRuntime, action: WorkspaceAction, in
     sources: [...(current?.sources ?? []), ...plan.sources],
     knowledge: current?.knowledge ?? plan.knowledge ?? undefined,
     authoring: plan.authoring === undefined ? current?.authoring : plan.authoring,
+    domain: plan.domain === undefined ? current?.domain : plan.domain,
   };
   runtime.save(previous, JSON.stringify(registration, null, 2) + '\n');
   return { ...report, workspace: identity, result: 'applied', changes: plan, next: 'doctor' };

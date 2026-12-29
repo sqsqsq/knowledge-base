@@ -11,8 +11,9 @@ export type RuleRow = Clause & { ref: string; applies_to?: string | string[]; co
 export type Issue = { id: string; topic: string; disposition: 'use' | 'exclude' | 'pending'; scope: string;
   clauses: string[]; basis: string; version: string; reason: string; unresolved: string[]; options: string[];
   owner: string; affects: string[]; decision?: string; choice?: string };
-export type Registration = { knowledge: { target: string; snapshot: string }; scope: Scope[]; changes: Change[];
-  rules: RuleRow[]; items: Issue[] };
+/** Which version was read, from which objects, and whether words alone led to them. Made before 0.14.1, it does not say from where. */
+export type Origin = { target: string; snapshot: string; starts?: string[]; unconfirmed?: true };
+export type Registration = { knowledge: Origin; scope: Scope[]; changes: Change[]; rules: RuleRow[]; items: Issue[] };
 export type Decision = { id: string; item: string; authority: string; choice: string; scope: string;
   from: string; until?: string | null; kind: 'approved' | 'temporary'; disposition?: 'use' | 'exclude' };
 export type Binding = { task: string; at: string; decisions?: Decision[]; requirements?: Decision[];

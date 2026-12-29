@@ -23,6 +23,12 @@ export function runScan(io: Production, task: Task, store: ScanStore, start: Che
     const fixed = task.sources[source]!;
     io.sources.recheck(task, fixed, { ...start, source });
   }
+  // A task over K alone has nothing to list, extract or recheck.
+  if (state.phase === 'listing' && !task.sources.length) {
+    const next: Checkpoint = { phase: 'linking', source: 0, cursor: 0 };
+    store.advance(state, next);
+    state = next;
+  }
   while (state.phase !== 'ready') {
     check();
     const fixed = task.sources[state.source];

@@ -9,6 +9,8 @@ import type { ScopedRead } from '../../app/production/io.mjs';
 import { revisions, type Candidate } from '../../knowledge/reconstruction/revisions.mjs';
 import { formalEditKey, formalEdits, submissionDependencies, type WriteBatch, type WriteGroupReceipt, type WriteGuard,
   type WriteReceipt, type WriteStore } from '../../app/production/write-store.mjs';
+import { superseded, type CarryResult } from '../../app/production/working-memory.mjs';
+import { proposed, settled, type DomainResult, type Proposal } from '../../app/production/domain-proposals.mjs';
 import { retired } from './registration.mjs';
 
 const schema = `
@@ -24,7 +26,8 @@ const schema = `
   );
 `;
 
-function transaction<T>(db: DatabaseSync, write: () => T): T {
+/** The stop mark is set while this database is locked. Whoever began earlier and saves later finds it here. */
+function transaction<T>(root: string, db: DatabaseSync, write: () => T): T {
   db.exec('BEGIN IMMEDIATE');
   try {
     if (empty(db)) db.exec(schema);
@@ -42,6 +45,7 @@ function transaction<T>(db: DatabaseSync, write: () => T): T {
       `);
     }
     const outcome = write();
+    if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
     db.exec('COMMIT');
     return outcome;
   } catch (error) {
@@ -54,6 +58,7 @@ function open(root: string, write: boolean, create = false) {
   const path = join(root, '.kb', 'tasks.sqlite');
   const file = lstatSync(path, { throwIfNoEntry: false });
   if (!file && !create) return undefined;
+  if (!file && retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
   if (file && !file.isFile()) throw new Problem('out_of_scope', '任务库必须是工作区内的普通文件');
   const db = new DatabaseSync(path, { readOnly: !write });
   db.exec('PRAGMA busy_timeout = 5000');
@@ -114,8 +119,7 @@ export function savePreparation(root: string, observed: History | History[], pre
   const steps = histories.map(row => advance(row).next);
   const db = open(root, true)!;
   try {
-    transaction(db, () => {
-      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+    transaction(root, db, () => {
       for (const [index, history] of histories.entries()) {
         const current = get(db, task.workspace, task.task, history.task.item, history.task);
         const expected = steps[index]!;
@@ -136,7 +140,7 @@ export function savePreparation(root: string, observed: History | History[], pre
 export function createTask(root: string, task: Task, plan?: ScanPlan) {
   const db = open(root, true, true)!;
   try {
-    transaction(db, () => {
+    transaction(root, db, () => {
       const owner = db.prepare('SELECT workspace FROM tasks LIMIT 1').get();
       if (owner && owner.workspace !== task.workspace) throw new Problem('out_of_scope', '任务库属于另一工作区');
       db.prepare('INSERT INTO tasks VALUES (?,?,?)').run(task.task, task.workspace, JSON.stringify(task));
@@ -246,7 +250,7 @@ export function taskIds(root: string, workspace: string, id?: string) {
 export function record(root: string, task: Task, observation: Observation) {
   const db = open(root, true)!;
   try {
-    return transaction(db, () => {
+    return transaction(root, db, () => {
       const history = get(db, task.workspace, task.task, task.item, task);
       if (!history.observations.some(entry => entry.id === observation.id)) {
         db.prepare('INSERT INTO observations VALUES (?,?,?,?)').run(task.task, task.item, observation.id, JSON.stringify(observation));
@@ -264,7 +268,7 @@ export function submit(
 ) {
   const db = open(root, true)!;
   try {
-    return transaction(db, () => {
+    return transaction(root, db, () => {
       const history = get(db, task.workspace, task.task, task.item, task);
       const before = advance(history);
       const existing = db.prepare('SELECT revision FROM submissions WHERE task=? AND key=?').get(task.task, proposal.key);
@@ -293,7 +297,35 @@ function writeReceipt(db: DatabaseSync, task: string, request: string): WriteRec
   return row && JSON.parse(row.data as string) as WriteReceipt;
 }
 
+function writeReceipts(db: DatabaseSync, task: string): WriteReceipt[] {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='write_receipts'").get()) return [];
+  return db.prepare('SELECT data FROM write_receipts WHERE task=? ORDER BY rowid').all(task).map(row => JSON.parse(row.data as string) as WriteReceipt);
+}
+
 export function readWrite(root: string, workspace: string, task: string, request: string) {
+  return fromReceipts(root, workspace, task, db => writeReceipt(db, task, request));
+}
+
+export function listWrites(root: string, workspace: string, task: string) {
+  return fromReceipts(root, workspace, task, db => {
+    const chain = new Set<string>();
+    const read = db.prepare(`SELECT json_extract(data, '$.incremental.previous') AS previous,
+      (SELECT json_group_array(json_extract(value, '$.id')) FROM json_each(data, '$.sources')) AS sources FROM tasks WHERE id=? AND workspace=?`);
+    let registered: Set<string> | undefined;
+    for (let id: string | null | undefined = task; id && !chain.has(id);) {
+      const row = read.get(id, workspace);
+      const sources = JSON.parse(row?.sources as string ?? '[]') as string[];
+      registered ??= new Set(sources);
+      // What an earlier task noted about a source that is no longer registered stays there.
+      if (!sources.every(source => registered!.has(source))) break;
+      chain.add(id);
+      id = row?.previous as string | null | undefined;
+    }
+    return [...chain].map(id => ({ task: id, receipts: writeReceipts(db, id) }));
+  }) ?? [];
+}
+
+function fromReceipts<T>(root: string, workspace: string, task: string, select: (db: DatabaseSync) => T) {
   function read(recovery: boolean) {
     const db = open(root, recovery);
     if (!db) return undefined;
@@ -301,7 +333,7 @@ export function readWrite(root: string, workspace: string, task: string, request
       db.exec('BEGIN');
       if (empty(db)) return undefined;
       taskRow(db, workspace, task, true);
-      return writeReceipt(db, task, request);
+      return select(db);
     } finally {
       db.close();
     }
@@ -319,8 +351,7 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
   const db = open(root, true);
   if (!db) throw new Problem('invalid_arguments', '任务不存在');
   try {
-    return transaction(db, () => {
-      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
+    return transaction(root, db, () => {
       taskRow(db, workspace, task, true);
       const existing = writeReceipt(db, task, request);
       if (existing) {
@@ -346,6 +377,24 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
         return expected.input !== now.input || expected.revision !== now.revision;
       }
       const groups = new Map<string, WriteGroupReceipt>();
+      // Two sessions may answer the same open question. The later one has to look again.
+      const replaced = batch.groups.some(group => group.carries?.some(row => row.carry?.replaces)) ? superseded(writeReceipts(db, task)) : new Set<string>();
+      function carried(rows: CarryResult[] | undefined, accepted: boolean) {
+        return rows && { carries: rows.map((row): CarryResult => {
+          if (row.status !== 'recorded') return row;
+          const { id, group, carry } = row;
+          if (!accepted) return { id, group, status: 'blocked', reason: '同组判断未保存' };
+          if (carry?.replaces && replaced.has(carry.replaces)) return { id, group, status: 'stale_input', reason: '所接续的问题已有更新，请重新查看 /working' };
+          if (carry?.replaces) replaced.add(carry.replaces);
+          return row;
+        }) };
+      }
+      const proposals = batch.groups.some(group => group.domain) ? proposed(writeReceipts(db, task)) : new Map<string, Proposal>();
+      function judged(rows: DomainResult[] | undefined, accepted: boolean) {
+        if (accepted) for (const { status, proposal } of rows ?? []) if (status === 'recorded' && proposal) proposals.set(proposal.statement.id, proposal);
+        return rows && { domain: accepted ? rows : rows.map((row): DomainResult =>
+          settled(row) ? { id: row.id, group: row.group, status: 'blocked', reason: '同组判断未保存' } : row) };
+      }
       const complete = new Set<string>();
       const insert = db.prepare('INSERT INTO submissions VALUES (?,?,?,?,?,?)');
       const edits = formalEdits(batch.baseline ?? []);
@@ -390,13 +439,21 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
         const { id, items } = group;
         if (groups.has(id)) throw new Problem('invalid_arguments', '编写组号重复');
         const steps: WriteGuard[] = [];
-        if (items.some(item => item.status !== 'saved' && item.status !== 'unchanged')) {
-          groups.set(id, { id, items, steps, gaps: group.gaps });
+        const aside = { ...carried(group.carries, false), ...judged(group.domain, false) };
+        if (items.some(item => item.status !== 'saved' && item.status !== 'unchanged') || group.domain?.some(row => !settled(row))) {
+          groups.set(id, { id, items, steps, gaps: group.gaps, ...aside });
           continue;
         }
         if (group.requires?.some(parent => !complete.has(parent))) {
           groups.set(id, { id, items: items.map(item => ({ ...item, ref: undefined, status: 'blocked',
-            reason: '前序变更未保存' })), steps });
+            reason: '前序变更未保存' })), steps, ...aside });
+          continue;
+        }
+        const overtaken = group.domain?.find(({ status, proposal }) => status === 'recorded' && proposal && proposals.get(proposal.statement.id)?.digest !== proposal.seen);
+        if (overtaken) {
+          groups.set(id, { id, steps, ...carried(group.carries, false), items: items.map(item => ({ ...item, ref: undefined, status: 'blocked', reason: '同组的领域判断已过期' })),
+            domain: group.domain!.map(row => ({ id: row.id, group: id, status: row === overtaken ? 'stale_input' : 'blocked',
+              reason: row === overtaken ? '另一会话刚写了同一判断，请从 review --section /domain 重新取得' : '同组的其他判断已过期' })) });
           continue;
         }
         const stale = group.guards.map(expected => ({ expected, current: current(expected.item) }))
@@ -404,7 +461,7 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
         if (stale.length) {
           const changed = new Set(stale.map(pair => pair.expected.item));
           const named = items.some(item => item.item !== undefined && changed.has(item.item));
-          groups.set(id, { id, steps, stale, items: items.map((item, index) => {
+          groups.set(id, { id, steps, stale, ...aside, items: items.map((item, index) => {
             const affected = named ? !!item.item && changed.has(item.item) : index === 0;
             return { ...item, ref: undefined, status: affected ? 'stale_input' : 'blocked',
               reason: affected ? '工作项的材料或修订已变化' : '同组的其他变更已过期' };
@@ -413,7 +470,7 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
         }
         const conflict = conflictingItem(group);
         if (conflict) {
-          groups.set(id, { id, steps, items: items.map(item => ({ ...item, ref: undefined,
+          groups.set(id, { id, steps, ...aside, items: items.map(item => ({ ...item, ref: undefined,
             status: item.item === conflict ? 'stale_input' : 'blocked',
             reason: item.item === conflict ? '正式维护位置已变化，请按当前授权核对评审' : '同组的其他变更已过期',
           })) });
@@ -432,7 +489,7 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
           steps.push(step);
           latest.set(item, step);
         }
-        groups.set(id, { id, items, steps, gaps: group.gaps });
+        groups.set(id, { id, items, steps, gaps: group.gaps, ...carried(group.carries, true), ...judged(group.domain, true) });
         complete.add(id);
       }
       const receipt = { request, at, input, scope, frame, access,
@@ -442,7 +499,6 @@ export function commitWrite(root: string, batch: WriteBatch): ReturnType<WriteSt
       )`);
       const data = JSON.stringify(receipt);
       db.prepare('INSERT INTO write_receipts VALUES (?,?,?)').run(task, request, data);
-      if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
       return { receipt: JSON.parse(data) as WriteReceipt, replay: false };
     });
   } finally {

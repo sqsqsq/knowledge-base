@@ -56,8 +56,10 @@ test('the two packages have one version record and work without the development 
   assert.equal(meta(w).useCheckV, capabilities.useCheckV);
   assert.equal(meta(w).handoffCompareV, 1);
   assert.equal(meta(w).handoffCompareV, capabilities.handoffCompareV);
-  assert.ok(meta(w).commands.includes('try-read'));
-  for (const authoring of ['useCheckV', 'handoffCompareV']) {
+  for (const command of ['try-read', 'organize']) assert.ok(meta(w).commands.includes(command));
+  for (const added of ['proseV', 'workingV', 'layoutV', 'domainWriteV']) assert.deepEqual([meta(w)[added], capabilities[added]], [1, 1], added);
+  assert.deepEqual([meta(w).domainV, meta(a).domainV, accessCapabilities.domainV], [1, 1, 1]);
+  for (const authoring of ['useCheckV', 'handoffCompareV', 'proseV', 'workingV', 'layoutV', 'domainWriteV']) {
     assert.ok(!Object.hasOwn(meta(a), authoring));
     assert.ok(!Object.hasOwn(accessCapabilities, authoring));
   }

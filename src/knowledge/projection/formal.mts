@@ -1,6 +1,6 @@
-import { conditionKeys, object, unique, type Priority } from '../model/semantics.mjs';
+import { unique, type Priority } from '../model/semantics.mjs';
 import { citations, dependencies, effectReferences } from '../ownership.mjs';
-import { approvals, clauseUse, precedence, ruleInput } from './clauses.mjs';
+import { approvals, axes, clauseKeys, clauseUse, openQuestions, precedence, ruleInput, structuredUses } from './clauses.mjs';
 import type { Clause, Field, RecordPage } from '../records.mjs';
 import type { EdgeV2, MemberV2, RuleContextV2, RuleV2 } from '../../ports/reading.mjs';
 import type { FormalIdentity, FormalMember, FormalOrigin, ProjectedPayload,
@@ -12,13 +12,6 @@ import { clauseId, fieldId, identities, localId } from './formal-identity.mjs';
 type References = { found: FormalIdentity[]; complete: boolean; hidden: boolean };
 const list = (value: string | string[] | undefined | null) => typeof value === 'string' ? [value] : value ?? [];
 const lex = (value: string) => value.normalize('NFKC').trim();
-const axes = (value: unknown) => [...conditionKeys(value), ...structuredUses(value)];
-const structuredUses = (value: unknown): string[] => {
-  if (!object(value)) return [];
-  return Object.entries(value).flatMap(([key, item]) => key === 'all' || key === 'any' ?
-    Array.isArray(item) ? item.flatMap(structuredUses) : [] : key === 'not' ? structuredUses(item) : key === 'use' ?
-      [item].flat().filter((id): id is string => typeof id === 'string') : []);
-};
 
 export function* projectFormal(source: ProjectionSource, state: ProjectionState, { restricted: scoped }: {
   restricted: boolean;
@@ -74,14 +67,12 @@ export function* projectFormal(source: ProjectionSource, state: ProjectionState,
     return [...list(declaration?.authority), ...declaration?.uses ?? [], ...axes(declaration?.when)];
   };
   function contextFor(record: RecordPage, clause: Clause) {
-    const keys = unique([...axes(record.within), ...axes(record.when), ...axes(clause.within), ...axes(clause.when),
-      ...clause.depends_on ?? [], ...clause.premises ?? []]);
+    const keys = clauseKeys(record, clause);
     const conditions = Object.fromEntries(Object.entries(record.conditions ?? {}).filter(([key, item]) =>
       record.claims?.length === 1 || keys.includes(key) || !!item.of && keys.includes(item.of)));
     const declared = record.premises?.filter(item => clause.premises?.includes(item.id) ||
       clause.premises?.includes(localId(record.id, item.id))) ?? [];
-    const unknown = (record.unknown ?? []).filter(item => typeof item === 'string' ||
-      (item.affects ?? []).some(id => id === clause.id || id === clauseId(record, clause) || keys.includes(id)));
+    const unknown = openQuestions(record, clause);
     const citations = [...declared.flatMap(item => item.evidence ?? []),
       ...unknown.flatMap(item => typeof item === 'string' ? [] : item.evidence ?? [])];
     const conditionsRefs = Object.entries(conditions).flatMap(([id, condition]) => [id, ...list(condition.of)]);

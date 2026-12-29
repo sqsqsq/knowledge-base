@@ -18,7 +18,7 @@ export type RecordEdit = {
   before: string;
   evidence: string[];
   reason: string;
-  /** Missing change withdraws this member. */
+  /** Missing change withdraws this member. An empty one ends an earlier withdrawal. */
   change?: { name?: string; text?: string; value?: string; unit?: string; to?: string; rel?: string };
 };
 
@@ -30,7 +30,8 @@ function recordEdits(previous: RecordEdit[] = [], incoming: RecordEdit[] = []) {
   for (const edit of incoming) {
     const key = editKey(edit);
     const prior = edits.get(key);
-    if (prior?.before === edit.before && prior.change && edit.change) {
+    if (edit.change && !Object.keys(edit.change).length) edits.delete(key);
+    else if (prior?.before === edit.before && prior.change && edit.change) {
       const change = { ...prior.change, ...edit.change };
       if (edit.change.text === undefined && (edit.change.value !== undefined || edit.change.unit !== undefined ||
           edit.change.to !== undefined || edit.change.rel !== undefined)) delete change.text;

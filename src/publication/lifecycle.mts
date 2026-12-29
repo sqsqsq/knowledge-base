@@ -3,7 +3,7 @@ import { canonical, digest, Problem } from '../shared/values.mjs';
 import { assemble as assemblePage } from '../access/fragments.mjs';
 import type { Manifest, Page, Piece, Platform } from '../ports/legacy-reading.mjs';
 import type { ReadbackRequest, SearchReadback } from '../ports/publication.mjs';
-import { checkProjection } from './projection-readback.mjs';
+import { checkDomain, checkProjection } from './projection-readback.mjs';
 import { allowedObjects, blocked, canonicalScope, index, contents, inFlight, NeedsPublicationContext, plan, projection, signature, superseded } from './plan.mjs';
 import type { Candidate, ChangeRequest, Content, Delivery, FormalPublicationSource, FormalReader, Group, LedgerSelection,
   Observation, Plan, Publication, PublicationSelection, Receipt, Request, State, Target } from './contracts.mjs';
@@ -103,7 +103,7 @@ function checkChannels(target: Target, query: ReadbackRequest, withdrawn: string
       (result.coverage as string[]).includes(item))) {
       const projection = readback.projection;
       const digest = projection && checkProjection(projection, query, { allowed: allowedObjects(target), withdrawn }, previousSnapshot);
-      if (!projection || digest) {
+      if ((!projection || digest) && (!readback.domain || checkDomain(readback.domain, query))) {
         observation.exact = 'visible';
         observation.exactProof = result.proof;
         observation.projectionSnapshot = result.projectionSnapshot;

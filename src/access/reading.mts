@@ -100,6 +100,10 @@ function response(op: ReadOp, value: unknown) {
         .includes(value.status as string) ||
       (value.coverage.state === 'more') !== text(value.nextCursor)) return false;
   const ok = value.status === 'ok' || value.status === 'partial' || value.status === 'no_match';
+  const state = value.candidateState;
+  if (state !== undefined && (op !== 'search' || !ok || !['hits', 'empty', 'limited'].includes(state as string) ||
+      state === 'hits' && !value.items.length ||
+      state === 'empty' && (value.items.length > 0 || value.coverage.state === 'more' || value.coverage.restricted === true))) return false;
   if (!ok) return true;
   if (!text(value.snapshot) || value.status === 'no_match' && (value.items.length || value.coverage.state !== 'complete') ||
       value.status === 'ok' && (!value.items.length || value.gaps.length) ||
@@ -154,7 +158,7 @@ export function readerV2(send: SendV2): ReadV2 {
   };
 }
 
-export function readScope(request: RequestV2) {
-  const { requestId: _id, cursor: _cursor, ...scope } = request as RequestV2 & { cursor?: string };
+export function readScope(request: object) {
+  const { requestId: _id, cursor: _cursor, ...scope } = request as { requestId?: string; cursor?: string };
   return canonical(scope);
 }

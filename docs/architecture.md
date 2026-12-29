@@ -1,6 +1,6 @@
 # Knowledge Base 系统架构 · 4+1 视图
 
-[v3.11 整体架构与 4+1 视图](v311/architecture.md)（待实施） · [复用、重构与新增](v311/implementation-map.md) · [设计总览](v311/README.md)
+[v3.12 企业领域模型与知识演进](v312/README.md) · [v3.11 整体架构与 4+1 视图](v311/architecture.md) · [复用、重构与新增](v311/implementation-map.md) · [设计总览](v311/README.md)
 
 **[v3.9 设计](v39/README.md)　｜　[0.10.0 正式归档已验证](v39/acceptance.md#0.10.0-正式归档已验证)　｜　[0.9.0 正式基线](v38/acceptance.md#0.9.0-正式归档已验证)**
 

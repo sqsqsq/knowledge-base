@@ -12,6 +12,9 @@ import { workspaceContext, type WorkspaceRuntime } from '../app/production/works
 import { evidenceSource, storedEvidence, type AcceptedReplacement } from '../knowledge/merge.mjs';
 import { excerpt } from '../knowledge/reconstruction/evidence.mjs';
 import type { EvidenceLocation } from '../knowledge/reconstruction/model.mjs';
+import { revisions } from '../knowledge/reconstruction/revisions.mjs';
+import type { Rule } from '../knowledge/reconstruction/rules.mjs';
+import { wordsOf, type Draft } from '../knowledge/reconstruction/source-distinctions.mjs';
 import type { Changes, Page } from '../knowledge/records.mjs';
 import type { TrialReaderGrant } from '../ports/try-read.mjs';
 import type { UseCheckBinding, UseCheckCapture, UseCheckItem, UseCheckPosition, UseCheckStore, UseCheckSubject, UseCheckTarget } from '../ports/use-check.mjs';
@@ -282,22 +285,29 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
     const expected = new Map(official.flatMap(({ record }) => record.type === 'Evidence' && wanted.has(record.id) &&
       !privateRecord(record.id) ? [[record.id, record] as const] : []));
     if (!expected.size) return result;
+    const candidates = new Map<string, EvidenceLocation>();
+    function admit({ id, source, path, lines, version, digest }: EvidenceLocation) {
+      if (!version || !digest) return;
+      const pin = { id, source, path, lines, version, digest };
+      const formal = storedEvidence(pin);
+      const record = expected.get(formal.id);
+      if (!record || candidates.has(formal.id) || record.source !== formal.source || record.version !== version ||
+          record.location !== formal.location || record.digest !== digest) return;
+      candidates.set(formal.id, pin);
+    }
     previous((earlier, observations) => {
       const allowedItems = new Set([earlier.item, ...(access.predecessor?.originalItems ?? []).map(row => row.item)]);
-      const candidates = new Map<string, EvidenceLocation>();
       for (const { item, observation } of observations) {
-        if (access.managed && !allowedItems.has(item) || observation.query || !observation.version || !observation.digest) continue;
-        const { id, source, path, lines, version, digest } = observation;
-        const pin = { id, source, path, lines, version, digest };
-        const formal = storedEvidence(pin);
-        const record = expected.get(formal.id);
-        if (!record || candidates.has(formal.id) || record.source !== formal.source || record.version !== version ||
-            record.location !== formal.location || record.digest !== digest) continue;
-        candidates.set(formal.id, pin);
+        if (access.managed && !allowedItems.has(item) || observation.query) continue;
+        admit(observation);
         if (candidates.size === expected.size) break;
       }
-      return { earlier, candidates };
-    }, ({ earlier, candidates }) => {
+      return { earlier };
+    }, ({ earlier }) => {
+      // A short draft names its places in the submission itself, without a separate registered reading.
+      if (!access.managed && candidates.size < expected.size) for (const row of context.io.state.histories(binding.workspace, earlier.task)) {
+        for (const { dependencies } of row.submissions) dependencies.forEach(admit);
+      }
       if (!candidates.size) return;
       const before = context.io.state.scan(binding.workspace, earlier.task);
       const current = context.io.state.scan(binding.workspace, binding.task);
@@ -331,6 +341,40 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
     return result;
   }
 
+  /** Formal members this author has already rewritten or withdrawn. Their former wording will not be there after the merge. */
+  const edits = () => {
+    const work = rows.flatMap(({ submissions }) => revisions(submissions).current ?? []);
+    // A rule or a field names what it replaces by the member alone.
+    const replaced = work.flatMap(row => row.claims ?? []).flatMap(claim => claim.form === 'rule' ? (claim as Rule).detail.branches :
+      claim.form === 'field' ? [claim.detail as { replaces?: string }] : []).flatMap(({ replaces }) => replaces ?? []);
+    const named = new Set([...replaced, ...work.flatMap(row => row.recordEdits ?? []).map(({ record, collection, member }) => canonical([record, collection, member]))]);
+    return (record: string, collection: string, member: string) => named.has(member) || named.has(canonical([record, collection, member]));
+  };
+
+  /** Everything formal knowledge will still say beside this author's own work, conditions, fields and relations included. */
+  function formalStatements(): Draft[] {
+    if (disclosure || access.items) return [];
+    const gone = edits();
+    return baseline().pages.flatMap(({ record }) => record.type === 'Evidence' ? [] : (['claims', 'fields', 'links'] as const).flatMap(collection =>
+      (record[collection] ?? []).filter(row => !gone(record.id, collection, row.id))
+        .map(({ evidence = [], ...row }) => ({ text: wordsOf(row), refs: evidence, about: record.name }))));
+  }
+
+  /** Statements in force before this task registered its material: formal ones, and those its predecessor kept. */
+  function earlierStatements(): Draft[] {
+    if (disclosure || access.items) return [];
+    const kept = access.managed ? undefined : previous(earlier => earlier.task, id => context.io.state.histories(binding.workspace, id)
+      .flatMap(row => revisions(row.submissions).current?.claims ?? []));
+    const names = new Map((kept ?? []).flatMap(claim => claim.form === 'object' ? [[claim.subject, claim.text] as const] : []));
+    const gone = edits();
+    const statements: Draft[] = [
+      ...baseline().pages.flatMap(({ record }) => record.type === 'Evidence' ? [] :
+        (record.claims ?? []).flatMap(({ id, text, evidence = [] }) => text && !gone(record.id, 'claims', id) ? [{ text, refs: evidence, about: record.name }] : [])),
+      ...(kept ?? []).flatMap(claim => claim.form !== 'object' && claim.form !== 'link' && claim.text ?
+        [{ text: claim.text, refs: claim.evidence, about: names.get(claim.subject) }] : [])];
+    return [...new Map(statements.map(row => [row.text, row])).values()];
+  }
+
   function preciseOriginal(ref: string, owner?: string) {
     const allowed = new Set(access.originalItems?.map(row => row.item));
     if (access.original) for (const row of rows) {
@@ -343,7 +387,7 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
   }
 
   return { context, rows, first, official, contents, store, guard, binding, held, access, disclosure, checkedProofs, preciseOriginal,
-    previousAuthorRevision, deliveryItems, predecessorEvidence,
+    previousAuthorRevision, deliveryItems, predecessorEvidence, earlierStatements, formalStatements,
     predecessorQuestions: () => {
       if (!predecessor) return { questions: [] };
       if (access.managed && disclosure) return { questions: [], limited: true };

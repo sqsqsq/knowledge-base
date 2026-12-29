@@ -6,15 +6,20 @@ import type { Observation, SourceVersion, Task } from '../../investigation/item.
 import type { Scan, Work } from '../../knowledge/inventory.mjs';
 import { matchesLocalUse, matchesUse } from '../../knowledge/reconstruction/source-survey.mjs';
 import { relativePath, type Member, type SourceReceipt } from '../../ports/source.mjs';
-import type { Checkpoint, ScanPlan, Chunk, Links, ReviewField, ReviewRows, ScanParts, ScopedRead } from '../../app/production/io.mjs';
+import { unreadKey, type Checkpoint, type ScanPlan, type Chunk, type Links, type ReviewField, type ReviewRows, type ScanParts, type ScopedRead } from '../../app/production/io.mjs';
 export type { Checkpoint, ScanPlan, Chunk, Links } from '../../app/production/io.mjs';
 import { memberPath, sourceSnapshot } from '../sources/material.mjs';
 import { retired } from './registration.mjs';
 
 export const scanTables = ['scan_plans', 'scan_members', 'scan_chunks', 'scan_links', 'scan_work', 'scan_refs', 'scan_link_refs',
-  'scan_source_pages', 'scan_comparison_work'];
+  'scan_source_pages', 'scan_comparison_work', 'scan_keys', 'scan_key_pages'];
 const comparisonSchema = 'CREATE TABLE IF NOT EXISTS scan_comparison_work (task TEXT NOT NULL REFERENCES scan_plans(task), ' +
   'ordinal INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task, ordinal))';
+// A lookup aid derived from the fixed originals. It can be dropped and is rebuilt when a review next needs it.
+const keySchema = 'CREATE TABLE IF NOT EXISTS scan_keys (task TEXT NOT NULL REFERENCES scan_plans(task), key TEXT NOT NULL, ' +
+  'source INTEGER NOT NULL, member INTEGER NOT NULL, lines TEXT NOT NULL, PRIMARY KEY(task, key, source, member)) WITHOUT ROWID;\n' +
+  'CREATE TABLE IF NOT EXISTS scan_key_pages (task TEXT PRIMARY KEY REFERENCES scan_plans(task), source INTEGER NOT NULL, ' +
+  'cursor INTEGER NOT NULL)';
 const schema = [
   'CREATE TABLE IF NOT EXISTS scan_plans (task TEXT PRIMARY KEY REFERENCES tasks(id), phase TEXT NOT NULL, ' +
     'source INTEGER NOT NULL, cursor INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)',
@@ -370,6 +375,70 @@ export function openScan(root: string, workspace: string, id: string) {
         }
         return read({ chunks: rows<Chunk>('scan_chunks', 'source, ordinal'), links: rows<Omit<Links, 'items'>>('scan_links', 'ordinal'),
           work: rows<Work>('scan_work', 'ordinal') });
+      });
+    },
+    keyCursor() {
+      return use(false, db => {
+        if (scanCheckpoint(db, id)?.phase !== 'ready') return undefined;
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='scan_key_pages'").get()) return { source: 0, cursor: 0 };
+        return db.prepare('SELECT source, cursor FROM scan_key_pages WHERE task=?').get(id) as { source: number; cursor: number } | undefined ??
+          { source: 0, cursor: 0 };
+      });
+    },
+    saveKeys(from: { source: number; cursor: number }, next: { source: number; cursor: number },
+        rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]) {
+      use(true, db => {
+        db.exec(keySchema);
+        const saved = db.prepare('SELECT source, cursor FROM scan_key_pages WHERE task=?').get(id) ?? { source: 0, cursor: 0 };
+        // Another process may already have advanced the same page.
+        if (saved.source !== from.source || saved.cursor !== from.cursor) return;
+        const insert = db.prepare('INSERT OR REPLACE INTO scan_keys VALUES (?,?,?,?,?)');
+        for (const { source, member, keys } of rows) for (const [key, lines] of keys) insert.run(id, key, source, member, lines.join(','));
+        db.prepare('INSERT OR REPLACE INTO scan_key_pages VALUES (?,?,?)').run(id, next.source, next.cursor);
+      });
+    },
+    /** Members whose content could not be read when their page was indexed. */
+    unkeyed(limit: number) {
+      return use(false, db => db.prepare('SELECT k.source, k.member, m.data FROM scan_keys k JOIN scan_members m ' +
+        'ON m.task=k.task AND m.source=k.source AND m.ordinal=k.member WHERE k.task=? AND k.key=? LIMIT ?').all(id, unreadKey, limit)
+        .map(row => ({ source: Number(row.source), ordinal: Number(row.member), member: JSON.parse(row.data as string) as Member })));
+    },
+    rekey(rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]) {
+      use(true, db => {
+        const insert = db.prepare('INSERT OR REPLACE INTO scan_keys VALUES (?,?,?,?,?)');
+        const remove = db.prepare('DELETE FROM scan_keys WHERE task=? AND key=? AND source=? AND member=?');
+        for (const { source, member, keys } of rows) {
+          remove.run(id, unreadKey, source, member);
+          for (const [key, lines] of keys) insert.run(id, key, source, member, lines.join(','));
+        }
+      });
+    },
+    /** Members that hold every key of a group, with the lines where they hold each. `done` once the group was followed there. */
+    findAll(groups: readonly { id: string; keys: readonly string[] }[]) {
+      return use(false, db => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='scan_keys'").get()) return [];
+        return db.prepare("SELECT g.key AS at, k.source, k.member, m.path, group_concat(k.lines, ';') AS lines, EXISTS (SELECT 1 FROM scan_keys d WHERE d.task=k.task " +
+          "AND d.key='#' || json_extract(g.value, '$.id') AND d.source=k.source AND d.member=k.member) AS done FROM json_each(?) g " +
+          "CROSS JOIN json_each(g.value, '$.keys') v CROSS JOIN scan_keys k ON k.task=? AND k.key=v.value " +
+          'JOIN scan_members m ON m.task=k.task AND m.source=k.source AND m.ordinal=k.member ' +
+          "GROUP BY g.key, k.source, k.member HAVING count(*)=json_array_length(g.value, '$.keys')").all(JSON.stringify(groups), id)
+          .map(row => ({ group: groups[Number(row.at)]!.id, source: Number(row.source), member: Number(row.member), path: row.path as string, done: !!row.done,
+            lines: (row.lines as string).split(';').map(places => places.split(',').map(Number)) }));
+      });
+    },
+    /** Members sharing a key, up to `limit` per key. `members` is the size of the indexed range. */
+    findKeys(keys: readonly string[], limit: number) {
+      return use(false, db => {
+        const rows = db.prepare('SELECT source, member, lines FROM scan_keys WHERE task=? AND key=? LIMIT ?');
+        const path = db.prepare('SELECT path FROM scan_members WHERE task=? AND source=? AND ordinal=?');
+        const names = new Map<string, string>();
+        const members = Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n);
+        return { members, matches: new Map(keys.map(key => [key, rows.all(id, key, limit).map(row => {
+          const at = row.source + ':' + row.member;
+          const name = names.get(at) ?? path.get(id, row.source!, row.member!)!.path as string;
+          names.set(at, name);
+          return { source: Number(row.source), path: name, lines: (row.lines as string).split(',').map(Number) };
+        })])) };
       });
     },
     comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T) {

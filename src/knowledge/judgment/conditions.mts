@@ -66,14 +66,18 @@ function test(atom: Atom, observed: unknown): Truth {
   return match !== atom.not ? 'yes' : 'no';
 }
 
-export function evaluate(when: Predicate | undefined, values: Inputs) {
+/** With `typed`, a value of another type than the one asked about, such as the text "3" for the number 3, is not known to differ from it. */
+export function evaluate(when: Predicate | undefined, values: Inputs, typed = false) {
   const terms = forms(when);
   if (!terms) return { state: 'unknown' as Truth, missing: ['条件结构'], different: [] };
   const missing: string[] = [];
   const different: string[] = [];
   for (const term of terms) {
-    const checks = term.map(atom => ({ field: atom.field,
-      state: test(atom, Object.hasOwn(values, atom.field) ? values[atom.field] : undefined) }));
+    const checks = term.map(atom => {
+      const value = Object.hasOwn(values, atom.field) ? values[atom.field] : undefined;
+      const apart = typed && atom.op === '=' && atom.values.every(known => typeof known !== typeof value);
+      return { field: atom.field, state: test(atom, apart ? undefined : value) };
+    });
     const failed = checks.filter(check => check.state === 'no').map(check => check.field);
     if (failed.length) {
       different.push(...failed);

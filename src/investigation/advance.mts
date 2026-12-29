@@ -43,6 +43,8 @@ type Input = {
   authority?: string;
   pauseQuestions?: boolean;
   deferJudgmentChanges?: boolean;
+  /** Something read last time was not looked at again. What rested on it is kept, and neither counts as removed nor as unchanged. */
+  partial?: boolean;
   obligations: Obligation[];
   observations?: Observation[];
   queries?: Query[];
@@ -113,7 +115,8 @@ export function advance(previous: Checkpoint | undefined, input: Input) {
   const reopened = input.deferJudgmentChanges ? [] : current
     .filter(row => prior.has(row.id) && prior.get(row.id)?.key !== row.key)
     .map(row => ({ id: row.id, reasons: row.reasons.length ? row.reasons : ['依据、集合、前驱或结果变化'] }));
-  const removed = input.deferJudgmentChanges ? [] : [...prior.keys()].filter(id => !current.some(row => row.id === id));
+  const missing = [...prior.values()].filter(row => !current.some(now => now.id === row.id));
+  const removed = input.deferJudgmentChanges || input.partial ? [] : missing.map(row => row.id);
   const actions = (input.actions ?? []).filter(row => (input.capabilities ?? []).includes(row.kind))
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || compare(a.id, b.id));
   const scope = new Map(actions.map(row => [row.id, row]));
@@ -163,7 +166,7 @@ export function advance(previous: Checkpoint | undefined, input: Input) {
     current.some(row => row.outcome === 'unknown') ? 'limited' : 'complete');
   const checkpoint: Checkpoint = {
     step, authority: input.authority,
-    judgments: input.deferJudgmentChanges ? previous?.judgments ?? [] : current,
+    judgments: input.deferJudgmentChanges ? previous?.judgments ?? [] : input.partial ? [...current, ...missing] : current,
     actions: [...intents, ...suspended], events,
   };
   return { checkpoint, reopened, removed, receipts: results, next: input.stop ? [] : remaining, stop };

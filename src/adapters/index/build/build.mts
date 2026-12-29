@@ -1,4 +1,4 @@
-import { linkSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { linkSync, lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ancestor } from '../../records/read/git.mjs';
@@ -11,6 +11,11 @@ import { sourceCatalog } from './catalog.mjs';
 import { writeProjection } from './projection.mjs';
 import { createIndex } from './schema.mjs';
 import { buildCatalog } from './checkpoint.mjs';
+import { formalHistory, loadStatements } from '../../domain.mjs';
+import { loadPages } from '../../../access/pages.mjs';
+import { undecided } from '../../../knowledge/domain/statement.mjs';
+import { domainView } from '../../../knowledge/domain/view.mjs';
+import { openIndex } from '../read/store.mjs';
 import { prepareIndex, removeProjection, storeDependencies } from './delta.mjs';
 
 type SourceSpec = { root: string; ref: string; namespace: string };
@@ -126,6 +131,34 @@ function snapshotChanges(previous: NonNullable<ReturnType<typeof previousIndex>>
   };
 }
 
+/** Judgements about objects are sealed beside the index, over the members that index really holds. */
+function sealDomain(sources: Source[], metadata: IndexInfo, indexFile: string, allowed?: ReadonlySet<string>) {
+  const held = sources.map(source => ({ source, files: loadStatements({ root: source.root, commit: source.revision }) }))
+    .filter(({ files }) => files.statements.length || files.problems.length);
+  if (!held.length) return;
+  // ponytail: several formal libraries would need one checked set of statements across all of them. Until then each index names one.
+  if (sources.length > 1) return { domainGaps: ['由多个正式仓合成的索引暂不携带领域判断'] };
+  const { source, files } = held[0]!, at = { root: source.root, commit: source.revision };
+  const index = openIndex(indexFile, { withdrawn: new Set() });
+  try {
+    const { view, withheld } = domainView(files.statements, { pages: new Map(loadPages(at).map(({ record }) => [record.id, record])), history: formalHistory(at) },
+      { target: metadata.target, audience: metadata.audience, snapshot: metadata.snapshot, knownAt: metadata.knownAt,
+        ref: id => { const row = index.lookup(id); return row && index.member(row).ref; }, statementRef: id => source.revision + '/' + id, readable: allowed && (record => allowed.has(record)) });
+    return { view, domainWithheld: [...withheld, ...files.problems.map(({ path, reason }) => ({ id: path, reasons: [reason] }))] };
+  } finally { index.close(); }
+}
+
+/** Readers who still hold a reference into a record that is gone are given access to it by its old name. Only a judgement that says where it went can use that. */
+function formerRecords(sources: Source[], allowed: ReadonlySet<string>) {
+  const [source] = sources;
+  if (sources.length > 1 || !source) return 0;
+  const at = { root: source.root, commit: source.revision }, held = new Set(loadPages(at).map(({ record }) => record.id));
+  if ([...allowed].every(id => held.has(id))) return 0;
+  const history = formalHistory(at);
+  return new Set(loadStatements(at).statements.flatMap(row => row.kind === 'evolution' && row.state !== 'withdrawn' && !undecided(row) ? row.sources.flatMap(({ ref }) => history(ref)?.page.id ?? []) : [])
+    .filter(id => !held.has(id) && allowed.has(id))).size;
+}
+
 export async function buildIndex(options: BuildIndex, processor: string) {
   if (!validBuild(options) || !/^[a-f0-9]{64}$/.test(processor)) throw new Error('Invalid index input or build identity');
   const sources = resolveSources(options);
@@ -141,6 +174,8 @@ export async function buildIndex(options: BuildIndex, processor: string) {
   if (sources.some(source => !outside(source.root, output)) || lstatSync(output, { throwIfNoEntry: false })) {
     throw new Error('The output must be a new file outside the formal source');
   }
+  const domainPath = output.replace(/(?:\.sqlite)?$/i, '.domain.json');
+  if (lstatSync(domainPath, { throwIfNoEntry: false })) throw new Error('A domain file of an earlier build is still beside the output: ' + basename(domainPath));
   const allowed = options.allowed && new Set(options.allowed);
   const scope = digest(canonical(allowed ? [...allowed].sort() : null));
   const requestedCheckpoint = options.checkpoint && resolve(options.checkpoint);
@@ -221,7 +256,7 @@ export async function buildIndex(options: BuildIndex, processor: string) {
         used++;
       }
       if (after) throw new Error('Checkpoint position does not exist in the fixed formal tree');
-      if (allowed && input.prepare('SELECT count(*) n FROM source WHERE visible').get()?.n !== allowed.size) {
+      if (allowed && Number(input.prepare('SELECT count(*) n FROM source WHERE visible').get()?.n) + formerRecords(sources, allowed) !== allowed.size) {
         throw new Error('The requested visible record set could not be verified');
       }
       progress.complete = true;
@@ -272,8 +307,13 @@ export async function buildIndex(options: BuildIndex, processor: string) {
       sealed.close();
     }
     const readbackMs = Math.round(performance.now() - readbackStarted);
-    linkSync(indexFile, output);
-    return { ...metadata, output, projectMs, readbackMs, sealMs: Math.round(performance.now() - sealStarted) };
+    const { view, ...withheld } = sealDomain(sources, metadata, indexFile, allowed) ?? {};
+    if (view) {
+      writeFileSync(join(stage, 'domain.json'), JSON.stringify(view));
+      linkSync(join(stage, 'domain.json'), domainPath);
+    }
+    try { linkSync(indexFile, output); } catch (error) { if (view) rmSync(domainPath, { force: true }); throw error; }
+    return { ...metadata, output, ...(view ? { domain: { path: domainPath, digest: view.digest, rows: view.rows.length } } : {}), ...withheld, projectMs, readbackMs, sealMs: Math.round(performance.now() - sealStarted) };
   } finally {
     index?.close();
     input?.close();

@@ -1,5 +1,6 @@
 import { blobs } from '../records/read/git.mjs';
 import { parsePage } from '../records/read/codec.mjs';
+import { generatedPages } from '../layout.mjs';
 import { publicationDelta, publicationTree } from '../records/publication-source.mjs';
 import { canonical, digest, Problem } from '../../shared/values.mjs';
 import { projectionClosure, projectionFootprint } from '../../knowledge/projection/formal-dependencies.mjs';
@@ -49,6 +50,16 @@ function parseFiles(root: string, revision: string, files: Iterable<Entry>) {
   return rows;
 }
 
+/** Reading pages the adopted layout can produce again are left out once they alone would exceed the body limit. */
+function formalFiles(root: string, revision: string) {
+  const files = [...publicationTree(root,revision)];
+  if (files.reduce((sum,file) => sum + file.size,0) <= legacyBodyLimit) return files;
+  const formal = files.filter(file => file.path.startsWith('kb/'));
+  const generated = generatedPages({ root,commit:revision },parseFiles(root,revision,formal).flatMap(({ record,stamp }) =>
+    record ? [{ path:stamp.path,record }] : []));
+  return files.filter(file => !generated.has(file.path));
+}
+
 export function formalPublication(root: string, ref: string, revision: string, prior?: FormalReader, partition?: PublicationPartition) {
   const paths = partition && new Map(partition.map(page => [page.path,page.object]));
   if (paths && (paths.size !== partition!.length || new Set(paths.values()).size !== paths.size ||
@@ -75,7 +86,7 @@ export function formalPublication(root: string, ref: string, revision: string, p
       yield* publicationTree(root,revision,newPaths.slice(offset,offset + 32));
     }
   }
-  const rows = parseFiles(root,revision,previous || paths ? selected() : publicationTree(root,revision));
+  const rows = parseFiles(root,revision,previous || paths ? selected() : formalFiles(root,revision));
   if (paths && (rows.length !== newPaths.length || rows.some(row => row.record?.id !== paths.get(row.stamp.path)))) {
     throw unresolvedPartition();
   }

@@ -1,5 +1,5 @@
 import type { Clause, RecordPage } from '../records.mjs';
-import { all, date, object, period, unique, type Approval, type Predicate, type Priority } from '../model/semantics.mjs';
+import { all, conditionKeys, date, object, period, unique, type Approval, type Predicate, type Priority } from '../model/semantics.mjs';
 import { supported } from '../judgment/conditions.mjs';
 import type { RuleInput } from '../judgment/decide.mjs';
 import { objectType } from '../model/vocabulary.mjs';
@@ -17,6 +17,25 @@ export function semanticClause<T extends { ref: string; evidence: string[]; effe
 
 export function decisionEvidence(row: { effective?: Approval; priorities?: Priority[] }) {
   return unique([...row.effective?.evidence ?? [], ...(row.priorities ?? []).flatMap(edge => edge.evidence)]);
+}
+
+export const axes = (value: unknown) => [...conditionKeys(value), ...structuredUses(value)];
+export const structuredUses = (value: unknown): string[] => {
+  if (!object(value)) return [];
+  return Object.entries(value).flatMap(([key, item]) => key === 'all' || key === 'any' ?
+    Array.isArray(item) ? item.flatMap(structuredUses) : [] : key === 'not' ? structuredUses(item) : key === 'use' ?
+      [item].flat().filter((id): id is string => typeof id === 'string') : []);
+};
+
+/** What a clause turns on: its condition keys, uses, dependencies and premises. */
+export const clauseKeys = (record: RecordPage, clause: Clause) => unique([...axes(record.within), ...axes(record.when),
+  ...axes(clause.within), ...axes(clause.when), ...clause.depends_on ?? [], ...clause.premises ?? []]);
+
+/** The open questions of a record that bear on one clause. */
+export function openQuestions(record: RecordPage, clause: Clause) {
+  const keys = clauseKeys(record, clause);
+  return (record.unknown ?? []).filter(item => typeof item === 'string' ||
+    (item.affects ?? []).some(id => id === clause.id || id === record.id + '/' + clause.id || keys.includes(id)));
 }
 
 type ExpandUses = (ids: string[]) => string[];

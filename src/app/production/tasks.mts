@@ -1,7 +1,7 @@
 import { views } from '../../knowledge/format.mjs';
 import { policy } from '../../knowledge/policy.mjs';
 import { advance, compare, historySteps, localReading, locations, validate, type History, type Observation, type Task } from './item.mjs';
-import { canonical, digest, Problem } from '../../shared/values.mjs';
+import { canonical, canonicalDigest, digest, Problem } from '../../shared/values.mjs';
 import { runScan } from './scan-plan.mjs';
 import { unlinkedRevisions } from './source-impact.mjs';
 import { review } from './review.mjs';
@@ -21,14 +21,21 @@ import { relativePath, sourceSnapshot } from '../../ports/source.mjs';
 import type { Scan } from '../../knowledge/inventory.mjs';
 import type { Inspection, Production, ReviewField, ScanPlan, ScopedRead } from './io.mjs';
 import { checkedUses, conventionPreparationInput, requireCheckedUses } from './convention-use.mjs';
+import { parseOrganize, readingKey, readingReport, taskReading } from '../organize.mjs';
 import { coverageDelivery, preparationSelection } from './coverage-delivery.mjs';
 import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
 import { shareableClaim, type AcceptedReplacement } from '../../knowledge/merge.mjs';
 import { candidateContents, candidateViewRevision } from './try-read-view.mjs';
-import { writeSummary, type WriteScope } from './write-service.mjs';
-import type { Page } from '../../knowledge/records.mjs';
+import { workingMemory, writeSummary, type WriteScope } from './write-service.mjs';
+import { acceptedEvidence } from './write-store.mjs';
+import type { Page, RecordPage } from '../../knowledge/records.mjs';
+import { proposed, settleDomain, type Unapproved } from './domain-proposals.mjs';
+import { findMember } from '../../knowledge/domain/check.mjs';
+import { exactRef } from '../../knowledge/domain/statement.mjs';
 import type { WriteDraftQuery } from '../../ports/authoring.mjs';
 import type { WriteOutputOptions } from './write-output.mjs';
+
+export const handover = '提交既有评审流程';
 
 export type Action = {
   command: string; task?: string; sources: string[]; source?: string; item?: string;
@@ -40,6 +47,8 @@ export type Action = {
   writeOutput?: WriteOutputOptions;
   at?: string;
   review?: ReviewOutput;
+  /** A preparation answered with its identity, counts and what is still open. */
+  summary?: boolean;
   previous?: string; feedback?: string;
   target?: string; publishRevision?: string; manifest?: string; items?: string[]; preview?: boolean;
 };
@@ -143,10 +152,13 @@ export function verify(context: Context, history: History, unavailablePredecesso
       .flatMap(row => row.evidence));
     for (const ref of task.scan.locations) if (linked.has(ref.id) && !local.has(ref.id)) scanned.push(ref);
   }
+  // Material cited by position is kept with the accepted draft, not among the originals read one by one.
+  const known = new Set([...scanned, ...observations].map(ref => ref.id));
+  const cited = acceptedEvidence(history).filter(ref => !known.has(ref.id));
   for (const source of task.sources) {
     try {
       gaps.push(...context.io.sources.verify(task, source, scanned.filter(ref => ref.source === source.id),
-        observations.filter(item => item.source === source.id && !item.query), observations.some(item => !!item.query)));
+        [...observations.filter(item => !item.query), ...cited].filter(item => item.source === source.id), observations.some(item => !!item.query)));
     } catch (error) {
       if (!unavailablePredecessors || !source.managed || !(error instanceof Problem) || error.result !== 'stale_input') throw error;
       unavailablePredecessors.add(source.id);
@@ -192,10 +204,48 @@ export function authoringIdentity(context: Context) {
     context.check.mapping.authoring?.identity : undefined);
 }
 
+/** Who decides on judgements about objects. A managed workspace takes this from its trusted installation, never from its own settings. */
+function domainPolicy(context: Context) {
+  return context.ports?.authoring?.domain ?? (context.io.managed ? undefined : context.check.mapping.domain ?? undefined);
+}
+
+function domainProposals(context: Context, { workspace, task }: Task) {
+  return proposed((context.io.state.write?.list(workspace, task) ?? []).filter(row => row.task === task).flatMap(row => row.receipts));
+}
+
+/** What this task may judge about objects, and the judgements that stand so far. Undefined where nobody decides on them. */
+export function domainStanding(context: Context, task: Task) {
+  const policy = domainPolicy(context);
+  if (!policy) return;
+  const rows = new Map<string, Unapproved>((context.io.knowledge.domain?.(task.knowledge).statements ?? []).map(row => [row.id, row]));
+  const refused: Unapproved[] = [];
+  for (const [id, row] of domainProposals(context, task)) if (!row.dropped) rows.set(id, row.statement); else if (!rows.has(id)) refused.push(row.statement);
+  const [gone, statements] = [true, false].map(withdrawn => [...rows.values()].filter(row => (row.state === 'withdrawn') === withdrawn));
+  return { policy, statements: statements!, refused: [...refused, ...gone!] };
+}
+
+/** Undefined while neither this task nor K makes any judgement about objects. */
+function domainReview(context: Context, task: Task, target: Task['knowledge'], records: RecordPage[]) {
+  const formal = context.io.knowledge.domain?.(target);
+  const pending = domainProposals(context, task);
+  if (!formal || !pending.size && !formal.statements.length && !formal.problems.length) return;
+  const policy = domainPolicy(context);
+  const { ready, rows } = settleDomain({ pending, official: formal.statements, history: formal.history, records, policy,
+    broken: new Set(formal.problems.map(({ path }) => path.slice(path.lastIndexOf('/') + 1).replace(/\.json$/i, ''))) });
+  return { ready, view: { policy: policy ?? null, statements: rows, ...(formal.problems.length ? { unreadable: formal.problems } : {}) } };
+}
+
 function authoringScope(context: Context, histories: History[], baseline: Page[], gaps: string[]): WriteScope {
   const access = context.io.authoringAccess;
   const visible = access ? histories.filter(history => access.has(history.task.item)) : histories;
+  const first = histories[0]?.task;
+  const proposals = first && [...domainProposals(context, first).values()].map(row => [row.digest, !!row.dropped]);
   return { histories: visible, baseline, gaps,
+    ...(proposals?.length ? { proposals: canonicalDigest(proposals) } : {}),
+    domain() {
+      const formal = context.io.knowledge.domain?.(first!.knowledge);
+      return { official: formal?.statements ?? [], history: formal?.history, spaces: domainPolicy(context)?.spaces };
+    },
     hiddenSubmissions: access && histories.some(history => !access.has(history.task.item) &&
       history.submissions.some(row => row.revision !== null)),
     catalog: histories[0]?.task.scan?.items.map(work => work.item).sort(),
@@ -207,6 +257,23 @@ function authoringScope(context: Context, histories: History[], baseline: Page[]
       const { observation, content } = context.io.sources.read(task.task, source, reference.path, reference.lines);
       return observation.id === reference.id && observation.digest === reference.digest &&
         observation.version === reference.version ? content : undefined;
+    },
+    locate({ task }, position) {
+      // Answering by position opens the original, so a grant to edit the draft is not enough.
+      if (access && !context.io.authoringOriginals?.has(task.item)) return '当前未获准读取任务来源，不能按行段引用原件';
+      const source = position.source === undefined && task.sources.length === 1 ? task.sources[0] :
+        task.sources.find(source => source.id === position.source);
+      if (!source) return (position.source === undefined ? '请写明来源' : '本任务没有来源 ' + position.source) +
+        '，例如 source(' + task.sources[0]?.id + ')/' + position.path + '。可用来源：' + task.sources.map(source => source.id).join('、');
+      try {
+        const path = relativePath(position.path);
+        if ('snapshot' in source) context.io.state.scan(task.workspace, task.task).include(source, path);
+        const { observation, content } = context.io.sources.read(task.task, source, path, position.lines);
+        return content === undefined || !observation.digest || !observation.version ? '固定来源中没有 ' + path : observation;
+      } catch (error) {
+        if (!(error instanceof Problem)) throw error;
+        return position.path + '#L' + position.lines + '：' + error.message;
+      }
     },
   };
 }
@@ -471,6 +538,7 @@ function build(context: Context, action: Action, goal: string) {
     }
     throw new Problem('stale_input', '无法固定知识基线');
   }
+  if (!ids.length && knowledge.status !== 'resolved') throw new Problem('invalid_arguments', '只从正式知识建立任务，需要已登记并有内容的知识仓');
   if (ids.some(id => !context.current.sources.some(source => source.id === id))) {
     throw new Problem('invalid_arguments', '来源标识未登记');
   }
@@ -649,7 +717,7 @@ export function investigate(context: Context, action: Action, input = '') {
         state: canonical(official) === canonical(change.after) ? 'same' :
           canonical(official) === canonical(change.before) ? 'unchanged' : 'competing' };
     });
-    const values = reviewConditions(input);
+    const values = reviewConditions(action.command === 'prepare' ? '' : input);
     const currentRecords = new Map(current.map(page => [page.record.id, page.record]));
     for (const change of proposed) {
       currentRecords.set(change.id, change.after);
@@ -672,13 +740,39 @@ export function investigate(context: Context, action: Action, input = '') {
           report.checks.grid.counts.unchecked || report.checks.grid.counts.unexplained) {
         throw new Problem('stale_input', '规则仍有未核后果或缺少状态格');
       }
-      if (!proposed.length) throw new Problem('invalid_arguments', '没有可准备的候选');
-      if (!eligible.length) throw new Problem('stale_input', '本次变更的证据或依赖未闭合，请查看评审的拟准备范围');
+      const domain = domainReview(context, task, target, records);
+      const waiting = domain?.view.statements.filter(row => row.state === 'held') ?? [];
+      if (!proposed.length && !domain?.ready.length) throw new Problem('invalid_arguments', '没有可准备的候选' +
+        waiting.map(row => '；' + row.id + '：' + row.reasons!.join('，')).join(''));
+      if (!eligible.length && !domain?.ready.length) throw new Problem('stale_input', '本次变更的证据或依赖未闭合，请查看评审的拟准备范围');
+      const [present, kept] = [current.map(page => page.record), records].map(rows => new Map(rows.map(page => [page.id, page])));
+      // Taking the old wording away while its successor cannot stand would leave earlier references with nowhere to go.
+      const stranded = (domain?.view.statements ?? []).filter(({ state, statement }) => ['held', 'recheck'].includes(state) && statement.kind === 'evolution' && statement.sources.some(({ ref }) => {
+        const id = exactRef.exec(ref)![2]!;
+        return findMember(present!, id) && !findMember(kept!, id);
+      }));
+      if (stranded.length) throw new Problem('stale_input', '本次会撤下旧内容，但它的去向还不能成立。' + stranded.map(row => row.id + '：' + row.reasons!.join('，')).join('；') +
+        '。请先解决，或撤回这条去向后只交付撤下');
       const selectedIds = new Set(eligible.map(change => change.id));
       const selectedChange = ({ id }: { id: string }) => selectedIds.has(id);
       const preview = views(records, null);
       const selectedDecisions = policy(records, { at: action.at, values }, target.commit ?? 'empty');
-      const prepared = context.io.knowledge.patch(target, current, eligible, task.sources.map(source => source.root).filter(Boolean));
+      const request = input.trim() ? parseOrganize(input) : undefined;
+      if (request && (request.action === 'verify' || request.records || request.target !== target.id || request.base !== (target.commit ?? null))) {
+        throw new Problem('stale_input', '随任务准备的组织请求须针对本次知识目标与当前基线');
+      }
+      const { plan: reading, gap: unread } = taskReading(context.io.knowledge.reading, { target, pages: current, layout: request?.layout, records,
+        paths: new Map([...current.map(page => [page.record.id, page.path] as const), ...eligible.map(change => [change.id, change.path] as const)]), statements: domain?.ready });
+      const organized = reading && { ...readingReport(reading), previewDigest: readingKey(target, reading, eligible) };
+      if (request?.action === 'preview') {
+        return { workspace: task.workspace, task: task.task, result: 'ok', action: 'preview', target: target.id, base: target.commit ?? null,
+          reading: organized, preparation: { eligible: eligible.map(row => row.id), held: [...held].sort(), limits },
+          gaps: unread ? [unread] : [], next: '确认后带同一 layout 与 previewDigest 执行 prepare' };
+      }
+      if (request && (!organized || request.previewDigest !== organized.previewDigest || reading.problems.length)) {
+        throw new Problem('stale_input', organized && reading.problems.length ? '组织方案仍有问题，请按预览修正' : '方案、基线或本次记录与预览时不同，请重新预览');
+      }
+      const prepared = context.io.knowledge.patch(target, current, eligible, task.sources.map(source => source.root).filter(Boolean), reading, domain?.ready);
       prepared.conventionInput = conventionPreparationInput(steps.map(step => step.next), conventionUses);
       prepared.key = digest(canonical([prepared.key, prepared.conventionInput]));
       if (conventionUses.length) prepared.conventionUses = conventionUses;
@@ -693,13 +787,18 @@ export function investigate(context: Context, action: Action, input = '') {
       context.io.captureUseCheck?.({ kind: 'prepared', task: task.task, key: prepared.key, official: current,
         eligible, records, held: [...held], replacements });
       return {
-        workspace: task.workspace, task: task.task, result: 'prepared', ...prepared,
+        workspace: task.workspace, task: task.task, result: 'prepared', ...prepared, reading: organized,
         changes: held.size ? { ...changes, added: changes.added.filter(selectedChange), modified: changes.modified.filter(selectedChange),
           deviations: selectedDecisions.deviations } : changes,
-        preview, decisions: selectedDecisions, gaps: [...report.gaps, ...changes.pending,
+        preview, decisions: selectedDecisions, gaps: [...report.gaps, ...changes.pending, ...(unread ? [unread] : []),
+          ...(reading?.conflicts.length ? ['部分阅读页有人工改动或同名文件，已保留原件，这些页尚未随知识更新'] : []),
           ...(held.size || delivery?.pending.length ? ['部分内容仍待核对，请查看准备回执'] : [])],
         preparation: { eligible: eligible.map(row => row.id), held: [...held].sort(), limits },
-        sourceChecks: report.sourceChecks?.counts, next: '提交既有评审流程',
+        ...(domain && { domain: prepared.domain?.map(file => { const row = domain.view.statements.find(row => row.id === file.id && row.state === 'eligible'); return { ...file, says: row?.says, impact: row?.impact }; }),
+          domainHeld: waiting.map(({ id, says, reasons }) => ({ id, says, reasons })),
+          ...(domain.view.unreadable && { domainUnreadable: domain.view.unreadable }),
+          domainRecheck: domain.view.statements.filter(row => row.state === 'recheck').map(({ id, says, reasons }) => ({ id, says, reasons })) }),
+        sourceChecks: report.sourceChecks?.counts, next: handover,
       };
     }
     let trial: object = { state: 'unavailable' };
@@ -715,10 +814,15 @@ export function investigate(context: Context, action: Action, input = '') {
     const write = context.io.state.write && authoringAvailable(context, loaded) &&
       (!section || section === '/writeRevision' || section.startsWith('/writeReferences'))
       ? writeSummary(authoringScope(context, loaded, previous, [...gaps, ...additional]), calculation) : undefined;
+    const store = context.io.state.write;
+    const working = store && authoringAvailable(context, loaded) && (!section || section === '/working' || section.startsWith('/working/'))
+      ? workingMemory(store, authoringScope(context, loaded, previous, [...gaps, ...additional]), calculation) : undefined;
+    const memory = working && (section || working.questions.length + working.corrections.length) ? { goal: task.goal, ...working } : undefined;
     const currentFeedback = !section || section === '/current' || section.startsWith('/current/')
       ? reviewFeedback(loaded, report, changes, [...gaps, ...additional], context.io.sources.read) : undefined;
+    const domain = !section || section === '/domain' || section.startsWith('/domain/') ? domainReview(context, task, target, records)?.view : undefined;
     const output = {
-      ...summary, ...report, ...write, current: currentFeedback, sourceCoverage: assessedCoverage && coverageDetails,
+      ...summary, ...report, ...write, working: memory, domain, current: currentFeedback, sourceCoverage: assessedCoverage && coverageDetails,
       preparation: { eligible: eligible.map(row => row.id), held: [...held].sort(), limits },
       next: gaps.length || additional.length ? null : summary.next,
       changes, comparison, decisions, baseline: task.knowledge.commit ?? null, official: target.commit ?? null,
@@ -729,8 +833,8 @@ export function investigate(context: Context, action: Action, input = '') {
     const revision = digest(canonical([task.workspace, task.task, task.guide, context.io.state.fingerprint(),
       task.knowledge, target, action.at, values, [...gaps, ...additional], task.sources.map(source => [
         source.id, sourceSnapshot(source), source.selection, source.managed?.scope,
-      ]), delivery?.fingerprint, context.check.mapping.authoring, context.ports?.authoring?.identity,
-      loaded.map(item => [item.task.item, item.observations.map(row => row.id),
+      ]), delivery?.fingerprint, context.check.mapping.authoring, context.ports?.authoring?.identity, ...(domain && section ? [domainPolicy(context) ?? null] : []),
+      ...(memory && section ? [canonicalDigest(memory)] : []), ...(domain && section ? [canonicalDigest(domain)] : []), loaded.map(item => [item.task.item, item.observations.map(row => row.id),
         item.submissions.map(row => [row.revision, digest(row.raw)])])]));
     const response = reviewOutput(output, action.review ?? {}, revision, () => {
       if (!summary.incremental || summary.incremental.work !== undefined) return [];
@@ -871,7 +975,9 @@ function adoption(context: Context, history: History) {
     }
   }
   const target = baseline(context);
-  const status = context.io.knowledge.adoption(prepared, target, context.io.knowledge.pages(target));
+  const pages = context.io.knowledge.pages(target);
+  const reading = prepared.reading && context.io.knowledge.reading?.check(target, pages, prepared.reading);
+  const status = { ...context.io.knowledge.adoption(prepared, target, pages), ...(reading && { reading }) };
   if (!prepared.coverage || !context.io.coverage) return status;
   const rows = context.io.state.histories(history.task.workspace, history.task.task, undefined, true);
   const assessment = context.io.coverage(context.check, rows);

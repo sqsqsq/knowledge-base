@@ -7,10 +7,15 @@ import { unversionedRef } from '../knowledge/projection/formal-identity.mjs';
 import { lineSpan } from '../knowledge/reconstruction/source-windows.mjs';
 import { localReading, type SourceVersion } from '../app/production/item.mjs';
 import { discoverSourceProbes } from '../app/production/source-discovery.mjs';
+import { takesFrom } from '../knowledge/reconstruction/source-relation-terms.mjs';
+import type { Takes } from '../knowledge/reconstruction/source-relations.mjs';
 import { sourceReadFeedback } from '../app/production/exploration-feedback.mjs';
 import { readFeedbackScan } from '../app/production/tasks.mjs';
 import { preciseSourceSelection, useCheckReadbackId, type PreciseSourceSelection } from '../app/production/use-check.mjs';
-import { observeUseCheckSources, type UseCheckSourceOrigin, type UseCheckSourceReference } from '../app/production/use-check-sources.mjs';
+import { observeUseCheckSources, type UseCheckSourceOrigin, type UseCheckSourceRead, type UseCheckSourceReference } from '../app/production/use-check-sources.mjs';
+import { citedDistinctions } from '../app/production/use-check-distinctions.mjs';
+import { indexSourceKeys, unreadCounterparts } from '../app/production/use-check-counterparts.mjs';
+import type { Draft } from '../knowledge/reconstruction/source-distinctions.mjs';
 import { relativePath, sourceSnapshot } from '../ports/source.mjs';
 import type { UseCheckCapture, UseCheckFeedback, UseCheckItem, UseCheckObservation, UseCheckPosition, UseCheckProbeSite, UseCheckSourceInput,
   UseCheckSourceProbe, UseCheckSourceUse } from '../ports/use-check.mjs';
@@ -20,6 +25,7 @@ import type { AuthorCheckFrame } from './use-check-frame.mjs';
 import { formalVersionNotices, predecessorSourceInput, queuedPredecessor, type FormalSourceClaim } from './use-check-formal-sources.mjs';
 
 const probeLimit = 4;
+const citedBytes = 128 * 1024;
 const memberKey = ({ source, path }: Pick<UseCheckPosition, 'source' | 'path'>) => source + '\0' + path;
 
 function memberVersion(source: SourceVersion, path: string) {
@@ -32,13 +38,16 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
     pendingProbes?: readonly UseCheckSourceProbe[],
     prior: { items?: readonly UseCheckItem[]; feedback?: readonly UseCheckFeedback[]; pendingSources?: readonly UseCheckSourceInput[];
       focus?: readonly string[]; used?: readonly string[]; followedFrom?: readonly UseCheckItem[]; offerComplement?: boolean;
-      formalClaims?: readonly FormalSourceClaim[]; precise?: PreciseSourceSelection } = {}) {
+      formalClaims?: readonly FormalSourceClaim[]; precise?: PreciseSourceSelection;
+      drafts?: readonly Draft[]; statements?: readonly Draft[]; raised?: readonly string[] } = {}) {
   const { context, rows, first: { task } } = frame;
   const sources = new Map(task.sources.map(source => [source.id, source]));
   const snapshots = new Map(task.sources.map(source => [source.id, sourceSnapshot(source)]));
   const paths = new Map(task.sources.flatMap(source => source.selection ? [[source.id, new Set(source.selection.paths)] as const] : []));
   const permits = (source: string, path: string) => paths.get(source)?.has(path) ?? true;
-  const registered = rows.flatMap(row => row.observations.filter(proof => {
+  // A saved statement can bring its own original without an earlier read. Both are rechecked against today's access and version.
+  const registered = rows.flatMap(row => [...new Map([...row.observations, ...localReading([row]).locations]
+    .map(proof => [proof.id, proof as typeof row.observations[number]])).values()].filter(proof => {
     const source = sources.get(proof.source);
     return source && proof.digest && !proof.query && proof.version &&
       memberVersion(source, proof.path) === proof.version && permits(proof.source, proof.path);
@@ -290,7 +299,16 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
   const used = selecting ? [...new Set([...draftUsed, ...positions(observations.flatMap(row => row.refs))])] : [];
   const anchorHints = { requested: requestedAnchors, followed, used, draftUsed };
   const availableAnchors = [...new Set([...anchors, ...requestedAnchors, ...used])];
-  const discovery = { goal: task.goal, scan, anchors: availableAnchors, anchorHints, excerpts: [], limit: probeLimit,
+  // Only the import of the caller tells which of the files with this name it means.
+  const callers = new Map<string, string | undefined>();
+  const takes: Takes = ({ source, path }, name, from) => {
+    if (from.source !== source || !from.path) return false;
+    const key = source + '\0' + path;
+    if (!callers.has(key)) callers.set(key, openWhole(source, path)?.answer.content);
+    const content = callers.get(key);
+    return content !== undefined && takesFrom(content, name, path, from.path!);
+  };
+  const discovery = { goal: task.goal, scan, takes, anchors: availableAnchors, anchorHints, excerpts: [], limit: probeLimit,
     excludeIds: retainedProbeIds };
   const fresh = selecting && !precise ? discoverSourceProbes(discovery).filter(row =>
     row.probe.sites.length && row.probe.sites.every(site => probeSource(site))) : [];
@@ -304,6 +322,70 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
     .map(row => [row.id, row])).values()];
   const excludeRaw = new Set([...retainedProbeIds, ...probes.map(row => row.id)]);
   const rawDiscovery = { goal: task.goal, anchors: availableAnchors, anchorHints, excerpts, limit: 1, excludeIds: excludeRaw };
+  function readOriginal(ref: string, maxBytes: number): UseCheckSourceRead {
+    const entry = references.get(ref);
+    if (!entry || !frame.access.original) return { result: 'denied' };
+    const { position } = entry;
+    const source = sources.get(position.source)!;
+    const size = position.lines ? undefined : entry.bytes ?? pages.get(source.id + '\0' + position.path) ??
+      source.members?.[position.path]?.bytes ??
+      (source.kind === 'directory' ? lstatSync(join(source.root, position.path), { throwIfNoEntry: false })?.size : undefined);
+    if (size !== undefined && size > maxBytes) return { result: 'limited' };
+    let read;
+    try { read = context.io.sources.read(task.task, source, position.path, position.lines); }
+    catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return { result: error.result === 'out_of_scope' ? 'denied' : error.result === 'stale_input' ? 'stale_input' : 'unavailable' };
+    }
+    const { observation, content } = read;
+    if (content === undefined || !observation.digest || !observation.version) return { result: 'unavailable' };
+    if (observation.version !== position.version || position.digest && observation.id !== ref) return { result: 'stale_input' };
+    if (Buffer.byteLength(content) > maxBytes) return { result: 'limited' };
+    const live = { ...position, digest: observation.digest };
+    rechecked.set(observation.id, { ref: observation.id, position: live });
+    return { result: 'ok', content, position: live };
+  }
+  function openWhole(source: string, path: string) {
+    const entry = probeSource({ source, path, snapshot: snapshots.get(source)!, role: '' });
+    const answer = entry && readOriginal(entry.ref, citedBytes);
+    return answer?.result === 'ok' ? { ref: entry!.ref, answer } : undefined;
+  }
+  // The author has already received these originals, so comparing them needs no new discovery budget.
+  const distinctions = selecting && !lookup && !precise && !requestedAnchors.length && frame.access.original && !frame.disclosure &&
+    prior.drafts?.length ? citedDistinctions({ drafts: prior.drafts, raised: new Set(prior.raised),
+      originals: [...registeredRefs].flatMap(ref => references.get(ref) ?? []),
+      read(source) {
+        const answer = readOriginal(source.ref, citedBytes);
+        return answer.result === 'ok' ? answer.content : undefined;
+      } }) : undefined;
+  const following = selecting && !lookup && !precise && !requestedAnchors.length && frame.access.original && !frame.disclosure && !frame.access.items;
+  const unread = distinctions?.readings.length && !frame.access.items ? followKeys(prior.drafts!, distinctions.readings) : undefined;
+  // Statements written before this material may have no reference that leads to it.
+  const revisited = following && prior.statements?.length ? followKeys(prior.statements, [], {
+    changed: task.incremental && new Set(task.incremental.changed), written: prior.drafts ?? [] }) : undefined;
+  const counterparts = [...new Map([...unread?.items ?? [], ...revisited?.items ?? []].map(item => [item.id, item])).values()];
+  function followKeys(drafts: readonly Draft[], own: NonNullable<typeof distinctions>['readings'],
+      earlier?: Parameters<typeof unreadCounterparts>[0]['earlier']) {
+    const store = context.io.state.scan(task.workspace, task.task);
+    try {
+      indexSourceKeys(context.io.sources, store, task.sources);
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return;
+    }
+    const spans = Map.groupBy(anchors, memberKey);
+    return unreadCounterparts({ own, drafts, store, sources: task.sources, raised: new Set(prior.raised), earlier,
+      known: (source, path, line) => spans.get(memberKey({ source, path }))?.some(({ lines }) => {
+        const span = lineSpan(lines);
+        return !span || span.line <= line && line <= span.end;
+      }) ?? false,
+      open(source, path) {
+        const whole = openWhole(source, path);
+        if (!whole) return;
+        const { lines: _lines, digest: _digest, ...position } = whole.answer.position;
+        return { content: whole.answer.content, ref: whole.ref, position };
+      } });
+  }
   const batch = observeUseCheckSources({
     scan: scan && lookup && cursor === undefined ? { inventory: scan.inventory, facts: scan.facts,
       references: scan.locations.flatMap(location => references.get(location.id) ?? []) } : undefined,
@@ -346,28 +428,12 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
     discover: selecting && !precise && fresh.length < probeLimit ? () => discoverSourceProbes(rawDiscovery) : undefined,
     lookup,
     read(ref, maxBytes) {
-      const entry = references.get(ref);
-      if (!entry || !frame.access.original) return { result: 'denied' };
-      const { position } = entry;
-      const source = sources.get(position.source)!;
-      const size = position.lines ? undefined : entry.bytes ?? pages.get(source.id + '\0' + position.path) ??
-        source.members?.[position.path]?.bytes ??
-        (source.kind === 'directory' ? lstatSync(join(source.root, position.path), { throwIfNoEntry: false })?.size : undefined);
-      if (size !== undefined && size > maxBytes) return { result: 'limited' };
-      let read;
-      try { read = context.io.sources.read(task.task, source, position.path, position.lines); }
-      catch (error) {
-        if (!(error instanceof Problem)) throw error;
-        return { result: error.result === 'out_of_scope' ? 'denied' : error.result === 'stale_input' ? 'stale_input' : 'unavailable' };
-      }
-      const { observation, content } = read;
-      if (content === undefined || !observation.digest || !observation.version) return { result: 'unavailable' };
-      if (observation.version !== position.version || position.digest && observation.id !== ref) return { result: 'stale_input' };
-      if (Buffer.byteLength(content) > maxBytes) return { result: 'limited' };
-      const live = { ...position, digest: observation.digest };
-      rechecked.set(observation.id, { ref: observation.id, position: live });
-      if (registeredRefs.has(observation.id)) excerpts.push({ position: live, content, ref: observation.id });
-      return { result: 'ok', content, position: live };
+      const answer = readOriginal(ref, maxBytes);
+      if (answer.result !== 'ok') return answer;
+      const { position, content } = answer;
+      const read = evidenceIdentity(task.task, position.source, position.path, position.lines, position.version, position.digest).id;
+      if (registeredRefs.has(read)) excerpts.push({ position, content, ref: read });
+      return answer;
     },
   });
   const pending = batch.pendingOrigins?.flatMap(index => owners[index] ?? []) ?? [];
@@ -406,8 +472,10 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
   if (!precise && requestedAnchors.length && !focused.size) batch.items.push({ id: 'use-check:requested-source-limit', kind: 'source', basis: 'source',
     observation: 'unobserved', support: 'unknown', coverage: 'limited', refs: [],
     summary: '本批尚未从指定原位取得可复核的关联。可沿此原件自行调查或续做已选事项。' });
+  const known = new Set(batch.items.map(item => item.id));
+  batch.items.push(...[...distinctions?.items ?? [], ...counterparts].filter(item => !known.has(item.id)));
   batch.items.push(...formalVersionNotices(frame, prior.formalClaims ?? [], previousPositions));
-  return { ...batch, recordedFeedback, retainedProbeIds, focusedProbeIds: focused, rechecked: [...rechecked.values()],
+  return { ...batch, distinctions, counterparts, drafts: new Map([...revisited?.drafts ?? [], ...distinctions?.drafts ?? []]), recordedFeedback, retainedProbeIds, focusedProbeIds: focused, rechecked: [...rechecked.values()],
     pendingFeedback: pending.flatMap(row => row.feedback ?? []), pendingSources: pending.flatMap(row => row.source ?? []) };
 }
 
@@ -450,7 +518,7 @@ function intersects(left?: string, right?: string) {
   return !!a && !!b && a.line <= b.end && b.line <= a.end;
 }
 
-function covers(outer?: string, inner?: string) {
+export function covers(outer?: string, inner?: string) {
   if (!outer || outer === inner) return true;
   if (!inner) return false;
   const [first, last] = outer.split('-').map(Number);

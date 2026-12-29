@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { TrialQuestion } from '../../ports/try-read.mjs';
-import type { UseCheckBinding, UseCheckEntry, UseCheckGuard, UseCheckStore } from '../../ports/use-check.mjs';
+import type { UseCheckBinding, UseCheckEntry, UseCheckGuard, UseCheckListing, UseCheckStore } from '../../ports/use-check.mjs';
 import { canonicalDigest, Problem } from '../../shared/values.mjs';
 import { retired } from './registration.mjs';
 
@@ -157,6 +157,11 @@ function useChecks(root: string) {
     priorQuestions(binding: UseCheckBinding) {
       return read(binding.workspace, binding.task, db => hasTable(db, 'trial_records') ? checkQuestions(db, binding) : []);
     },
+    listings(binding: UseCheckBinding) {
+      return read(binding.workspace, binding.task, db => hasTable(db, 'trial_records') ? db.prepare(`SELECT json_extract(data, '$.entry.run.listed') AS row
+        FROM trial_records WHERE task=? AND scope=? AND kind='check' AND row IS NOT NULL ORDER BY rowid`)
+        .all(binding.task, checkScope(binding)).map(({ row }) => JSON.parse(row as string) as UseCheckListing) : []);
+    },
     authorQuestions(workspace: string, task: string, scope: string, revision: string): TrialQuestion[] {
       // The caller supplies the ordinary author scope after checking current access.
       return read(workspace, task, db => {
@@ -261,6 +266,7 @@ export function trialStore(root: string) {
               write.run(task, scope, revision, kind, key, JSON.stringify(data));
             },
           });
+          checkActive(root);
           db.exec('COMMIT');
           return result;
         } catch (error) {

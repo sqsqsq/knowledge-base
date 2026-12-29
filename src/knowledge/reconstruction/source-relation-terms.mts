@@ -236,3 +236,27 @@ export function anchorPreference(anchors: readonly UseCheckPosition[], hints?: S
     return focus ? focus + 2 : followed(at) ? 2 : used(at) ? 1 : 0;
   };
 }
+
+const bringing = [/^[ \t]*import\s+(?:type\s+)?([^;'"`]+?)\s*from\s*(["'])(.+?)\2/gmu,
+  /\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:await\s+import|require)\s*\(\s*(["'])(.+?)\2/gu];
+const pythonImport = /^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|(.*))$/gmu;
+
+/** Whether the file at `path` takes this very name from the file at `other`, as its own import says. A renamed one, or one reached some other way, does not count. */
+export function takesFrom(text: string, name: string, path: string, other: string): boolean {
+  const bare = (file: string) => file.replace(/\.[^./]+$/u, '');
+  const folder = path.split('/').slice(0, -1);
+  const holds = (list: string) => list.replace(/#.*$/gmu, '').split(/[{},]/u).some(part => part.trim().replace(/^type\s+/u, '') === name);
+  /** `above`: a module that is not next to the caller has to start from a folder the caller stands in. Otherwise it is an installed one with the same name. */
+  const places = (from: string[], specifier: string, root?: 'any' | 'above') => {
+    const parts = [...from];
+    for (const part of specifier.split('/')) if (part === '..') parts.pop(); else if (part && part !== '.') parts.push(part);
+    const at = parts.join('/');
+    return [bare(other), bare(other).replace(/\/(?:index|__init__)$/u, '')].some(file => [at, bare(at)].some(place => file === place ||
+      !!root && file.endsWith('/' + place) && (root === 'any' || path.startsWith(file.slice(0, -place.length)))));
+  };
+  const found = [...bringing.flatMap(form => [...text.matchAll(form)].flatMap(([, list, , specifier]) => !holds(list!) ? [] :
+    [/^\./u.test(specifier!) ? places(folder, specifier!) : /^[@~]\//u.test(specifier!) && places([], specifier!.slice(2), 'any')])),
+    ...[...text.matchAll(pythonImport)].flatMap(([, dots, module, listed, plain]) => !holds(listed ?? plain!) || !dots && !module ? [] :
+      [places(dots ? folder.slice(0, folder.length - dots.length + 1) : [], module!.replaceAll('.', '/'), dots ? undefined : 'above')])];
+  return found.length > 0 && found.every(Boolean);
+}

@@ -6,7 +6,7 @@ const commands = new Map([
   ['doctor', { slots: 0, options: [] }],
   ['init', { slots: 0, options: ['config-file', 'apply'] }],
   ['ask', { slots: 0, options: ['knowledge', 'ref', 'question-file', 'request-file', 'target'] }],
-  ['build', { slots: 0, options: ['source', 'goal-file', 'previous', 'feedback-file'] }],
+  ['build', { slots: 0, options: ['source', 'from-knowledge', 'goal-file', 'previous', 'feedback-file'] }],
   ['resume', { slots: 1, options: ['item', 'uses', 'independent', 'section', 'cursor', 'page-size', 'request-file'] }],
   ['read', { slots: 1, options: ['item', 'source', 'path', 'lines', 'evidence', 'result', 'revision', 'independent', 'find',
     'section', 'cursor', 'page-size'] }],
@@ -14,7 +14,8 @@ const commands = new Map([
   ['write', { slots: 1, options: ['request-file', 'recover', 'draft', 'item', 'event', 'target', 'summary', 'section', 'cursor', 'page-size', 'at'] }],
   ['try-read', { slots: 1, options: ['request-file', 'check', 'section', 'cursor', 'page-size', 'evidence', 'probe'] }],
   ['review', { slots: 1, options: ['at', 'values-file', 'summary', 'section', 'cursor', 'page-size', 'compare-file'] }],
-  ['prepare', { slots: 1, options: [] }],
+  ['prepare', { slots: 1, options: ['request-file', 'summary'] }],
+  ['organize', { slots: 0, options: ['request-file'] }],
   ['judge', { slots: 1, options: ['file', 'item'] }],
   ['publish', { slots: 0, options: ['revision', 'target', 'item', 'preview'] }],
   ['verify', { slots: 0, options: ['revision', 'manifest', 'target', 'item'] }],
@@ -22,6 +23,33 @@ const commands = new Map([
 ]);
 
 export const workspaceCommands = Object.freeze([...commands.keys()]);
+
+const proseExample = `format: kb.prose/1
+at: 上次回执的 revision，或 review <任务> --summary --json 的 writeRevision
+type: BusinessObject
+name: 对象名称
+kind: implementation
+
+## 一条判断的标题
+写清条件、结果和例外，一段只写一件事。
+依据 相对路径#L12-L20
+
+## 另一条判断
+可以引用多处原件。
+依据 相对路径#L3-L9
+依据 另一文件#L40-L52
+`;
+
+const organizeExample = { format: 'kb.organize/1', action: 'preview', target: '已登记的知识目标编号', base: 'doctor 返回的 knowledge.commit，空仓为 null' };
+
+export function commandUsage(command: string | undefined) {
+  const spec = commands.get(command ?? '');
+  if (!spec) return { usage: 'kb.cmd <' + workspaceCommands.join(' | ') + '> …' };
+  return { usage: ['kb.cmd', command, ...spec.slots ? ['<任务>'] : [], ...spec.options.map(name => '[--' + name + ']'), '[--json]'].join(' '),
+    ...(command === 'write' ? { input: '--request-file 后写稿件文件的路径，或用 - 从标准输入读取，均为 UTF-8。已有对象用 target 代替 type 和 name。', example: proseExample } : {}),
+    ...(command === 'organize' ? { input: '--request-file 后写 JSON 文件的路径，或用 - 从标准输入读取。先 preview，确认后带 layout 与 previewDigest 执行 prepare，合入后带 preparation 执行 verify。',
+      example: organizeExample } : {}) };
+}
 
 export function validProbeSelection(source: unknown, probe: unknown) {
   const id = /^[a-f0-9]{64}$/;
@@ -38,7 +66,7 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
     workspace: { type: 'string' },
   };
   for (const name of spec.options) {
-    const flag = ['apply', 'preview', 'independent', 'stopped', 'rollback', 'summary', 'draft', 'check'].includes(name);
+    const flag = ['apply', 'preview', 'independent', 'stopped', 'rollback', 'summary', 'draft', 'check', 'from-knowledge'].includes(name);
     const repeatable = (name === 'source' && command === 'build') ||
       (name === 'item' && (command === 'publish' || command === 'verify'));
     options[name] = { type: flag ? 'boolean' : 'string', multiple: repeatable };
@@ -67,6 +95,9 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
   const file = values['config-file'] ?? values['goal-file'] ?? values.file ?? values['values-file']
     ?? values['request-file'] ?? values['question-file'] ?? compareFile;
   const requestFile = values['request-file'] as string | undefined;
+  // The command line reads a named file itself. An installed host passes the content along.
+  const readable = requestFile === '-' || entry !== 'managed' && !!requestFile;
+  if (command === 'organize' && !readable || command === 'prepare' && requestFile !== undefined && !readable) throw new Error('Expected one organize request');
   const knowledge = values.knowledge as string | undefined;
   const ref = values.ref as string | undefined;
   if (command === 'ask' && (!file || requestFile && (requestFile !== '-' || values['question-file'] || knowledge || ref || values.target)
@@ -94,7 +125,7 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
     pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']), at: values.at as string | undefined,
   } : undefined;
   if (command === 'write') {
-    if (Number(!!requestFile) + Number(!!recover) + Number(!!writeDraft) !== 1 || requestFile && requestFile !== '-' ||
+    if (Number(!!requestFile) + Number(!!recover) + Number(!!writeDraft) !== 1 || requestFile && !readable ||
         recover && !/^[\p{L}\p{N}_.-]+$/u.test(recover) || writeDraft && writeOutput ||
         !writeDraft && (values.item || values.event || values.target)) {
       throw new Error('Expected a write request, exact receipt or draft scope');
@@ -104,8 +135,10 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
     throw new Error('Missing input file');
   }
   if (['resume', 'read', 'submit', 'write', 'try-read', 'review', 'prepare'].includes(command) && !task) throw new Error('Missing task');
-  const sources = values.source as string[] | string | undefined;
+  const formalOnly = values['from-knowledge'] === true;
+  const sources = formalOnly && command === 'build' ? [] : values.source as string[] | string | undefined;
   if (command === 'build' && !Array.isArray(sources)) throw new Error('Missing source');
+  if (formalOnly && (values.source || values.previous)) throw new Error('A task over K alone takes neither sources nor a predecessor');
   if (values['feedback-file'] && (!values.previous || values['feedback-file'] === '-')) throw new Error('Invalid feedback');
   const item = values.item as string | undefined;
   const path = values.path as string | undefined;
@@ -157,7 +190,7 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
     review: command === 'review' || command === 'resume' && (uses || independent) || command === 'read' && values.section
       ? { summary: values.summary === true, section: values.section as string | undefined,
       cursor: values.cursor as string | undefined, pageSize: values['page-size'] === undefined ? undefined : Number(values['page-size']) } : undefined,
-    requestFile, useCheck, useCheckPage, ...(probe !== undefined && { probe }), recover, writeDraft,
+    requestFile, ...(command === 'prepare' && values.summary === true && { summary: true }), useCheck, useCheckPage, ...(probe !== undefined && { probe }), recover, writeDraft,
     ...(writeOutput && { writeOutput }), knowledge, ref, handoff,
   };
 }

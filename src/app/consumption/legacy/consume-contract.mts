@@ -26,7 +26,7 @@ export function changes(values: Change[]) {
 
 export function registration(value: Registration) {
   return object(value) && text(value.knowledge?.target) && text(value.knowledge?.snapshot) &&
-    scopes(value.scope) && changes(value.changes) && Array.isArray(value.rules) &&
+    (value.knowledge.starts === undefined || list(value.knowledge.starts)) && scopes(value.scope) && changes(value.changes) && Array.isArray(value.rules) &&
     value.rules.every(rule => object(rule) && text(rule.ref) && text(rule.text)) &&
     Array.isArray(value.items) && value.items.every(item => object(item) && text(item.id) && text(item.topic) &&
       text(item.scope) && text(item.basis) && text(item.version) && text(item.reason) && text(item.owner) &&

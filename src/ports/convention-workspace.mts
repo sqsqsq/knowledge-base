@@ -44,6 +44,10 @@ export interface ConventionWorkspaceHost {
   grant(task: ConventionTaskPin, purpose: 'investigate' | 'review' | 'export'): Awaitable<{
     actor: string; scope: string;
   } | undefined>;
+  // Arranging K needs no task. The host decides who may do it, and can limit the caller to an audience copy by listing records.
+  organize?(request: { action: 'preview' | 'prepare' | 'verify'; target: string; base: string | null }): Awaitable<{
+    actor: string; scope: string; records?: readonly string[];
+  } | undefined>;
   // Resolve the formal predecessor under the existing enterprise authorization.
   previous?(task: ConventionTaskPin, identity: Identity): Awaitable<ConventionRule | null>;
   // The host chooses or rechecks the task's actual installation, independently of W requests.

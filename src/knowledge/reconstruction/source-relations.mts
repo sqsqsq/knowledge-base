@@ -2,6 +2,7 @@ import type { UseCheckPosition, UseCheckProbe, UseCheckProbeSite, UseCheckSource
 import { canonical, canonicalDigest, digest } from '../../shared/values.mjs';
 import type { Fact, Row, Scan } from './inventory.mjs';
 import type { Expression } from './model.mjs';
+import { lineKeys, nameStrength } from './source-keys.mjs';
 import { lineSpan } from './source-windows.mjs';
 import { actionContrasts } from './source-action-contrast.mjs';
 import { argumentValues, assignment, callArguments, compatible, conditionSite as guardKey, coveredReadPositions,
@@ -13,7 +14,11 @@ type Point = { source?: string; path?: string; evidence: string[] };
 type Site = (point: Point, role: string) => UseCheckProbeSite | undefined;
 type Scope = { key: string; entry?: Row; facts: Fact[]; rows: Row[]; local?: LocalFacts };
 type Related = UseCheckSourceProbe & { priority: number; preference: number; consequence: number;
-  draft?: boolean; joint?: true };
+  draft?: boolean; joint?: true; scope?: string; read?: boolean; yields?: true };
+/** `from`: another file that defines this name. The import of the caller has to say so. */
+type Unopened = { name: string; at: UseCheckProbeSite; from?: Row };
+export type Takes = (caller: UseCheckPosition, name: string, from: { source?: string; path?: string }) => boolean;
+const followed = (name: string) => lineKeys(name).some(key => key.strength >= nameStrength);
 type Write = { scope: Scope; fact: Fact; target: NonNullable<ReturnType<typeof fieldWrite>> };
 type Group = { scope: Scope; fields: Map<string, UseCheckProbeSite>; writes?: Map<string, Write>; result?: UseCheckProbeSite };
 type Call = { scope: Scope; row: Row; target: string; at: UseCheckProbeSite; next?: UseCheckProbeSite;
@@ -507,7 +512,7 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
     rowScope: (row: Row) => string, factScope: (fact: Fact) => string | undefined,
     fixed: (entry: Row, call: Fact, facts: Fact[]) => { fact: Fact; holds: boolean } | undefined,
     excludeIds: ReadonlySet<string> | undefined, preference: (at: UseCheckPosition) => number, relation?: string,
-    draftUsed?: readonly UseCheckPosition[]): Related[] {
+    draftUsed?: readonly UseCheckPosition[], takes?: Takes): Related[] {
   if (!anchors.length || relation !== undefined && !/^(?:input|effect):[a-f0-9]{64}$/u.test(relation)) return [];
   const inputOnly = relation?.startsWith('input:');
   const effectOnly = relation?.startsWith('effect:');
@@ -534,10 +539,11 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
     if (key) get(key).facts.push(fact);
   }
   const kept = new Map<Direction, Related[]>();
+  const unopened: { row: Related; call: Unopened }[] = [];
   function add(direction: Direction, start: UseCheckProbeSite, targets: UseCheckProbeSite[], weight: number, key: unknown,
       reason: string, distinction: string, caveats = limits,
       context?: { anotherStart?: UseCheckProbeSite; opposite?: UseCheckProbeSite; output?: boolean; provider?: boolean; joint?: true;
-        chain?: true; relation?: string; draft?: boolean }) {
+        chain?: true; relation?: string; draft?: boolean; scope?: string; unopened?: Unopened }) {
     if (relation !== undefined && relation !== context?.relation) return false;
     const another = context?.anotherStart;
     const origin = another && seen(another) && (!seen(start) || preference(another) > preference(start)) ? another : start;
@@ -560,9 +566,11 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
     const rooted = context?.output && context.provider && opposite && !covered(opposite);
     // A controlled use with an unread, grounded supplier can compete with an automatic follow-up. Explicit focus stays ahead.
     const preferred = rooted ? Math.max(chosen, 2) : novelty > 0 || citedContrast || chosen >= 3 && opposite ? chosen : 0;
-    choices.push({ id, priority, preference: preferred, consequence: !preferred && context?.output ? 1 : 0, joint: context?.joint, draft: context?.draft,
-      relation: context?.relation,
-      probe: { direction, reason, distinction, sites: [origin, ...origin === start ? displayed : displayed.slice(0, 3)], limitations: caveats } });
+    const row: Related = { id, priority, preference: preferred, consequence: !preferred && context?.output ? 1 : 0, joint: context?.joint, draft: context?.draft,
+      relation: context?.relation, scope: context?.scope, read: !!citedContrast && [start, ...targets].every(covered),
+      probe: { direction, reason, distinction, sites: [origin, ...origin === start ? displayed : displayed.slice(0, 3)], limitations: caveats } };
+    choices.push(row);
+    if (chosen && context?.unopened) unopened.push({ row, call: context.unopened });
     choices.sort(compare);
     if (choices.length > 4) choices.pop();
     kept.set(direction, choices);
@@ -632,7 +640,7 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
       add('effect', use, [guard, yes, no], choice.action.op === 'return' ? 122 : 116,
         ['joint-effect', guardKey(choice.guard), choice.names], '同一动作使用两条路径的不同取值',
         `两条局部路径通向同一次使用处。并读判断与两支赋值，核对 ${names} 采用的原式。`, limits,
-        { anotherStart: guard, opposite: guard, joint: true });
+        { anotherStart: guard, opposite: guard, joint: true, scope: scope.key });
     }
     // A local reassignment breaks the chain. Only simple assignments and compatible observed paths are followed.
     const visited = new Set<string>();
@@ -822,7 +830,7 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
           ['guarded-result', qualification.row.id, call.row.id, guardId, holds, physical(call.consumed)],
           '资格判断控制产出及其实际使用', `按完整条件为${holds ? '真' : '假'}的路径，并读资格、产出调用和结果的实际使用。` +
             (missing.length ? `本组未附${missing.join('、')}实现原式，对应实现仍待查。` : '用两处候选实现的原式核对各自的作用。'), limits,
-          { opposite: sites[0], joint: true, chain: true, relation: verified,
+          { opposite: sites[0], joint: true, chain: true, relation: verified, scope: call.scope.key,
             draft: !!verified && endpoints.some(site => !covered(site)) && cited(localSites) });
       }
     }
@@ -896,7 +904,9 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
         '从调用追到决定结果的实现', (fixedGuard ? `按静态参数代入，所列条件为${fixedGuard.holds ? '真' : '假'}。` : '') +
           '并读调用、返回或分支原式，核实际传入的情形能走到哪一种结果。',
         [...limits, exact ? '同文件匹配仍须核实运行时覆盖。' : '候选按名称和可见参数形状收窄。实际绑定与同名歧义仍须核实。'],
-        { anotherStart, opposite: unique[0] });
+        { anotherStart, opposite: unique[0], scope: scope.key, unopened: strength >= 2 && peers.length === 1 &&
+          !!call.fact && !previousBinding(scope, call.target.split('.')[0]!, call.fact) && !scope.entry?.parameters?.some(row => row.split(/[^\p{L}\p{N}_$]+/u).includes(call.target)) &&
+          unique.every(target => target === next || target === guard || !covered(target)) ? { name: call.target, at, from: exact ? undefined : candidate.entry! } : undefined });
     }
   }
 
@@ -968,6 +978,13 @@ export function sourceRelations(scan: Scan, anchors: readonly UseCheckPosition[]
         [...limits, '上层调用与同一实现的递归调用未作为新的使用方。'], { opposite: targets[0] });
     }
   }
+  // A contrast read in full has nothing left to open. Another cited action still lacks its own implementation, so that one goes first.
+  const effects = kept.get('effect');
+  const lead = effects?.[0];
+  // A telling name is also followed through the originals that share it, so a plain one has more need of this place.
+  const turn = lead?.read && unopened.sort((a, b) => Number(followed(a.call.name)) - Number(followed(b.call.name)) || compare(a.row, b.row))
+    .find(({ row, call }) => row.scope !== lead.scope && (!call.from || takes?.(call.at, call.name, call.from)))?.row;
+  if (turn) kept.set('effect', [turn, { ...lead, yields: true }, ...effects!.filter(row => row !== lead && row !== turn)]);
   const ordered = [...kept.values()].map(rows => rows[0]!).sort(compare);
   return [...ordered, ...[...kept.values()].flatMap(rows => rows.slice(1)).sort(compare)];
 }

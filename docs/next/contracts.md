@@ -18,6 +18,7 @@
 | `kit/api/access.mjs` | 用 `capabilities`、`negotiate` 和 `assemble(send, sendV2)` 选择并绑定读侧能力；单次标准流用 `serve(send, sendV2)`。旧 `kit/access/` 相关导入保留原调用 |
 | `v: 1`、`providerV: 1` | `v: 1` 是调用方的 context、evidence、list、page。`providerV: 1` 是提供方的 search、related、read、list、page。沿用[原读取协议](../integration/platform-integration.md#3-平台读取约定-providerv-1) |
 | `providerV: 2` | 本机封存读取由 `installationV2(root)` 装配，企业定向读取由 `enterpriseReading({ bind, query, cursorKey, search? })` 装配。按 `open` 与实际覆盖核验版本、目标及操作。[受管替换示例](enterprise-reading.md) |
+| `domainV: 1` | 按业务称呼、分类和旧引用查找，与 `providerV: 2` 使用同一快照。本机封存索引由 `installationDomain(root)` 装配，受管宿主通过 `OpenDomain` 提供。返回的引用回到 `providerV: 2` 读取正文。[读法](../../skills/access/接入说明.md#按业务称呼、分类和旧引用查找) |
 | `kb.consume/1`、`kb.consume/2` | 保留 prepare、verify、receive。旧请求沿用原字段与真实任务绑定。v2 通过已装配的定向读取，并使用原任务提供的可信登记与回执 |
 | 索引构建和共用投影 | 工作区包的 `kit/cli/kb-index.cmd` 构建与封存本地索引。`kit/api/index.mjs` 提供[存储中性的正式投影](projection-port.md) |
 | K、W 和发布状态 | 按各自格式、权限和兼容条件处理。[受管发布和台账](publication.md#本地装配与迁移) · [工作区迁移](../contracts/interfaces.md#工作区迁移) |
@@ -72,7 +73,7 @@
 |---|---|---|
 | open | `requestedSnapshot?, purpose, knownAt?, eventAt?` | 固定 M、语义版本、可用能力、可读范围与保留时段。目标、时点与历史不匹配时不自动换最新 |
 | resolve | `refs[]` 或 `names[]` 及已知用途 | 正式成员、精确修订、候选和对应理由。同名多项不得只选首项 |
-| search | `question`、授权范围内的过滤条件 | 正文候选、来源类别、可否对应本版。无版本线索不伪装成正式成员 |
+| search | `question`、授权范围内的过滤条件 | 正文候选、来源类别、可否对应本版。无版本线索不伪装成正式成员。可选 `candidateState` 为 `hits`、`empty` 或 `limited`，与 `coverage` 分开。[含义与后续行动](../v311/reading-feedback.md) |
 | neighbors | `roots[], relation, direction, pageSize, cursor?` | 邻接边、目标与限定、可查证据及分页位置。读取方向不授权语义逆转 |
 | rulesFor | `controls, event, stage, uses?, knownInputs?, cursor?` | 可能影响的全组条款、前提、例外、决定和必要依据引用。缺条件时保留可能分支 |
 | fetch | `refs[], projection` | 同一成员的作用域、正文或结构、各自来源 K 修订、核对值和缺项。不得按近似 ID 替换修订 |
@@ -128,6 +129,7 @@
 | 调用 | 输入与可信绑定 | 输出 |
 |---|---|---|
 | prepare | `v, requestId, target, goal, scope, changes`，可选 `task`、已固定的 `snapshot`、结构化输入与进度。指定任务后须由受管端取得可信绑定 | 用途候选、每项必核理由、精确引用、条件分区、证据覆盖、裁决、限制、建议动作、可保存的登记 |
+| prepare 的 `domainStarts` | 可选，最多 16 项领域查询条件 | 读端在同一快照重新查询，仍成立的入口参与准备，响应的 `domain` 逐项说明。[行为](../v312/runtime.md#读取) |
 | verify input | 固定登记和本次实际发送版本，含最后可观察的材料及位置 | 哪项进了输入、遗漏或被改写、尚未观测及是否需要补证 |
 | verify artifact | 实物修订、实际内容与用途、逐项声明及依据，可信端提供确认的要求、批准、正式清单和独立复读 | 逐项结果、失误位置、当前允许的用途、需要重开项。结构与正式效力分别返回 |
 | receive | 接收方当前身份、原任务的可信登记、实收副本和当前读取范围 | 原登记与实收差异，旧依据是否可回读，新版影响及未决交接。无原登记只能报告本次能核实的部分 |

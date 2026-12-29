@@ -115,7 +115,8 @@ function fallback(send: Send, base: Request, object: string): Result {
   return { status: 'partial', items, gaps, snapshot: found.snapshot };
 }
 
-export function query(input: unknown, send: Send) {
+/** `from` replaces what the search found as the place to follow relations from. */
+export function query(input: unknown, send: Send, from?: string[]) {
   const q = input as QueryRequest | null;
   const requestId = text(q?.requestId) ? q.requestId : null;
   const target = text(q?.target) ? q.target : null;
@@ -141,8 +142,8 @@ export function query(input: unknown, send: Send) {
       const complete = first.status === 'partial' && items[0]?.content && send.visiblePage?.(target, snapshot, q.object!, items[0].content);
       page(first, q.object!, !!complete);
     }
-    if (q.op !== 'context' || !items.length) return result(first.status, items, gaps, snapshot);
-    const objects = [...new Set(items.map(row => row.object))];
+    const objects = q.op === 'context' ? from ?? [...new Set(items.map(row => row.object))] : [];
+    if (!objects.length) return result(first.status, items, gaps, snapshot);
     const next = exchange(send, { ...base, op: 'related', snapshot, objects });
     if (next.status === 'denied' || next.status === 'version_mismatch') return result(next.status);
     if (next.status === 'unsupported') gaps.push('来源不支持关联查询，不能排除其他约束');

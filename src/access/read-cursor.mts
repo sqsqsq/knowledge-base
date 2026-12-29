@@ -1,13 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { canonical } from '../shared/values.mjs';
 import { readScope } from './reading.mjs';
-import type { RequestV2 } from '../ports/reading.mjs';
 
 export function sealScope(key: Uint8Array, context: unknown) {
   return 'kb.scope/1:' + createHmac('sha256', key).update('kb.readable-scope/1\n').update(canonical(context)).digest('hex');
 }
 
-export function readCursor(key: Uint8Array, request: RequestV2, scope: string) {
+export function readCursor(key: Uint8Array, request: object, scope: string) {
   const bound = canonical([readScope(request), scope]);
   const mac = (tag: string) => createHmac('sha256', key).update('kb.cursor/1\n').update(bound).update('\n').update(tag).digest();
   function read(token?: string) {

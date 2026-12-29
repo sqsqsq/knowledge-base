@@ -1,11 +1,20 @@
 import type { History, Observation } from '../app/production/item.mjs';
 import type { Vocabulary } from '../knowledge/model/vocabulary.mjs';
-import type { Page } from '../knowledge/records.mjs';
+import type { Identity, Page } from '../knowledge/records.mjs';
 import type { Effect, Values } from '../knowledge/reconstruction/rules.mjs';
 import type { WriteGroup as StoredWriteGroup } from '../app/production/write-store.mjs';
 
 export type WriteOperation = 'object' | 'claim' | 'note' | 'link' | 'field' | 'inventory' | 'rule' |
-  'rename' | 'replace' | 'withdraw' | 'select' | 'challenge';
+  'rename' | 'replace' | 'withdraw' | 'select' | 'challenge' | 'carry' | 'domain';
+
+/** What a domain proposal needs beyond the ordinary fields. Nothing here is guessed when it is left out. */
+export type DomainInput = {
+  action?: 'add' | 'revise' | 'withdraw'; prior?: string;
+  space?: string; axis?: string; from?: string; until?: string; language?: string;
+  external?: Identity;
+  /** How an earlier formal reference relates to what holds now: what changed, which exact references, and where each use goes. */
+  change?: string; sources?: readonly string[]; destinations?: readonly { members: readonly string[]; when?: readonly string[] }[];
+};
 
 export type WriteIntent = {
   id: string;
@@ -43,9 +52,15 @@ export type WriteIntent = {
   stageBasis?: readonly string[];
   at?: string;
   where?: readonly string[];
+  prior?: string;
+  domain?: DomainInput;
 };
 
+/** Business text with its original positions. The program registers the evidence and builds the intents. */
+export const proseFormat = 'kb.prose/1' as const;
+
 export type WriteRequest = {
+  format?: typeof proseFormat;
   request: string;
   at: string;
   mode: 'apply' | 'preview';
@@ -53,6 +68,8 @@ export type WriteRequest = {
 };
 
 export type AuthoringIdentity = { strategy: 'anchored-local/1'; namespace: string; period: string };
+
+export type SourcePosition = { source?: string; path: string; lines: string };
 
 export type AuthoringContext = {
   /** Current authorized task, pinned records and effective vocabulary. */
@@ -65,6 +82,8 @@ export type AuthoringContext = {
   hiddenSubmissions?: boolean;
   /** Read the exact fixed passage under current access. Undefined means unavailable. */
   evidenceText?(history: History, observation: Observation): string | undefined;
+  /** Reads one position of a source fixed for this task, without registering it. A string says why it is unavailable. */
+  locate?(history: History, position: SourcePosition): Observation | string;
 };
 
 export type WriteStatus = 'saved' | 'unchanged' | 'preview' | 'stale_input' | 'ambiguous' | 'contradiction' |

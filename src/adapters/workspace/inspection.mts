@@ -88,6 +88,7 @@ export function inspect(workspace: string, config: Configuration, provider?: Sou
   };
   if (config.knowledge && target) mapping.knowledge = { ...config.knowledge, root: target.root };
   if (config.authoring !== undefined) mapping.authoring = config.authoring;
+  if (config.domain !== undefined) mapping.domain = config.domain;
   return { sources, knowledge, gaps, problems, mapping, knowledgeRoot: target?.actual,
     sourceRoots: new Map([...locations].map(([id, source]) => [id, source.actual])) };
 }

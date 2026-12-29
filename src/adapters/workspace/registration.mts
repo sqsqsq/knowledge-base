@@ -3,6 +3,7 @@ import {
   renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { Problem } from '../../shared/values.mjs';
 
 export { directory } from '../../access/directory.mjs';
 
@@ -34,6 +35,7 @@ export function save(root: string, previous: string | undefined, content: string
         linkSync(pending, file);
       } else {
         if (load(root) !== previous) throw new Error('Configuration changed');
+        if (retired(root)) throw new Problem('stale_input', '此工作区已迁移，写端已停用');
         renameSync(pending, file);
       }
     } finally {

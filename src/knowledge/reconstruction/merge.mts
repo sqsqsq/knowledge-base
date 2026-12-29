@@ -26,7 +26,7 @@ const number = (prefix: string, data: unknown) => prefix + '.' + digest(canonica
 const ordered = <T extends { id: string }>(rows: T[]) => rows.sort((a, b) => a.id.localeCompare(b.id));
 export const shareableClaim = (claim: Claim) => ['implementation', 'observation', 'document', 'requirement'].includes(claim.kind);
 const document = (claim: Claim) => claim.kind === 'document' || claim.kind === 'requirement';
-const nature = (claim: Claim) => ({
+export const nature = (claim: Claim) => ({
   kind: document(claim) ? 'observation' : claim.kind,
   status: document(claim) ? 'document_only' : undefined,
 });
@@ -46,11 +46,19 @@ export function storedEvidence(ref: EvidenceLocation): RecordPage {
   };
 }
 
-function attach<T extends { id: string; evidence: string[] }>(rows: T[], row: T) {
-  const found = rows.find(item => item.id === row.id);
+/** A number comes from the first wording and stays through a rewrite, so it may stand for something else by now. `says` names what makes two rows the same. */
+function attach<T extends { id: string; evidence: string[] }>(rows: T[], row: T, says: readonly (keyof T)[]) {
+  const same = (item: T) => says.every(key => item[key] === row[key] || canonical(item[key] ?? null) === canonical(row[key] ?? null));
+  const found = rows.find(item => item.id === row.id && same(item)) ?? rows.find(same);
   if (found) found.evidence = unique([...found.evidence, ...row.evidence]);
-  else rows.push(row);
+  else {
+    while (rows.some(item => item.id === row.id)) row.id = number(row.id.split('.')[0]!, [row.id]);
+    rows.push(row);
+  }
 }
+const claimSays = ['text', 'scope', 'kind', 'status'] as const;
+const linkSays = ['to', 'rel', 'scope', 'role', 'qualifier', 'kind', 'status'] as const;
+const fieldSays = ['name', 'value', 'unit', 'scope', 'qualifier', 'kind', 'status'] as const;
 
 function compareRecords(before: RecordPage, after: RecordPage) {
   return canonical(before) === canonical(after);
@@ -259,7 +267,7 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
         };
         attach(record.claims ??= [], { id: number('claim', [key, claim.text]), label: claim.subject,
           kind: 'observation', text: claim.text, scope: claim.scope, evidence: refs,
-          status: 'document_only' });
+          status: 'document_only' }, claimSays);
         records.set(key, record);
         continue;
       }
@@ -432,7 +440,7 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
               order: clause.order ?? existingClause.order,
               evidence: unique([...existingClause.evidence ?? [], ...clause.evidence]),
             };
-          } else attach(record.claims ??= [], clause);
+          } else (record.claims ??= []).push(clause);
           if (keepReplacement && replacement && old && replacement.id !== clause.id &&
               !record.claims?.some(row => row.id === replacement.id)) {
             keepReplacement({ before: clauseId(old, replacement), after: clauseId(record, clause) });
@@ -496,7 +504,7 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
             result.conflicts.push({ kind: 'field', id: item.id, before: previous, after: item });
             block(page.id, 'conflict', item.id);
           }
-        } else attach(page.fields ??= [], item);
+        } else attach(page.fields ??= [], item, fieldSays);
         revised.add(item.id);
       } else if (claim.form === 'link') {
         const link = claim.detail as LinkData;
@@ -515,10 +523,10 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
         const item: Relation = { ...nature(claim), id: number('link', [id, mapped.value, to, claim.scope, link.role, claim.kind, link.scope]),
           rel: mapped.value, role: link.role, qualifier: link.scope, to, scope: claim.scope, text: claim.text, evidence: refs,
           ...(mapped.term ? { term: mapped.term } : {}) };
-        attach(page.links ??= [], item);
+        attach(page.links ??= [], item, linkSays);
       } else {
         attach(page.claims ??= [], { id: number('claim', [id, claim.kind, claim.scope, claim.text]),
-          label: claim.subject, ...nature(claim), text: claim.text, scope: claim.scope, evidence: refs });
+          label: claim.subject, ...nature(claim), text: claim.text, scope: claim.scope, evidence: refs }, claimSays);
       }
       records.set(page.id, page);
     }

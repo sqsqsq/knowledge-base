@@ -10,7 +10,7 @@
 
 工作区包也可从 `kb.cmd ask --request-file - --json` 走同一消费信封。独立安装的 `kb-access.cmd` 从标准输入收一份 UTF-8 JSON，按单次装配输出。企业程序有自己的进程内适配或任务绑定时，直接使用 `assemble(send, sendV2)`。`send` 保留旧协议与 `send.binding(target, task)`，`sendV2` 取 `installationV2(accessRoot)` 或 `enterpriseReading({ bind, query, cursorKey, search? })` 的返回值。`serve(send, sendV2)` 供受管宿主走同一标准流。发布台账和 W 的状态库均由写端持有。
 
-开始时只要原问题。已知正式引用可以随改动和范围提供。程序先从搜索线索确认正式成员，再反查 `uses`、`applies_to` 和 `controls`。独立规则页与场景页可以分开。作用点从本版成员取得，有齐全作用点时调用 `rulesFor` 取该组成员并批量核对依据。覆盖不全时仍返回独立取得的内容和缺口。每条正式用途的限制随结果返回。
+开始时只要原问题。已知正式引用可以随改动和范围提供。程序先从搜索线索确认正式成员。已有确认的对象时，只是用词相近的命中列为候选，[不作为起点](../v313/README.md#0.14.1-消费端修复)。随后反查 `uses`、`applies_to` 和 `controls`。独立规则页与场景页可以分开。作用点从本版成员取得，有齐全作用点时调用 `rulesFor` 取该组成员并批量核对依据。覆盖不全时仍返回独立取得的内容和缺口。每条正式用途的限制随结果返回。
 
 请求使用 `v: "kb.consume/2"`。查询或学习用无任务的 `prepare`，并给 `purpose: "explain"` 或 `"learn"`。学习的 `grounding` 随 `eventAt` 上实际生效的条款和批准变化，到期时需更新受影响的练习。人工或受管交互可提交 `task`、`scope`、`changes`、`values`、`knownAt` 和 `eventAt`。`prepare` 允许空用途与改动清单。缺少实际改动证据时结果明确保留该缺口。`verify` 另给 `stage: "input"` 或 `"artifact"` 和 `actual`。`receive` 需要实收副本的 `actual`，分别重读原登记所用参照与当前参照。
 

@@ -2,7 +2,7 @@ import { enterpriseIndex, ProjectionMismatch } from '../../access/enterprise-ind
 import { readFailure, validRead } from '../../access/reading.mjs';
 import { readCursor, sealScope } from '../../access/read-cursor.mjs';
 import type { EnterpriseBinding, PublishedView, QueryProjection, SearchCandidates } from '../../ports/enterprise-reading.mjs';
-import { readOps, type ReadStatus, type SendV2 } from '../../ports/reading.mjs';
+import { readOps, type ReadStatus, type SendV2, type Slice } from '../../ports/reading.mjs';
 import { compareKnownAt } from '../../shared/reading-time.mjs';
 import { diff, history, impact } from './history.mjs';
 
@@ -42,13 +42,15 @@ export function enterpriseReading(options: {
       const { after } = position;
       const index = enterpriseIndex(entry, access, options.query, options.search);
       if (!index.available()) return fail('unavailable');
-      const finish = (slice: { items: unknown[]; gaps: string[]; next?: string; stale?: boolean }) => {
+      const finish = (slice: Slice<unknown>) => {
+        if (slice.failed) return fail(slice.failed);
         if (slice.stale && !slice.items.length) return fail('version_mismatch');
         const gaps = [...new Set([...position.gaps, ...slice.gaps])];
         return { providerV: 2, requestId: request.requestId, target: request.target, op: request.op, snapshot: entry.snapshot,
           items: slice.items, status: gaps.length ? 'partial' : slice.items.length ? 'ok' : 'no_match',
           coverage: { scope: request.op, state: slice.next ? 'more' : gaps.length ? 'limited' : 'complete', restricted: index.restricted },
-          gaps, ...(slice.next ? { nextCursor: pager.write(slice.next, gaps) } : {}) };
+          gaps, ...(slice.candidateState ? { candidateState: slice.candidateState } : {}),
+          ...(slice.next ? { nextCursor: pager.write(slice.next, gaps) } : {}) };
       };
       const compared = (id: string) => {
         const other = views.find(view => view.snapshot === id && view.namespace === entry.namespace && view.lineage === entry.lineage);

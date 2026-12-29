@@ -1,6 +1,6 @@
 {
   "name": "knowledge-base",
-  "version": "0.10.1",
+  "version": "0.14.4",
   "private": true,
   "type": "module",
   "engines": {

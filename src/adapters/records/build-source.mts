@@ -1,7 +1,5 @@
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { directory } from './read/directory.mjs';
-import { blobs, gitEnvironment, inspectGit, type tree } from './read/git.mjs';
+import { blobs, gitRows, inspectGit, type tree } from './read/git.mjs';
 import { treeEntries } from '../sources/tree-stream.mjs';
 import { diffMode, isFormalMarkdown } from './formal-git-rows.mjs';
 
@@ -12,26 +10,6 @@ export function formalSource(root: string, ref: string) {
   const info = inspectGit(base, ['.git'], ref);
   if (info.status !== 'resolved' || !info.commit) throw new Error('Could not resolve the requested formal Git ref');
   return { root: base, revision: info.commit, lineage: ref };
-}
-
-async function* gitRows(root: string, args: string[]) {
-  const { git, env } = gitEnvironment();
-  const process = spawn(git, ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args],
-    { cwd: root, env, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-  const completion = once(process, 'close').then(([code]) => code === 0, () => false);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let remainder = '';
-  try {
-    for await (const chunk of process.stdout) {
-      const rows = (remainder + decoder.decode(chunk, { stream: true })).split('\0');
-      remainder = rows.pop()!;
-      yield* rows;
-    }
-    if (remainder || decoder.decode() || !await completion) throw new Error('Could not read the fixed formal tree');
-  } finally {
-    if (process.exitCode === null) process.kill();
-    await completion;
-  }
 }
 
 const formalPath = (path: string) => path.startsWith('kb/') && isFormalMarkdown(path);

@@ -9,7 +9,7 @@ import { after, test } from 'node:test';
 import { packageAccess } from '../scripts/package-access.mjs';
 import { packageWorkspace } from '../scripts/package-workspace.mjs';
 import { prepare } from '../examples/enterprise-reading/prepare.mjs';
-import { compose } from '../examples/enterprise-reading/serve.mjs';
+import { compose, composeReading } from '../examples/enterprise-reading/serve.mjs';
 import { bindingPublication } from './fixtures/binding-publication.mjs';
 
 const root = mkdtempSync(join(tmpdir(),'p6b-'));
@@ -475,4 +475,134 @@ test('a managed three-page publication crosses an evidence page in a formal K la
   for (const item of removed.groups) app.activate(port,target.id,removed.manifest,item.group);
   assert.ok(!ledger.read(scope).active.pages.some(page => page.object === 'rule.partition'));
   t.diagnostic('A stale path leaves the active manifest unchanged; correcting the path preserves the rule; dropping the registration removes it.');
+});
+
+test('an empty, failed, mismatched or withheld search never reads as one another', async () => {
+  const staff = demo.staffBinding;
+  const view = staff.reader.views.find(row => row.snapshot === latest.view.snapshot);
+  const bindSearch = (name, reader = staff.reader) => {
+    const file = join(root, name + '-search.json');
+    writeFileSync(file, JSON.stringify({ ...staff, files: staff.files.map(path => join(demo.distribution, path)),
+      reader: { ...reader, views: reader.views.map(row => row.snapshot === view.snapshot ? { ...row, search: 'verified' } : row) } }));
+    return file;
+  };
+  const config = bindSearch('staff');
+  const key = { target: demo.targetId, audience: 'staff', snapshot: latest.view.snapshot };
+  const hit = k1 + '/' + ruleId;
+  const learn = { v: 'kb.consume/2', target: demo.targetId, op: 'prepare', snapshot: latest.view.snapshot,
+    goal: '设备领用', purpose: 'explain', changes: [], scope: [] };
+  const professional = { ...ordinary, snapshot: latest.view.snapshot };
+  const cases = [
+    // [what the search service did, read status, candidate state, next action]
+    ['found', () => ({ ...key, refs: [ruleId] }), 'partial', 'hits', 'continue'],
+    ['nothing matched', () => ({ ...key, refs: [] }), 'partial', 'empty', 'refine'],
+    ['matched part of the pages', () => ({ ...key, refs: [ruleId], complete: false }), 'partial', 'limited', 'resolve'],
+    ['matched an unknown reference', () => ({ ...key, refs: [ruleId, 'object.invented'] }), 'partial', 'limited', 'resolve'],
+    ['returned nothing', () => undefined, 'unavailable', undefined, 'retry'],
+    ['returned another target', () => ({ ...key, target: 'another', refs: [ruleId] }), 'unavailable', undefined, 'retry'],
+    ['returned a damaged answer', () => ({ ...key, refs: 'rule' }), 'unavailable', undefined, 'retry'],
+    ['threw', () => { throw new Error('connection reset at private-host'); }, 'unavailable', undefined, 'retry'],
+    ['said it was down', () => ({ status: 'unavailable' }), 'unavailable', undefined, 'retry'],
+    ['lagged behind', () => ({ ...key, snapshot: mixed.view.snapshot, refs: [hit] }), 'version_mismatch', undefined, 'rebind'],
+    ['refused', () => ({ status: 'denied' }), 'denied', undefined, undefined],
+  ];
+  for (const [what, search, status, candidateState, action] of cases) {
+    const call = await compose(onlineKit, config, undefined, search);
+    const answer = call(request('search', { question: '设备领用' }, latest.view.snapshot));
+    assert.equal(answer.status, status, what + JSON.stringify(answer));
+    assert.equal(answer.candidateState, candidateState, what);
+    assert.doesNotMatch(JSON.stringify(answer), /private-host/);
+
+    // A known reference is still read at its own version. Without one, a failed search stays a failure.
+    const known = call({ ...professional, requestId: 'known' });
+    const open = call({ ...learn, requestId: 'open' });
+    if (status === 'denied') {
+      for (const row of [known, open]) assert.ok(row.status === 'denied' && !row.search, what + JSON.stringify(row));
+      continue;
+    }
+    assert.equal(known.search.action, action, what + JSON.stringify(known.search));
+    assert.equal(known.search.candidateState, candidateState, what);
+    assert.ok(known.registration.rules.length, what);
+    assert.ok(known.registration.rules.every(row => !row.context || JSON.stringify(row).includes(k3) || JSON.stringify(row).includes(k1)), what);
+    const failed = action === 'retry' || action === 'rebind';
+    assert.equal(known.gaps.some(gap => /检索/.test(gap)), failed, what + known.gaps);
+    if (failed && open.grounding) assert.equal(open.grounding.complete, false, what);
+    if (action === 'rebind') assert.equal(open.status, 'version_mismatch', what);
+    else {
+      assert.equal(open.search.action, action, what + JSON.stringify(open.search));
+      assert.equal(open.registration.rules.length > 0, candidateState !== 'empty' && status === 'partial', what);
+    }
+  }
+
+  // A limited reader learns that nothing was shown, never whether something was withheld.
+  const limited = await compose(onlineKit, bindSearch('withdrawn', { ...staff.reader, withdrawn: ['object.restricted'] }), undefined,
+    () => ({ ...key, refs: ['object.restricted'] }));
+  const blank = await compose(onlineKit, bindSearch('withdrawn', { ...staff.reader, withdrawn: ['object.restricted'] }), undefined,
+    () => ({ ...key, refs: [] }));
+  const [withheld, none] = [limited, blank].map(call => call(request('search', { question: '设备领用', pageSize: 5 }, latest.view.snapshot)));
+  assert.equal(withheld.candidateState, 'limited');
+  assert.deepEqual({ ...withheld, requestId: none.requestId }, none);
+
+  // Losing the service later does not remove what an earlier answer established, and repeating the same call stops.
+  const { api, v2 } = await composeReading(onlineKit, config, undefined, query => search(query));
+  let search = () => ({ ...key, refs: [ruleId] });
+  let checkpoint;
+  const bound = () => { throw new Error('No legacy provider is configured'); };
+  bound.binding = (_target, task) => ({ task, canAsk: true, ...checkpoint ? { checkpoint } : {} });
+  const call = api.assemble(bound, v2);
+  const first = call({ ...professional, requestId: 'first' });
+  checkpoint = first.checkpoint ?? first.investigation?.checkpoint;
+  assert.ok(checkpoint, JSON.stringify(Object.keys(first)));
+  search = () => undefined;
+  const second = call({ ...professional, requestId: 'second' });
+  assert.deepEqual(second.investigation?.removed ?? [], []);
+  assert.equal(second.registration.rules.length, first.registration.rules.length);
+  checkpoint = second.checkpoint ?? second.investigation?.checkpoint;
+  assert.equal(second.search.action, 'retry');
+  assert.equal(call({ ...professional, requestId: 'third' }).search.action, 'stop');
+});
+
+test('members of one snapshot keep their own revisions when read back', async () => {
+  const call = await compose(onlineKit, fetchConfig('staff'));
+  const at = mixed.view.snapshot;
+  const found = call(request('resolve', { refs: mixed.events.flatMap(event => event.kind === 'member' &&
+    event.value.member.kind === 'record' ? [event.value.member.id] : []) }, at)).items;
+  const revision = ref => ref.slice(0, ref.indexOf('/'));
+  const one = found[0];
+  const other = found.find(row => revision(row.ref) !== revision(one.ref));
+  assert.ok(other, 'one snapshot holds members of different revisions');
+  const read = refs => call(request('fetch', { refs, projection: 'record' }, at));
+  const both = read([one.ref, other.ref]);
+  assert.deepEqual(both.items.map(row => (row.member ?? row).ref).sort(), [one.ref, other.ref].sort());
+  // Reusing the first revision for the second member loses it, and the answer may not look complete.
+  const wrong = revision(one.ref) + other.ref.slice(other.ref.indexOf('/'));
+  const spliced = read([one.ref, wrong]);
+  assert.ok(!spliced.items?.some(row => (row.member ?? row).id === other.id), JSON.stringify(spliced));
+  assert.deepEqual([both.status, spliced.status, spliced.coverage.state, read([wrong]).status], ['ok', 'partial', 'limited', 'version_mismatch']);
+});
+
+test('a combined relation read that drops what each start proves is not taken as an unrestricted rule', async () => {
+  const { api, v2 } = await composeReading(onlineKit, fetchConfig('staff'));
+  const bound = () => { throw new Error('No legacy provider is configured'); };
+  bound.binding = (_target, task) => ({ task, canAsk: true });
+  // Two confirmed starts are read together. Hits that only share words no longer join them.
+  const run = reader => api.assemble(bound, reader)({ ...ordinary, requestId: 'multi', changes: [{ ...ordinary.changes[0], joins: ['rule.pick'] }] });
+  const drops = input => {
+    const answer = v2(input);
+    return input.op === 'neighbors' && input.roots.length > 1 ? { ...answer, items: [], status: 'no_match',
+      coverage: { ...answer.coverage, state: 'complete' }, gaps: [] } : answer;
+  };
+  // The shipped provider answers a combined read with exactly what each start proves on its own.
+  const roots = ['cap.pick', 'scenario.cabinet', 'rule.pick/accepted'];
+  const edges = (asked, relation, direction) => (v2(request('neighbors', { roots: asked, relation, direction })).items ?? [])
+    .map(edge => JSON.stringify(edge)).sort();
+  for (const relation of ['uses', 'applies_to', 'controls']) for (const direction of ['in', 'out']) {
+    assert.deepEqual(edges(roots, relation, direction), [...new Set(roots.flatMap(root => edges([root], relation, direction)))].sort(), relation + direction);
+  }
+  const right = run(v2), wrong = run(drops);
+  assert.deepEqual(right.registration.scope.map(row => row.use), ['scenario.cabinet']);
+  assert.deepEqual(wrong.registration.scope.map(row => row.use), ['scenario.cabinet'], 'the scope the clause names is still there');
+  assert.equal(wrong.status, 'partial');
+  assert.ok(wrong.gaps.some(gap => /适用范围可能未取全/.test(gap)), JSON.stringify(wrong.gaps));
+  assert.ok(!right.gaps.some(gap => /适用范围可能未取全/.test(gap)));
 });

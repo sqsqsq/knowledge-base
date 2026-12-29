@@ -25,6 +25,12 @@ export type DeliveryMember = {
   evidence?: DeliveryEvidence[];
 };
 
+/** A relation of a visible object. `unavailable`: the other end cannot be read here, which does not mean that it is missing. */
+export type DeliveryLink = {
+  ref: string; rel: string; from: { ref: string; name: string }; to: { ref: string; name?: string; unavailable?: true };
+  fields?: Record<string, unknown>; evidence?: DeliveryEvidence[];
+};
+
 export type DeliveryView = {
   revision: string;
   complete: boolean;
@@ -45,14 +51,30 @@ function clauseFields(record: RecordPage, clause: Clause, context?: RuleContextV
     depends_on: clause.depends_on, status: clause.status };
 }
 
+const located = (contents: CandidateContents, ref: string): DeliveryEvidence => {
+  const site = contents.evidence.get(unversionedRef(ref));
+  return site?.digest && site.version ? { ref, path: site.path, version: site.version, digest: site.digest, lines: site.lines } : { ref };
+};
+
+/** Relations decide which conditions reach a reader who asks about one end only, so they are handed over beside the clauses. */
+export function deliveryLinks(contents: CandidateContents): DeliveryLink[] {
+  const hidden = (id: string) => contents.blocked.has(id) || contents.withheld.has(id);
+  return contents.pages.flatMap(({ record }) => record.type === 'Evidence' || hidden(record.id) ? [] : (record.links ?? []).flatMap(link => {
+    const { id, rel, to, evidence, text, ...rest } = link;
+    if (hidden(record.id + '/' + id)) return [];
+    const other = hidden(to) ? undefined : contents.byId.get(to);
+    // Its text can name the end that may not be read here.
+    const fields = { ...rest, ...(other && text !== undefined ? { text } : {}) };
+    return { ref: record.id + '/' + id, rel, from: { ref: record.id, name: record.name },
+      to: other ? { ref: to, name: other.name } : { ref: to, unavailable: true as const }, fields, evidence: evidence?.map(ref => located(contents, ref)) };
+  }));
+}
+
 export function deliveryView(contents: CandidateContents, revision: string,
     projected: Iterable<ProjectedMember & { context?: RuleContextV2 }>, originals = true): DeliveryView {
   const members: DeliveryMember[] = [];
   const incompleteEvidence = new Set<string>();
-  const proof = (ref: string) => {
-    const site = originals ? contents.evidence.get(unversionedRef(ref)) : undefined;
-    return site?.digest && site.version ? { ref, path: site.path, version: site.version, digest: site.digest, lines: site.lines } : { ref };
-  };
+  const proof = (ref: string) => originals ? located(contents, ref) : { ref };
   for (const row of projected) {
     const { member, payload, context } = row;
     const record = contents.byId.get(member.page);

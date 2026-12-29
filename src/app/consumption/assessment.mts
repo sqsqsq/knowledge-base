@@ -126,7 +126,10 @@ export function consequences(local: Findings, scope: Scope[]) {
       priorities: priorities.map(({ evidence: _, ...edge }) => canonical(edge)).sort(),
       premises: context?.premises.map(({ id, text }) => canonical([id, text])).sort(),
     })));
-    return { use: row.use, owner: row.owner, state: row.state, capabilities: row.uses, consequences: values,
+    // One choice of use may rest on several relations. Each keeps the scope its author wrote and its own basis.
+    const relations = local.scopes.find(known => known.id === row.use)!.relations
+      .map(({ from: _, relation: __, ...edge }) => edge).sort((a, b) => a.ref.localeCompare(b.ref));
+    return { use: row.use, owner: row.owner, state: row.state, capabilities: row.uses, relations, consequences: values,
       effects: visible.map(({ member, rule }) => ({ ref: member.ref, controls: rule.controls,
         event: rule.event, stage: rule.stage, results: rule.effect })) };
   });
@@ -146,7 +149,7 @@ export function questionKey(local: Findings, q: ConsumeRequestV2, scope: Scope[]
   const choices = consequences(local, scope);
   if (new Set(choices.map(row => canonical(row.consequences))).size < 2 ||
       !binding?.canAsk || local.gaps.length) return undefined;
-  const stable = choices.map(({ effects: _, state: __, ...row }) => row);
+  const stable = choices.map(({ effects: _, state: __, relations: ___, ...row }) => row);
   const changes = q.changes.map(row => canonical({ ...row, joins: row.joins && unique(row.joins) })).sort();
   return digest(canonical([q.target, q.task, q.goal, local.auth, binding.readerScope, local.semantics,
     changes, q.values, q.eventAt, binding.points, stable]));

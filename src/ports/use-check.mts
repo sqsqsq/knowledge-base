@@ -128,6 +128,9 @@ type UseFeedbackQuery = { pin: ConventionTaskPin; refs?: readonly string[]; curs
 export type UseFeedbackPage = { items: UseCheckFeedback[]; coverage: Coverage; nextCursor?: string };
 export type UseFeedbackPort = { version: string; read(query: UseFeedbackQuery): UseFeedbackPage | undefined };
 
+/** What one draft was shown before handover, and which places listed before it has since written. */
+/** `asked` came up in the reply to a write. `reread` was put beside the sentence that answers it now. */
+export type UseCheckListing = { draft: string; ids: string[]; settled?: string[]; asked?: string[]; reread?: string[] };
 export type UseCheckRun = {
   summary: UseCheckSummary; items: UseCheckItem[]; checkpoint?: Checkpoint;
   sourceCursor?: string; pendingQuestions?: TrialQuestion[];
@@ -135,6 +138,9 @@ export type UseCheckRun = {
   feedback?: UseCheckFeedbackProgress;
   pendingSources?: UseCheckSourceInput[];
   pendingProbes?: UseCheckSourceProbe[];
+  /** Conditions already shown to this author. One is shown again only after a draft carried and then lost it. */
+  raised?: string[];
+  listed?: UseCheckListing;
 };
 export type UseCheckFeedbackKey = { id: string; stamp: string };
 export type UseCheckFeedbackProgress = {
@@ -164,6 +170,8 @@ export type UseCheckStore = {
   capture(workspace: string, task: string, preparedKey?: string): string;
   latest(binding: UseCheckBinding, at?: string): UseCheckEntry | undefined;
   priorQuestions(binding: UseCheckBinding): TrialQuestion[];
+  /** In the order they were shown, across every version of this work. */
+  listings(binding: UseCheckBinding): UseCheckListing[];
   authorQuestions?(workspace: string, task: string, scope: string, revision: string): TrialQuestion[];
   request(binding: UseCheckBinding, requestId: string): (UseCheckEntry & { revision: string }) | undefined;
   append(binding: UseCheckBinding, entry: UseCheckEntry, guard: UseCheckGuard): { entry: UseCheckEntry; replay: boolean };

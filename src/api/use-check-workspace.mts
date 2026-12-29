@@ -5,12 +5,17 @@ import { advance } from '../app/production/item.mjs';
 import { authoringIdentity } from '../app/production/tasks.mjs';
 import { actionReasonLimit, actualUseCheckItems, advanceUseCheck, isVersionInquiry, preciseSourceSelection,
   presentUseCheck, useCheckPage, useCheckReadbackId, type PreciseSourceSelection } from '../app/production/use-check.mjs';
+import { citedCondition, flat } from '../app/production/use-check-distinctions.mjs';
+import { unreadCounterpart } from '../app/production/use-check-counterparts.mjs';
 import { compareUseChecks, useCheckOccurrenceInputs, type UseCheckContractComparison } from '../app/production/use-check-comparison.mjs';
 import { trialIssue } from '../app/production/try-read-view.mjs';
 import type { WorkspaceAction } from '../app/production/workspace.mjs';
 import { unversionedRef } from '../knowledge/projection/formal-identity.mjs';
 import { object } from '../knowledge/model/semantics.mjs';
 import { ordinaryKey, revisions, type Candidate, type Claim } from '../knowledge/reconstruction/revisions.mjs';
+import type { Rule } from '../knowledge/reconstruction/rules.mjs';
+import { lifted, restrictions } from '../knowledge/reconstruction/revised-sentences.mjs';
+import { overlap, wordsOf, type Draft } from '../knowledge/reconstruction/source-distinctions.mjs';
 import { sourceLines } from '../knowledge/reconstruction/exploration.mjs';
 import { lineSpan } from '../knowledge/reconstruction/source-windows.mjs';
 import type { TrialQuestion } from '../ports/try-read.mjs';
@@ -22,12 +27,14 @@ import {
 import { sourceSnapshot } from '../ports/source.mjs';
 import { canonical, canonicalDigest, digest as contentDigest, Problem } from '../shared/values.mjs';
 import { readTrialQuestion, returnedRefs, trialAuthorScope, tryReadBudget, validateTrialQuestions } from './try-read.mjs';
+import type { Lead } from './review-hint.mjs';
 import type { AuthorCheckFrame } from './use-check-frame.mjs';
 import { unavailableCheck } from './use-check-frame.mjs';
 import { formalSourceReader, queuedPredecessor, readFormalClaims,
   type FormalSourceClaim } from './use-check-formal-sources.mjs';
 import type { UseCheckCall } from './use-check-request.mjs';
-import { checkSourceWindow } from './use-check-sources.mjs';
+import { checkSourceWindow, covers } from './use-check-sources.mjs';
+import { listedPlaces, unwritten, type Unwritten } from './use-check-unwritten.mjs';
 
 const unique = <T,>(rows: Iterable<T>) => [...new Set(rows)];
 const equivalent = (left: unknown, right: unknown) => canonical(left) === canonical(right);
@@ -138,11 +145,15 @@ export function sameProductionResult(frame: AuthorCheckFrame, response: Response
   return response.continuable === true;
 }
 
+/** What this write saved. A brief reply names the entries without their wording. */
+const receiptOf = ({ context, binding }: AuthorCheckFrame, response?: Response) => typeof response?.request === 'string' ?
+  context.io.state.write?.read(binding.workspace, binding.task, response.request) : undefined;
+
 function acceptedLocalBasis(frame: AuthorCheckFrame, response?: Response) {
   const { access, binding, context, rows } = frame;
   if (!response || !access.original || access.managed || access.items || frame.disclosure || binding.subject.kind === 'prepared' ||
     frame.official.length || authoringIdentity(context)) return [];
-  const receipt = typeof response.request === 'string' ? context.io.state.write?.read(binding.workspace, binding.task, response.request) : undefined;
+  const receipt = receiptOf(frame, response);
   const steps = receipt ? receipt.groups.flatMap(group => group.steps) :
     typeof response.item === 'string' && typeof response.revision === 'number' ?
       [{ item: response.item, revision: response.revision }] : [];
@@ -165,6 +176,81 @@ function acceptedLocalBasis(frame: AuthorCheckFrame, response?: Response) {
     return effective.filter(claim => localClaim(claim) && !registeredObjects.has(claim.subject) && introduced.has(ordinaryKey(claim)))
       .flatMap(claim => claim.evidence.filter(ref => registered.has(ref)));
   });
+}
+
+/** Current sentences and the originals they cite, limited to work this author can see. */
+function currentDrafts(frame: AuthorCheckFrame, relations = false): Draft[] {
+  const work = frame.rows.flatMap(({ submissions }) => revisions(submissions).current ?? []);
+  const claims = work.flatMap(row => row.claims ?? []);
+  // A rewritten formal statement is a sentence of this author too.
+  const pages = new Map(frame.official.map(({ record }) => [record.id, record.name]));
+  const rewritten = work.flatMap(row => row.recordEdits ?? []).flatMap(({ record, change, evidence }) => {
+    const text = [change?.text, change?.value, change?.unit, change?.rel, change?.to].filter(Boolean).join(' ');
+    return text ? [{ text, refs: evidence, about: pages.get(record) }] : [];
+  });
+  const names = new Map(claims.flatMap(claim => claim.form === 'object' ? [[claim.subject, claim.text] as const] : []));
+  return [...rewritten, ...claims.flatMap(claim => {
+    if (claim.form === 'object' || claim.form === 'link' && !relations) return [];
+    const about = names.get(claim.subject);
+    if (claim.form !== 'rule') return [{ text: claim.text, refs: claim.evidence, about }];
+    const { detail } = claim as Rule;
+    // Structured branches can carry a condition that their short text does not repeat.
+    return [{ text: claim.text + '\n' + wordsOf(detail), about,
+      refs: unique([...claim.evidence, ...detail.branches.flatMap(branch => branch.evidence)]) }];
+  })];
+}
+
+const revisedQuestion = '旧句 was 的限制在换稿后没有哪一句再作，draft 却仍在说同一件事。新依据改变了原来那类对象、动作或时点吗？有据可保留。';
+
+/** Restrictions these changes have taken away from an object. `settled` names those that stand in the new wording. */
+function liftedRestrictions(frame: AuthorCheckFrame, changes: readonly UseCheckItem[], drafts: readonly Draft[]) {
+  const settled: string[] = [];
+  const found = changes.flatMap(({ id: item, before, after }) => {
+    if (!object(before) || !object(after) || typeof before.text !== 'string' || typeof after.text !== 'string') return [];
+    const id = (was: string) => canonicalDigest(['use-check:revised/1', before.id, was]);
+    // What the new wording makes again can be lost again.
+    settled.push(...restrictions(after.text).map(row => id(row.was)));
+    if (after.textChanged !== true) return [];
+    // A reader who asks about this object does not get what stands under another one.
+    const name = frame.official.find(({ record }) => record.id === before.record)?.record.name;
+    const [own, elsewhere] = [true, false].map(mine => [...drafts, ...name === undefined ? [] : frame.formalStatements()]
+      .filter(row => (row.about === undefined || name === undefined || row.about === name) === mine));
+    const rows = lifted(before.text, { own: own!.map(row => row.text), elsewhere, name });
+    settled.push(...restrictions(before.text).filter(row => !rows.some(({ was }) => was === row.was)).map(row => id(row.was)));
+    return rows.map(row => ({ item, id: id(row.was), text: after.text as string, ...row }));
+  });
+  return { found, settled };
+}
+
+/** Pairs a sentence with the one it replaced, as the comparison of both versions found them. */
+function withFormer(drafts: Draft[], changes: readonly UseCheckItem[]): Draft[] {
+  const former = new Map(changes.flatMap(({ before, after }) => object(before) && object(after) && after.textChanged === true &&
+    typeof before.text === 'string' && typeof after.text === 'string' ? [[after.text, before.text] as const] : []));
+  return former.size ? drafts.map(row => former.has(row.text) ? { ...row, was: former.get(row.text) } : row) : drafts;
+}
+
+/** All text an ordinary reader gets for the task's own question. Nothing is said where that cannot be asked. */
+function heard(frame: AuthorCheckFrame): string | undefined {
+  const question = naturalQuestion(frame);
+  if (!question) return;
+  const batch = readBatch(frame);
+  const texts: string[] = [];
+  for (const row of question.purpose === 'explain' ? [question] : [question, explanationQuestion(question)]) {
+    const { result, limit } = batch.read(row, 'natural');
+    if (limit || result.status !== 'ok' && result.status !== 'partial') return;
+    for (const { record } of result.materials) for (const part of [...record.claims ?? [], ...record.fields ?? []]) texts.push(flat(part.text ?? ''));
+    for (const finding of result.findings) if (object(finding) && object(finding.rule) && typeof finding.rule.text === 'string') texts.push(flat(finding.rule.text));
+  }
+  return texts.join('\n');
+}
+
+const statementLimit = 200;
+/** A large knowledge base is narrowed by the task's own words before any original is opened. */
+function relevantStatements(frame: AuthorCheckFrame): Draft[] {
+  const all = frame.earlierStatements();
+  if (all.length <= statementLimit) return all;
+  const { goal } = frame.first.task;
+  return all.map(row => ({ row, near: overlap(goal, row.text) })).sort((a, b) => b.near - a.near).slice(0, statementLimit).map(({ row }) => row);
 }
 
 export function limitCheck(error: unknown) {
@@ -385,12 +471,16 @@ function sourceOnly(frame: AuthorCheckFrame, capture?: UseCheckCapture): UseChec
 }
 
 type Recorded = { entry: UseCheckEntry; replay: boolean };
-type Pending = { entry: UseCheckEntry; preceding?: string };
+type Pending = { entry: UseCheckEntry; preceding?: string; lead?: Lead };
 const actualDifference = (item: UseCheckItem) => item.kind !== 'source' &&
   (item.observation === 'different' || item.observation === 'missing') && item.refs.length > 0;
 
-function checkActions(items: UseCheckItem[], retainedProbeIds?: ReadonlySet<string>, focusedProbeIds?: ReadonlySet<string>) {
-  const difference = items.find(actualDifference);
+function checkActions(items: UseCheckItem[], retainedProbeIds?: ReadonlySet<string>, focusedProbeIds?: ReadonlySet<string>,
+    questions?: ReadonlyMap<string, { question: string }>) {
+  const difference = items.find(item => questions?.has(item.id)) ?? items.find(actualDifference);
+  const cited = focusedProbeIds?.size ? [] : items.filter(item => item.probe?.reason === citedCondition);
+  const unread = focusedProbeIds?.size ? [] : items.filter(item => item.probe?.reason === unreadCounterpart);
+  if (cited.length || unread.length) items = items.filter(item => !cited.includes(item) && !unread.includes(item));
   const inquiries = items.filter(isVersionInquiry);
   const missingVersion = inquiries.find(item => object(item.after) && item.after.versionStatus === 'no_current_match');
   const version = missingVersion ?? inquiries[0];
@@ -413,13 +503,19 @@ function checkActions(items: UseCheckItem[], retainedProbeIds?: ReadonlySet<stri
   const source = items.find(item => item.kind === 'source' && item.position &&
     (item.observation === 'present' || item.observation === 'incomplete'));
   const chosen = probe ?? (!difference && !version ? source : undefined);
-  return [difference, ...focused.length ? [chosen, version] : [version, chosen], ...other].flatMap(item => !item ? [] : ({
+  // A pair that already shows both ends of the same place says more than the lone end.
+  const lone = unread[0]?.probe?.sites[0];
+  const paired = lone && chosen?.probe?.sites.some(site => site.source === lone.source && site.path === lone.path &&
+    covers(site.lines, lone.lines)) ? chosen : undefined;
+  return [difference, ...cited.slice(0, 1), paired, ...unread.slice(0, 1),
+    ...[...focused.length ? [chosen, version] : [version, chosen]].filter(item => item !== paired), ...other,
+    ...cited.slice(1), ...unread.slice(1)].flatMap(item => !item ? [] : ({
     id: item.id, kind: 'agent' as const,
     reason: item === version ? item === missingVersion ?
       '本次同来源清点尚无该旧说法所用依据的同版内容，可按当前原件核实。' :
       '同来源成员清单未查到旧引用版号，可继续核对旧版层级和对应原位。' :
       preciseSourceSelection(item) ? item.summary :
-        item.probe && item.observation === 'present' ? item.probe.distinction : '核对实际影响与依据范围。',
+        item.probe && item.observation === 'present' ? item.probe.distinction : questions?.get(item.id)?.question ?? '核对实际影响与依据范围。',
   }));
 }
 
@@ -618,15 +714,25 @@ function computeBatch(frame: AuthorCheckFrame, request?: UseCheckRequest, contin
       if (frame.contents.changed.has(member.page)) used.push(...payload.evidence);
     }
   }
-  const previousView = !continuing && !previous && previousAuthorRevision && previousAuthorRevision !== binding.revision ?
+  const former = !continuing && previousAuthorRevision && previousAuthorRevision !== binding.revision ?
     store.latest({ ...binding, revision: previousAuthorRevision }) ??
       store.latest({ ...binding, subject: { kind: 'baseline' }, revision: frame.beforeView().revision }) : undefined;
+  const previousView = previous ? undefined : former;
   const delivery = !continuing && (response || binding.subject.kind !== 'baseline') ? frame.deliveryItems(response) : [];
+  const drafts = continuing ? undefined : withFormer(currentDrafts(frame), delivery);
+  // A prepared view lists no changed pages. The sentences about to be handed over still say which originals they rest on.
+  if (binding.subject.kind === 'prepared' && !requested.length) used.push(...(drafts ?? []).flatMap(row => row.refs));
   const formalClaims = items.flatMap(readFormalClaims);
+  // A draft that returns to earlier wording follows the one before it, which may have settled what was asked back then.
+  const raised = (former ?? previous)?.run.raised;
+  const lost = liftedRestrictions(frame, delivery, drafts ?? []);
+  // One reply asks about the first restriction of a change that has not come up yet.
+  const revised = new Map(lost.found.filter(row => !raised?.includes(row.id)).toReversed().map(row => [row.item, { ...row, question: revisedQuestion }]));
   const sourceBatch = frame.access.original ? checkSourceWindow(frame, sourceInputs, feedback.items,
     continuing ? [] : evidence,
     continuing ? previous?.run.sourceCursor ?? null : undefined, undefined,
     previous?.run.pendingProbes, { ...retained, pendingSources: previous?.run.pendingSources, focus: requested, precise, used, formalClaims,
+      drafts, statements: continuing ? undefined : relevantStatements(frame), raised,
       offerComplement: !continuing && !requested.length && !delivery.some(actualDifference),
       followedFrom: reusableReadbacks(frame, previousView).items }) : undefined;
   items.push(...sourceBatch?.items ?? [], ...delivery);
@@ -718,17 +824,39 @@ function computeBatch(frame: AuthorCheckFrame, request?: UseCheckRequest, contin
     previous: reuseProgress ? previous?.run : undefined, notes: request?.notes, cursor: continuation,
     sourceCursor: sourceBatch?.cursor, pendingQuestions, pendingSources, pendingProbes, feedback: nextFeedback,
     coverage: sourceBatch?.coverage, capabilities: ['agent', 'read'],
-    actions: checkActions(items, sourceBatch?.retainedProbeIds, sourceBatch?.focusedProbeIds),
+    actions: checkActions(items, sourceBatch?.retainedProbeIds, sourceBatch?.focusedProbeIds, revised),
   });
   run.feedback = nextFeedback;
   run.pendingSources = pendingSources;
+  const { distinctions, counterparts } = sourceBatch ?? {};
+  const [cited] = distinctions?.items ?? [];
+  // What this very write has changed comes before what was open already.
+  const rewritten = cited && distinctions!.crossed.has(cited.id) ? undefined : delivery.find(item => revised.has(item.id));
+  const first = rewritten ?? cited ?? counterparts?.[0];
+  const draft = first && sourceBatch?.drafts.get(first.id), restriction = first && revised.get(first.id);
+  const asked = restriction?.text ?? draft;
+  // The same sentence can stand in two entries. The one that rests on the original in question is meant.
+  const same = asked === undefined ? [] : receiptOf(frame, response)?.groups.flatMap(group => group.items).filter(row => row.ref && row.after === asked) ?? [];
+  const lead: Lead | undefined = first && { item: first, draft, said: distinctions?.said.get(first.id), revised: restriction,
+    ref: (same.find(row => row.evidence?.some(ref => first.refs.includes(ref))) ?? same[0])?.ref };
+  // Only a question that this reply really shows counts as asked.
+  const shown = new Set(presentCheck(run.summary).next?.flatMap(action => action.kind === 'agent' ? action.items : []));
+  const leads = process.env.KB_USE_CHECK_SUGGESTIONS === '0' ? [] :
+    unique([first?.id, cited?.id, counterparts?.[0]?.id]).flatMap(id => id && (id === first?.id || shown.has(id)) ? [revised.get(id)?.id ?? id] : []);
+  const settled = new Set([...distinctions?.settled ?? [], ...lost.settled]);
+  run.raised = unique([...(raised ?? []).filter(id => !settled.has(id)), ...leads]).slice(-256);
+  if (!run.raised.length) delete run.raised;
+  // Losing again what an earlier list had brought in must be listed again, even when nothing was prepared in between.
+  const { listed } = listedPlaces(store.listings(binding));
+  const written = [...settled].filter(id => listed.has(id));
+  if (written.length || leads.length) run.listed = { draft: '', ids: [], ...(written.length ? { settled: written } : {}), ...(leads.length ? { asked: leads } : {}) };
   if (continuing && selectedMaterial && selectedMaterial !== currentMaterial) run.summary.newMaterial = true;
   const originals = originalFiles([...continuing ? previous?.originals ?? [] : [],
     ...sourceBatch?.rechecked.map(row => row.position) ?? [], ...frame.checkedProofs]);
   const entry: UseCheckEntry = { key: canonicalDigest([input, at, request?.requestId, continuation]), at, input,
     requestId: request?.requestId, signature, run, questions: selected, evidence, uses, change, selectedMaterial,
     feedback: [...new Map([...existingFeedback, ...feedback.items.map(feedbackKey)].map(key => [key.id, key])).values()], originals };
-  return { entry, preceding: latest?.key };
+  return { entry, preceding: latest?.key, lead };
 }
 
 function originalFiles(positions: UseCheckPosition[]) {
@@ -813,6 +941,27 @@ export function displayCheckPage(frame: AuthorCheckFrame, call: Extract<UseCheck
   }
   verifyRetained(frame, record);
   return useCheckPage(frame.binding, record.run, call.page);
+}
+
+/** Shown where a draft is reviewed or prepared. Only a preparation, which already writes, records what was shown. */
+export function checkpoint(frame: AuthorCheckFrame, capture: UseCheckCapture | undefined, observed: ReturnType<typeof automaticCheckResult>): (() => Unwritten | undefined) | undefined {
+  if (process.env.KB_USE_CHECK_SUGGESTIONS === '0' || capture?.kind !== 'prepared' && capture?.kind !== 'reviewed') return;
+  try {
+    const changes = observed && 'entry' in observed ? observed.entry.run.items.filter(item => object(item.before) && item.before.stage === 'formal') : [];
+    const drafts = withFormer(currentDrafts(frame, true), changes);
+    const found = unwritten(frame, drafts, capture.kind === 'prepared', liftedRestrictions(frame, changes, drafts), () => heard(frame));
+    // A managed caller confirms this after the last check of its grants, when nothing else can come between.
+    return found && (() => {
+      if (frame.access.managed && !found.current()) return;
+      if (observed && 'entry' in observed && !('replay' in observed) && found.listing) {
+        observed.entry.run.listed = { ...found.listing, ...(observed.entry.run.listed?.asked ? { asked: observed.entry.run.listed.asked } : {}) };
+      }
+      return found.shown;
+    });
+  } catch {
+    // The draft and its preparation stand on their own. A comparison that failed must not pass for one that found nothing.
+    return () => ({ note: '交付前对照这次没有完成，稿件与准备结果不受影响。可稍后用 review --summary 重看。' });
+  }
 }
 
 export function automaticCheckResult(frame: AuthorCheckFrame, work: Work, response: Response) {

@@ -15,6 +15,7 @@ export function validateWriteOutput(options: WriteOutputOptions, readOnly: boole
 type WriteReport = {
   workspace: string; task: string; request: string; at: string; revision: string; result: string;
   items: WriteItem[]; gaps: string[]; replay?: boolean; continuable?: boolean;
+  carries?: object[]; domain?: object[];
   groups?: { steps: unknown[] }[]; changes: { conflicts: unknown[]; pending: unknown[] };
   checks: object; delta: unknown[]; original?: object;
 };
@@ -54,16 +55,16 @@ export function writeOutput<T extends WriteReport>(report: T, options: WriteOutp
     continuable: continuable ?? at === revision, hasGaps: report.gaps.length > 0, gapCount: report.gaps.length };
   if (options.section) {
     if (options.at && options.at !== view) throw new Problem('stale_input', '编写明细或范围已变化，请重新取摘要');
-    if (!/^\/(items|gaps|groups|checks|changes|delta|original)(\/|$)/.test(options.section)) {
+    if (!/^\/(items|domain|gaps|groups|checks|changes|delta|original)(\/|$)/.test(options.section)) {
       throw new Problem('invalid_arguments', '编写回执分段不存在');
     }
     const page = reviewPage({ ...report }, { ...options, section: options.section }, view);
     return { ...envelope, writeDetails: page.review };
   }
-  const sections = [describeReviewSection('/items', report.items), describeReviewSection('/gaps', report.gaps),
+  const sections = [describeReviewSection('/items', report.items), ...(report.domain ? [describeReviewSection('/domain', report.domain)] : []), describeReviewSection('/gaps', report.gaps),
     ...(report.groups ? [describeReviewSection('/groups', report.groups)] : []),
     describeReviewSection('/checks', report.checks), describeReviewSection('/changes', report.changes),
     describeReviewSection('/changes/conflicts', report.changes.conflicts), describeReviewSection('/changes/pending', report.changes.pending),
     describeReviewSection('/delta', report.delta), ...(original ? [describeReviewSection('/original', original)] : [])];
-  return { ...envelope, ...keyItems(report.items), writeDetails: { mode: 'summary' as const, revision: view, sections } };
+  return { ...envelope, ...keyItems(report.items), ...(report.carries ? { carries: report.carries.slice(0, itemLimit) } : {}), ...(report.domain ? { domain: report.domain.slice(0, itemLimit) } : {}), writeDetails: { mode: 'summary' as const, revision: view, sections } };
 }

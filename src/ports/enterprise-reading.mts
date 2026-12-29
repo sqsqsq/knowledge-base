@@ -48,7 +48,10 @@ export type EnterpriseBinding = {
   allowed?: string[];
   withdrawn?: string[];
 };
-export type SearchCandidates = (query: ProjectionKey & { question: string; types?: string[] }) =>
-  (ProjectionKey & { refs: string[] }) | undefined;
+/** `complete: false` means the service knows that candidates are missing. An empty list only answers this one query. */
+export type SearchAnswer = (ProjectionKey & { refs: string[]; complete?: boolean }) |
+  { status: 'unavailable' | 'denied' | 'version_mismatch' };
+/** `undefined` remains accepted from older adapters and means that no usable answer arrived. */
+export type SearchCandidates = (query: ProjectionKey & { question: string; types?: string[] }) => SearchAnswer | undefined;
 
 export type ProjectionFile = { view: ProjectionView; events: ProjectionEvent[]; digest: string };

@@ -25,6 +25,8 @@ export function vocabulary(value: unknown): Vocabulary | undefined {
   return value as Vocabulary;
 }
 
+export const objectTypeNames = (dictionary?: Vocabulary) => [...objectTypes, ...Object.keys(dictionary?.types ?? {})];
+
 export function objectType(raw: string, dictionary?: Vocabulary) {
   if (registered(objectTypes, raw)) return { value: raw };
   if (dictionary?.types && Object.hasOwn(dictionary.types, raw)) {

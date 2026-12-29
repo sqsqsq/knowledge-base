@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { assembleWorkspaceConventions, conventionWorkspaceV } from '../api/convention-workspace.mjs';
-import { Problem } from '../shared/values.mjs';
+import { garbled, Problem } from '../shared/values.mjs';
 
 try {
-  const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(0)));
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(0));
+  if (garbled(text)) throw new Problem('invalid_arguments', '标准输入里的中文已变成问号，未执行。请先把 $OutputEncoding 设为 UTF-8。原文本来就有连续问号时可写成 \\u003f');
+  const input = JSON.parse(text);
   if (input?.conventionWorkspaceV !== conventionWorkspaceV || process.argv.length > 2) {
     throw new Problem('invalid_arguments', '请由工作区制品启动并提供技术约定 1 版请求');
   }

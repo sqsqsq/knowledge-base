@@ -1,13 +1,17 @@
-import type { AuthoringContext, WriteDraftQuery, WriteGroup as CompiledGroup, WriteRequest } from '../../ports/authoring.mjs';
+import type { AuthoringContext, WriteDraftQuery, WriteGroup as CompiledGroup, WriteIntent, WriteRequest } from '../../ports/authoring.mjs';
 import { canonical, canonicalDigest, Problem } from '../../shared/values.mjs';
-import { compileWrite, normalizeWriteRequest, openWriteDraft, parseWriteForm, writeReferences } from './authoring.mjs';
+import { compileWrite, normalizeWriteRequest, openWriteDraft, parseProse, parseWriteForm, writeReferences } from './authoring.mjs';
 import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
 import { acceptedRevision, historySteps, type History } from './item.mjs';
 import { review } from './review.mjs';
 import { checkedUses, type ConventionChecks } from './convention-use.mjs';
 import type { Page } from '../../knowledge/records.mjs';
 import { revisions } from '../../knowledge/revisions.mjs';
-import type { WriteGroup, WriteGuard, WriteReceipt, WriteStore } from './write-store.mjs';
+import { acceptedEvidence, type WriteGroup, type WriteGuard, type WriteReceipt, type WriteStore } from './write-store.mjs';
+import { compileDomain, proposed, settled, type DomainResult } from './domain-proposals.mjs';
+import type { Library } from '../../knowledge/domain/check.mjs';
+import type { Statement } from '../../knowledge/domain/statement.mjs';
+import { compileCarries, superseded, workingView, type CarryResult } from './working-memory.mjs';
 import { validateWriteOutput, writeOutput, type WriteOutputOptions } from './write-output.mjs';
 
 export type WriteScope = Omit<AuthoringContext, 'revision'> & {
@@ -17,6 +21,9 @@ export type WriteScope = Omit<AuthoringContext, 'revision'> & {
   access?: ReadonlyMap<string, string>;
   catalog?: readonly string[];
   conventions?: ConventionChecks;
+  /** The statements K already holds. Read only when a request makes or changes one. */
+  proposals?: string;
+  domain?: () => Omit<Library, 'pages'> & { official: readonly Statement[]; spaces?: readonly string[] };
 };
 
 type Current = ReturnType<typeof currentWrite>;
@@ -34,7 +41,7 @@ function currentWrite(scope: WriteScope, binding = writeFrame(scope), calculatio
   const histories = [...scope.histories];
   const steps = histories.map(calculation.guard);
   const active = steps.filter((_, index) => index === 0 || !!histories[index]!.observations.length || !!histories[index]!.submissions.length);
-  const revision = canonicalDigest([binding.frame, scope.catalog, active.map(({ item, input, revision }) => [item, input, revision]).sort(),
+  const revision = canonicalDigest([binding.frame, ...(scope.proposals ? [scope.proposals] : []), scope.catalog, active.map(({ item, input, revision }) => [item, input, revision]).sort(),
     histories.flatMap(history => history.submissions.filter(row => row.revision === null).map(row => row.raw))]);
   return { context: { ...scope, histories, revision }, ...binding, calculation,
     steps: new Map(steps.map(step => [step.item, step])) };
@@ -136,9 +143,29 @@ function scopedReview(histories: History[], access?: ReadonlyMap<string, string>
   } } }, ...histories.slice(1)];
 }
 
+function granted(receipt: WriteReceipt, current: Current) {
+  return receipt.scope === current.authority && Object.entries(receipt.access ?? {}).every(([item, grant]) =>
+    current.context.access?.get(item) === grant);
+}
+
+/** Open questions and corrections this author may still see. Everything here is rebuilt from the original receipts. */
+export function workingMemory(store: WriteStore, scope: WriteScope, calculation?: ReturnType<typeof historySteps>) {
+  const current = currentWrite(scope, undefined, calculation);
+  const { visible, replaced } = remembered(store, scope, current);
+  return workingView(current.context, visible, replaced);
+}
+
+function remembered(store: WriteStore, scope: WriteScope, current: Current) {
+  const chain = store.list(current.workspace, current.task);
+  return { replaced: superseded(chain.flatMap(row => row.receipts)),
+    // An earlier task's per-item grants cannot be checked here, so only receipts without them carry over.
+    visible: chain.reverse().flatMap(({ task, receipts }) => receipts.filter(receipt => task === current.task ? granted(receipt, current) :
+      !Object.keys(receipt.access ?? {}).length && receipt.scope === canonicalDigest([current.workspace, task, scope.authority]))
+      .map(receipt => ({ ...receipt, ...(task === current.task ? {} : { from: task }) }))) };
+}
+
 function requireReceiptAccess(receipt: WriteReceipt, current: Current) {
-  if (receipt.scope !== current.authority || Object.entries(receipt.access ?? {}).some(([item, grant]) =>
-    current.context.access?.get(item) !== grant)) throw new Problem('out_of_scope', '编写回执超出当前授权范围');
+  if (!granted(receipt, current)) throw new Problem('out_of_scope', '编写回执超出当前授权范围');
 }
 
 export function receiptItems(receipt: WriteReceipt) {
@@ -151,7 +178,13 @@ function receiptView(storeReceipt: WriteReceipt, current: Current, replay: boole
   const items = groups.flatMap(group => group.items);
   const failed = items.some(item => item.status !== 'saved' && item.status !== 'unchanged');
   const saved = items.some(item => item.status === 'saved');
-  const result = failed ? (saved ? 'partial' : 'blocked') : saved ? 'saved' : 'unchanged';
+  const carries = carryOutput(groups.flatMap(group => group.carries ?? []));
+  // Leaving a question is not saving knowledge, so it never reports a saved draft.
+  const lost = groups.flatMap(group => group.carries ?? []).filter(row => row.status !== 'recorded');
+  const domain = groups.flatMap(group => group.domain ?? []);
+  const unsettled = domain.filter(row => !settled(row));
+  const result = !items.length && (carries || domain.length) ? sideOutcome([...groups.flatMap(group => group.carries ?? []), ...domain]) : failed ? (saved ? 'partial' : 'blocked') :
+    saved ? (lost.length || unsettled.length ? 'partial' : 'saved') : 'unchanged';
   const bounds = new Map<string, { before: number; after: number }>();
   for (const { steps } of groups) for (const step of steps) {
     const prior = bounds.get(step.item);
@@ -180,11 +213,76 @@ function receiptView(storeReceipt: WriteReceipt, current: Current, replay: boole
     return now !== undefined && sameStep(step, now);
   }) && !groups.some(group => group.stale?.length || group.items.some(item => item.status === 'stale_input'));
   return { workspace: current.workspace, task: current.task, request, at, revision: current.context.revision,
-    result, items, groups, replay, continuable, ...verification,
-    gaps: [...new Set([...groups.flatMap(group => group.gaps ?? []), ...verification.gaps,
+    result, items, ...carries, ...domainOutput(domain), groups, replay, continuable, ...verification,
+    gaps: [...new Set([...lost.map(({ id, reason }) => '待核问题 ' + id + ' 未留下：' + reason),
+      ...unsettled.map(({ id, reason }) => '领域判断 ' + id + ' 未记录：' + reason), ...groups.flatMap(group => group.gaps ?? []), ...verification.gaps,
       ...(!sameFrame ? ['编写策略或有效词表已变化，请用当前评审修订接续'] : []),
       ...(!usesCurrent ? ['此回执涉及的技术约定须重新核对'] : []),
     ])] };
+}
+
+/** Which statement a proposal concerns and what a later correction has to name. The statement itself is under review /domain. */
+function domainOutput(rows: DomainResult[], preview = false) {
+  return rows.length ? { domain: rows.map(({ proposal, ...row }) => ({ ...row, ...(preview && row.status === 'recorded' ? { status: 'preview' as const } : {}),
+    ...(proposal ? { proposal: proposal.statement.id, digest: proposal.digest, kind: proposal.statement.kind } : {}) })) } : undefined;
+}
+
+function carryOutput(rows: CarryResult[], preview = false) {
+  return rows.length ? { carries: rows.map(({ carry, ...row }) => ({ ...row, ...preview && row.status === 'recorded' ? { status: 'preview' as const } :
+    { issue: carry?.issue, change: carry?.change } })) } : undefined;
+}
+
+function sideOutcome(rows: { status: string }[]) {
+  const kept = rows.filter(row => row.status === 'recorded').length, same = rows.filter(row => row.status === 'unchanged').length;
+  return same === rows.length ? 'unchanged' : kept + same === rows.length ? 'recorded' : kept ? 'partial' : 'blocked';
+}
+
+/** Judgements about objects are read against the draft as this request leaves it. A group is kept whole or not at all. */
+function proposeDomain(store: WriteStore, current: Current, request: WriteRequest, intents: WriteIntent[], compiled: WriteGroup[]) {
+  const planned = withPlan(current.context.histories, compiled);
+  const pages = overlayCandidates([...current.context.baseline], composition(current, planned));
+  const formal = current.context.domain?.() ?? { official: [] };
+  const relies = new Map<string, Set<string>>(), before = new Set(current.context.histories.flatMap(acceptedEvidence).map(read => read.id));
+  const groupOf = (intent: WriteIntent) => intent.group ?? intent.id;
+  const order = [...new Set([...compiled.map(row => row.id), ...intents.map(groupOf)])];
+  /** The first group that is about to save it, which is this one if it saves it too. */
+  const from = (id: string, wanted: string) => {
+    const named = wanted.startsWith('@') ? wanted.slice(1) : undefined, judged = named && intents.find(row => row.id === named);
+    return judged ? groupOf(judged) : compiled.toSorted((a, b) => Number(b.id === id) - Number(a.id === id)).find(row =>
+      row.items.some(item => item.status === 'preview' && (named ? item.id === named : item.ref === wanted)) ||
+      !before.has(wanted) && row.submissions.some(({ dependencies }) => dependencies.some(read => read.id === wanted)))?.id;
+  };
+  // Groups are saved in the order they are written, so nothing can wait for a later one.
+  const follows = (origin: string | undefined, id: string) => !!origin && order.indexOf(origin) > order.indexOf(id);
+  const later = (intent: WriteIntent, wanted: string) => follows(from(groupOf(intent), wanted), groupOf(intent));
+  const results = compileDomain({ ...current.context, histories: planned }, request, intents, compiled.flatMap(group => group.items), relies,
+    { ...formal, pages, later, pending: proposed(store.list(current.workspace, current.task).filter(row => row.task === current.task).flatMap(row => row.receipts)) });
+  const failed = new Set(compiled.filter(group => group.items.some(item => item.status !== 'preview' && item.status !== 'unchanged')).map(group => group.id));
+  // Read before any group is refused, while each still shows what it would have saved.
+  const needs = new Map([...Map.groupBy(intents, groupOf)].map(([id, members]) => [id, [...new Set(members.flatMap(intent => [...relies.get(intent.id) ?? [],
+    ...[intent.target, intent.to, ...intent.basis ?? [], ...intent.domain?.destinations?.flatMap(way => way.members) ?? []].filter(value => value?.startsWith('@')) as string[]])
+    .flatMap(wanted => from(id, wanted) ?? []))].filter(origin => origin !== id)]));
+  for (const [id, all] of Map.groupBy(results, row => row.group)) {
+    const group = compiled.find(group => group.id === id), origins = needs.get(id)!;
+    const late = origins.find(origin => follows(origin, id));
+    const stopped = !!late || failed.has(id) || origins.some(origin => failed.has(origin));
+    const rows = !stopped && all.every(settled) ? all : all.map((row): DomainResult => settled(row) ?
+      { id: row.id, group: id, status: 'blocked', reason: late ? '所用的内容写在后面的组 ' + late + ' 里，请把那一组移到前面，或合成一组' : stopped ? '所依赖的内容未保存' : '同组的其他判断未记录' } : row);
+    if (rows.some(row => !settled(row))) failed.add(id);
+    if (!group) compiled.push({ id, guards: [], submissions: [], items: [], domain: rows, requires: origins });
+    else {
+      group.domain = rows;
+      group.requires = [...new Set([...group.requires ?? [], ...origins])];
+      if (failed.has(id)) Object.assign(group, { submissions: [], items: group.items.map(item => item.status === 'preview' || item.status === 'unchanged' ?
+        { id: item.id, group: id, status: 'blocked', reason: '同组的领域判断未记录' } : item) });
+    }
+  }
+  // What builds on a group that is not saved is not saved either, and a preview has to say so.
+  for (const group of compiled) if (!failed.has(group.id) && group.requires?.some(id => failed.has(id))) {
+    failed.add(group.id);
+    const blocked = { group: group.id, status: 'blocked' as const, reason: '前序变更未保存' };
+    Object.assign(group, { submissions: [], items: group.items.map(({ id }) => ({ id, ...blocked })), ...(group.domain ? { domain: group.domain.map(({ id }) => ({ id, ...blocked })) } : {}) });
+  }
 }
 
 type LoadScope = (items?: readonly string[]) => WriteScope;
@@ -210,12 +308,33 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
   if (output.section && request.at !== initial.context.revision) {
     throw new Problem('stale_input', '预演输入已变化，请用当前评审版重新预演');
   }
-  const compiled = authorizeGroups(initial, compileWrite(initial.context, request, initial.calculation));
+  const left = request.intents.filter(intent => intent.op === 'carry');
+  const judged = request.intents.filter(intent => intent.op === 'domain');
+  const stated = request.intents.filter(intent => intent.op !== 'carry' && intent.op !== 'domain');
+  if (stated.length && scope.histories[0]?.task.knowledge.status === 'resolved' && !scope.histories[0].task.sources.length) {
+    throw new Problem('out_of_scope', '这个任务只含正式知识，没有原件。这里只能提议或更正领域判断，业务内容请用 build --source 另建任务');
+  }
+  const compiled = stated.length ? authorizeGroups(initial, compileWrite(initial.context, { ...request, intents: stated }, initial.calculation)) : [];
+  if (judged.length) proposeDomain(store, initial, request, judged, compiled);
+  if (left.length) {
+    const { visible, replaced } = remembered(store, scope, initial);
+    const carries = Map.groupBy(compileCarries(initial.context, request, left, compiled.flatMap(group => group.items),
+      visible, replaced), row => row.group);
+    for (const [id, rows] of carries) {
+      const group = compiled.find(group => group.id === id);
+      const stopped = group?.items.some(item => item.status !== 'preview' && item.status !== 'unchanged') || group?.domain?.some(row => !settled(row));
+      if (group) group.carries = stopped ? rows.map(({ id, group, status, reason }) => status === 'recorded' ?
+        { id, group, status: 'blocked', reason: '同组判断未保存' } : { id, group, status, reason }) : rows;
+      else compiled.push({ id, guards: [], submissions: [], items: [], carries: rows });
+    }
+  }
   if (request.mode === 'preview') {
     const verification = reviewed(initial, [...initial.context.histories], withPlan(initial.context.histories, compiled));
     const response = { workspace: initial.workspace, task: initial.task, request: request.request, at: request.at,
-      revision: initial.context.revision, result: 'preview', items: compiled.flatMap(group => group.items), ...verification,
-      gaps: [...new Set([...compiled.flatMap(group => group.gaps ?? []), ...verification.gaps])] };
+      revision: initial.context.revision, result: 'preview', items: compiled.flatMap(group => group.items),
+      ...carryOutput(compiled.flatMap(group => group.carries ?? []), true), ...domainOutput(compiled.flatMap(group => group.domain ?? []), true), ...verification,
+      gaps: [...new Set([...compiled.flatMap(group => (group.domain ?? []).flatMap(row => settled(row) ? [] : ['领域判断 ' + row.id + ' 无法记录：' + row.reason])),
+        ...compiled.flatMap(group => group.gaps ?? []), ...verification.gaps])] };
     return { kind: 'response' as const, response: writeOutput(response, output, input) };
   }
   const fresh = load(selected);
@@ -227,6 +346,8 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
   const involved = new Set([...selected, ...groups.flatMap(group => [
     ...group.guards.map(step => step.item), ...group.items.flatMap(item =>
       [...item.item ? [item.item] : [], ...item.choices?.flatMap(choice => choice.item ?? []) ?? []]),
+    // A question repeats the wording it was raised about, so it needs the same grants.
+    ...group.carries?.flatMap(row => row.carry?.members.flatMap(member => member.item ?? []) ?? []) ?? [],
   ])]);
   const access = fresh.access && Object.fromEntries([...fresh.access].filter(([item]) => involved.has(item)));
   const saved = store.commit({ workspace: current.workspace, task: current.task, request: request.request,
@@ -247,6 +368,7 @@ export function writeTask(store: WriteStore, load: LoadScope, value: unknown, ou
 export function readWriteRequest(value: unknown) {
   if (typeof value !== 'string') return normalizeWriteRequest(value);
   const trimmed = value.trimStart();
+  if (/^\uFEFF?format:/.test(trimmed)) return parseProse(value);
   if (!trimmed.startsWith('{')) return parseWriteForm(value);
   let decoded: unknown;
   try {

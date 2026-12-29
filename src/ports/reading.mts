@@ -31,6 +31,8 @@ export type RequestV2<Op extends ReadOp = ReadOp> = {
 export type CoverageV2 = { scope: string; state: 'complete' | 'more' | 'limited' | 'unknown'; restricted?: boolean };
 export type ReadStatus = 'ok' | 'no_match' | 'partial' | 'denied' | 'version_mismatch' |
   'unsupported' | 'unavailable' | 'invalid_request';
+/** What this search returned. It never states whether the knowledge exists. */
+export type CandidateState = 'hits' | 'empty' | 'limited';
 export type MemberV2 = {
   id: string; ref: string; page: string; revision: string; digest: string;
   kind: 'record' | 'clause' | 'scenario' | 'relation' | 'premise' | 'field' | 'state' | 'key'; type: string; name: string;
@@ -81,11 +83,12 @@ export type ItemsV2 = {
 export type ResponseV2<Op extends ReadOp = ReadOp> = {
   [Key in Op]: Envelope & {
     op: Key; snapshot: string | null; status: ReadStatus; items: ItemsV2[Key][];
-    coverage: CoverageV2; gaps: string[]; nextCursor?: string;
+    coverage: CoverageV2; gaps: string[]; nextCursor?: string; candidateState?: CandidateState;
   }
 }[Op];
 
 // The application binds the real principal before providing this transport.
-export type Slice<T> = { items: T[]; next?: string; gaps: string[]; stale?: boolean };
+export type Slice<T> = { items: T[]; next?: string; gaps: string[]; stale?: boolean; candidateState?: CandidateState;
+  failed?: 'unavailable' | 'denied' | 'version_mismatch' };
 export type SendV2 = (request: RequestV2) => unknown;
 export type ReadV2 = <Op extends ReadOp>(request: RequestV2<Op>) => ResponseV2<Op>;

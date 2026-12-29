@@ -17,6 +17,7 @@ for (const file of ['hold.mjs', 'maintenance.md', 'transitions.txt', 'ownership.
   copyFileSync(new URL('./fixtures/authoring/' + file, import.meta.url), join(source, file));
 }
 const guide = readFileSync(new URL('../skills/workspace/authoring.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const guideForm = guide.split("@'\n").slice(1).map(part => part.split("\n'@")[0]).find(part => part.includes('\naxis:'));
 writeFileSync(join(source, 'loan.md'), guide.split('```text\n')[1].split('```')[0]);
 buildWorkspace(workspace);
 const kit = file => import(pathToFileURL(join(workspace, 'kit', file)));
@@ -127,7 +128,7 @@ test('the public form supplies its own independent denominator and carries the s
 });
 
 test('the packaged cold-start guide can be copied from independent source to a preview with one missing cell', () => {
-  const form = guide.split("@'\n")[1].split("\n'@")[0].replaceAll('<修订>', context.revision)
+  const form = guideForm.replaceAll('<修订>', context.revision)
     .replaceAll('<依据1>', guideWays.evidence).replaceAll('<依据2>', guideProof.evidence);
   const result = successful(context, parseWriteForm(form));
   const page = rulePage(next(context, result, 'r1'));
@@ -138,7 +139,7 @@ test('the packaged cold-start guide can be copied from independent source to a p
 
 test('short-form thresholds are unsupported across inventory, rule conditions and effects', () => {
   const input = example.replaceAll('basis: e1', 'basis: ' + first.evidence).replaceAll('basis: e2', 'basis: ' + second.evidence);
-  const fromGuide = guide.split("@'\n")[1].split("\n'@")[0].replaceAll('<修订>', context.revision)
+  const fromGuide = guideForm.replaceAll('<修订>', context.revision)
     .replaceAll('<依据1>', guideWays.evidence).replaceAll('<依据2>', guideProof.evidence);
   for (const [form, source, changed, id] of [
     [fromGuide, 'axis: 方式 = 窗口, 借用柜', 'axis: 方式 <= 借用柜', 'action'],

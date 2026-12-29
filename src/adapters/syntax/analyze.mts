@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
-import { spawnSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type ts from 'typescript';
+import { capture } from '../records/read/capture.mjs';
 
 import type { Span, Expression, Statement, Program } from '../../knowledge/reconstruction/model.mjs';
 export type { Span, Expression, Statement, Procedure, Program } from '../../knowledge/reconstruction/model.mjs';
@@ -312,10 +312,9 @@ export function python(files: string[]): Program[] {
     .map(folder => join(folder, 'python.exe')).find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
   if (!executable || !isAbsolute(executable)) throw new Error('Python unavailable');
   const helper = fileURLToPath(new URL('../syntax.py', import.meta.url));
-  const run = spawnSync(executable, ['-I', '-S', '-B', helper], {
-    cwd: fileURLToPath(new URL('.', import.meta.url)), input: JSON.stringify(files),
-    encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 30_000,
+  const run = capture(executable, ['-I', '-S', '-B', helper], {
+    cwd: fileURLToPath(new URL('.', import.meta.url)), input: JSON.stringify(files), timeout: 30_000,
   });
   if (run.status !== 0) throw new Error('Python AST failed');
-  return JSON.parse(run.stdout) as Program[];
+  return JSON.parse(run.stdout.toString('utf8')) as Program[];
 }
