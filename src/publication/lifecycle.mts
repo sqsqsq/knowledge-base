@@ -3,7 +3,7 @@ import { canonical, digest, Problem } from '../shared/values.mjs';
 import { assemble as assemblePage } from '../access/fragments.mjs';
 import type { Manifest, Page, Piece, Platform } from '../ports/legacy-reading.mjs';
 import type { ReadbackRequest, SearchReadback } from '../ports/publication.mjs';
-import { checkDomain, checkProjection } from './projection-readback.mjs';
+import { checkDomain, verifiedProjection } from './projection-readback.mjs';
 import { allowedObjects, blocked, canonicalScope, index, contents, inFlight, NeedsPublicationContext, plan, projection, signature, superseded } from './plan.mjs';
 import type { Candidate, ChangeRequest, Content, Delivery, FormalPublicationSource, FormalReader, Group, LedgerSelection,
   Observation, Plan, Publication, PublicationSelection, Receipt, Request, State, Target } from './contracts.mjs';
@@ -92,22 +92,33 @@ function confirms(input: ReadbackRequest, receipt: SearchReadback | 'denied' | u
     canonical([...receipt.removed].sort()) === canonical([...input.removed].sort());
 }
 
-function checkChannels(target: Target, query: ReadbackRequest, withdrawn: string[], previousSnapshot = query.baseline): Observation {
+function checkChannels(target: Target, query: ReadbackRequest, withdrawn: string[], previousSnapshot = query.baseline,
+    receipt?: Observation): Observation {
   const { readback } = target;
   const observation: Observation = { baseline: query.baseline, exact: readback ? 'unverified' : 'legacy',
     search: readback ? 'unverified' : 'not_required' };
   if (!readback) return observation;
+  const prior = receipt?.projectionDigest && receipt.projectionSnapshot === query.projectionSnapshot ? receipt : undefined;
+  if (prior) {
+    observation.projectionSnapshot = prior.projectionSnapshot;
+    observation.projectionDigest = prior.projectionDigest;
+    observation.projectionView = prior.projectionView;
+  }
   try {
     const result = readback.exact(query);
     if (result && result !== 'denied' && confirms(query,result) && exactCoverage.every(item =>
       (result.coverage as string[]).includes(item))) {
       const projection = readback.projection;
-      const digest = projection && checkProjection(projection, query, { allowed: allowedObjects(target), withdrawn }, previousSnapshot);
-      if ((!projection || digest) && (!readback.domain || checkDomain(readback.domain, query))) {
+      const verified = projection && verifiedProjection(projection, query, { allowed: allowedObjects(target), withdrawn }, previousSnapshot);
+      const matchesReceipt = !prior || verified?.digest === prior.projectionDigest;
+      if ((!projection || verified) && matchesReceipt && (!readback.domain || checkDomain(readback.domain, query))) {
         observation.exact = 'visible';
         observation.exactProof = result.proof;
         observation.projectionSnapshot = result.projectionSnapshot;
-        if (digest) observation.projectionDigest = digest;
+        if (verified) {
+          observation.projectionDigest = verified.digest;
+          observation.projectionView = verified.view;
+        }
       }
     }
   } catch { /* Unavailable exact readback leaves the group unverified. */ }
@@ -188,7 +199,7 @@ function verifyGroup(target: Target, state: State, candidate: Candidate, item: I
     } catch { return { checked: false, checks: [], reason: '候选精确视图尚未核实' }; }
   }
   const previousSnapshot = item.promoted ? item.observation?.baseline ?? null : baseline;
-  const observation = readable ? checkChannels(target, query, withdrawn, previousSnapshot) : undefined;
+  const observation = readable ? checkChannels(target, query, withdrawn, previousSnapshot, item.observation) : undefined;
   const checks = objects.map(page => ({ object: page.object,
     status: !readable ? 'denied' : target.readback ? (observation?.exact === 'visible' ? 'visible' : 'unverified')
       : readBack(target, view, page) }));
@@ -429,7 +440,7 @@ export function resume(port: Publication, alias: string, revision: string) {
 export function verify(port: Publication, request: PublicationSelection) {
   const target = locate(port, request.target);
   const storage = key(target);
-  const selection = request.manifest ? oneCandidate(request.manifest) : activeOnly;
+  const selection = request.manifest ? oneCandidate(request.manifest) : { ...activeOnly, activatedReadbacks: !!target.readback?.projection };
   const state = port.ledger.read(storage, selection);
   const selected = request.items[0];
   requireAuthority(target, 'verify', { revision: request.revision, manifest: request.manifest, objects: request.items });
@@ -442,6 +453,8 @@ export function verify(port: Publication, request: PublicationSelection) {
     });
     const visible = readable ? validPages(view, target, state).filter(page => records.includes(page)) : [];
     const groups = Map.groupBy(visible, page => page.group ?? page.object);
+    const receipt = state.activatedReadbacks?.find(entry => entry.snapshot === view.snapshot)?.observation ??
+      state.candidates.flatMap(candidate => candidate.groups).find(item => item.promoted === view.snapshot)?.observation;
     const legacyView = target.readback ? undefined
       : index(view.target, view.audience, view.snapshot, validPages(view,target,state), !!view.limited).manifest;
     const checks = [...groups].flatMap(([group,pages]) => {
@@ -449,7 +462,7 @@ export function verify(port: Publication, request: PublicationSelection) {
       const observation = checkChannels(target,{ target: target.id, audience: target.audience,
         candidate: view.snapshot, baseline: view.snapshot, group, revision: request.revision!,
         members: pages.map(pageIdentity), removed: [], projectionSnapshot: target.prepareReadback ? view.snapshot : undefined },
-        readbackWithdrawals(state, view.snapshot));
+        readbackWithdrawals(state, view.snapshot), receipt?.baseline ?? view.snapshot, receipt);
       const status = observation.exact === 'visible' &&
         (target.readback?.commitment !== 'both' || observation.search === 'visible') ? 'visible' : 'unverified';
       return pages.map(page => ({ object: page.object, status }));
@@ -468,7 +481,11 @@ export function verify(port: Publication, request: PublicationSelection) {
       const item = current(latest, candidate.id).groups.find(group => group.group.id === row.group)!;
       item.checked = row.checked;
       item.reason = row.reason;
-      if (!item.promoted) item.observation = row.observation;
+      if (!item.promoted) {
+        const prior = item.observation;
+        item.observation = row.observation ?? (prior?.projectionDigest ?
+          { ...prior, exact: 'unverified', search: 'unverified' } : undefined);
+      }
       if (row.checked) item.status = 'visible';
     }
   }, selection);

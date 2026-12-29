@@ -1,7 +1,7 @@
 import type { Manifest } from '../../ports/legacy-reading.mjs';
 import type { RecordPage } from '../../knowledge/records.mjs';
 import { openQuestions } from '../../knowledge/projection/clauses.mjs';
-import type { Publication } from '../../publication/contracts.mjs';
+import type { Content, Publication } from '../../publication/contracts.mjs';
 import { key } from '../../publication/lifecycle.mjs';
 import { allowedObjects } from '../../publication/plan.mjs';
 import { projectFormal } from '../../knowledge/projection/formal.mjs';
@@ -172,8 +172,10 @@ export function projectPublished(view: Manifest, configuration: Omit<ViewInput, 
   const withdrawnIds = new Set(withdrawn);
   const hiddenClaims = new Set<string>();
   const rows = view.pages.filter(page => page.semantic).map(page => {
-    const row = load(page.object,page.version);
-    if (!row?.visible || row.record.id !== page.object || row.origin.revision !== page.version) {
+    const row = load(page.object, page.version);
+    const { input } = page as Manifest['pages'][number] & Partial<Pick<Content, 'input'>>;
+    if (!row?.visible || row.record.id !== page.object || row.origin.revision !== page.version ||
+        input && (row.origin.path !== input.path || row.origin.blob !== input.blob)) {
       throw new Error('A published member cannot be read at its selected formal revision');
     }
     if (withdrawnIds.size && identities(row.record, row.origin.revision)
@@ -205,17 +207,37 @@ export function bindPublished(publication: Publication, alias: string, principal
       ? [{ snapshot:item.promoted, observation:item.observation }] : []))).map(entry => [entry.snapshot,entry.observation]));
   if (!state.active) return;
   const views = state.versions.flatMap(manifest => {
+    if (manifest.target !== target.id || manifest.audience !== target.audience) return [];
     if (state.blocked?.some(item => item === manifest.snapshot) || target.authorizeRead && !target.authorizeRead({
       action: 'read', target: target.id, audience: target.audience, manifest: manifest.snapshot,
     })) return [];
     const observation = receipts.get(manifest.snapshot);
     if (observation?.projectionSnapshot !== manifest.snapshot || observation.exact !== 'visible' || !target.readback) return [];
-    const view = readView({ target: target.id, audience: target.audience, snapshot: manifest.snapshot });
-    if (!view || view.target !== target.id || view.audience !== target.audience || view.snapshot !== manifest.snapshot) return [];
+    const identity = { target: target.id, audience: target.audience, snapshot: manifest.snapshot };
+    let view: ProjectionView | undefined;
+    try {
+      view = readView(identity);
+      if (!view || view.format !== projectionFormat || view.target !== identity.target ||
+          view.audience !== identity.audience || view.snapshot !== identity.snapshot) return [];
+      const projection = target.readback.projection;
+      if (projection || observation.projectionDigest) {
+        if (!observation.projectionDigest) return [];
+        let sealed = observation.projectionView;
+        if (!sealed) {
+          // Existing receipts carry the digest alone. Recover its head from the independently sealed copy.
+          const file = projection?.expected(identity);
+          if (!file || file.digest !== observation.projectionDigest ||
+              projectionFile(file.view, file.events).digest !== file.digest) return [];
+          sealed = file.view;
+        }
+        if (canonical(view) !== canonical(sealed)) return [];
+      }
+    } catch { return []; }
     const withdrawn = (state.blocked ?? []).flatMap(entry =>
       typeof entry !== 'string' && entry.snapshot === manifest.snapshot ? [entry.object] : []);
     return [{ ...view, exact: 'verified' as const, search: observation.search === 'visible' ? 'verified' as const : 'pending' as const,
-      commitment: target.readback.commitment, withdrawn }];
+      commitment: target.readback.commitment, withdrawn,
+      ...(observation.projectionDigest ? { projectionDigest: observation.projectionDigest } : {}) }];
   });
   return { ...principal, target: target.id, audience: target.audience, current: state.active.snapshot,
     allowed: allowedObjects(target), withdrawn: state.withdrawn, views };

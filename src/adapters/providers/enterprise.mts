@@ -1,7 +1,7 @@
-import { enterpriseIndex, ProjectionMismatch } from '../../access/enterprise-index.mjs';
+import { enterpriseIndex } from '../../access/enterprise-index.mjs';
 import { readFailure, validRead } from '../../access/reading.mjs';
 import { readCursor, sealScope } from '../../access/read-cursor.mjs';
-import type { EnterpriseBinding, PublishedView, QueryProjection, SearchCandidates } from '../../ports/enterprise-reading.mjs';
+import { ProjectionReadFailure, type EnterpriseBinding, type PublishedView, type QueryProjection, type SearchCandidates } from '../../ports/enterprise-reading.mjs';
 import { readOps, type ReadStatus, type SendV2, type Slice } from '../../ports/reading.mjs';
 import { compareKnownAt } from '../../shared/reading-time.mjs';
 import { diff, history, impact } from './history.mjs';
@@ -35,7 +35,8 @@ export function enterpriseReading(options: {
       const access = accessFor(entry);
       const scope = sealScope(options.cursorKey, [binding.target, binding.audience, binding.tenant, binding.reader,
         access.allowed ? [...new Set(access.allowed)].sort() : null, [...new Set(access.withdrawn)].sort(),
-        entry.namespace, entry.lineage, entry.policy, entry.semanticVersion]);
+        entry.namespace, entry.lineage, entry.policy, entry.semanticVersion,
+        ...entry.projectionDigest === undefined ? [] : [entry.projectionDigest]]);
       const pager = readCursor(options.cursorKey, request, scope);
       const position = pager.read('cursor' in request ? request.cursor : undefined);
       if (!position) return fail('version_mismatch');
@@ -86,7 +87,7 @@ export function enterpriseReading(options: {
         }
       }
     } catch (error) {
-      return fail(error instanceof ProjectionMismatch ? 'version_mismatch' : 'unavailable');
+      return fail(error instanceof ProjectionReadFailure ? error.status === 'inconsistent' ? 'version_mismatch' : error.status : 'unavailable');
     }
   };
 }

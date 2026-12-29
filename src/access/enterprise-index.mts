@@ -1,8 +1,11 @@
 import { canonical, digest } from '../shared/values.mjs';
 import { comparisonRefs, unversionedRef } from '../knowledge/projection/formal-identity.mjs';
+import { object, unique } from '../knowledge/model/semantics.mjs';
 import { tokens, normalized } from '../shared/search-terms.mjs';
-import type { ProjectionQuery, ProjectionView, PublishedView, QueryProjection, SearchCandidates } from '../ports/enterprise-reading.mjs';
-import type { ProjectionEvent, ProjectedMember } from '../ports/projection.mjs';
+import { projectionSelects } from '../shared/projection-query.mjs';
+import { eventKey } from '../shared/projection-events.mjs';
+import { ProjectionReadFailure, type ProjectionQuery, type ProjectionView, type PublishedView, type QueryProjection, type SearchCandidates } from '../ports/enterprise-reading.mjs';
+import type { ProjectionEvent, ProjectedMember, ProjectedRule } from '../ports/projection.mjs';
 import type { EdgeV2, FetchedV2, ItemsV2, MemberV2, RequestV2, RuleV2, Slice } from '../ports/reading.mjs';
 
 type Kind = ProjectionEvent['kind'];
@@ -15,7 +18,33 @@ const hint = '搜索命中仅供定向取证';
 const uniq = <T,>(items: readonly T[]) => [...new Set(items)];
 const fields = (row: ProjectedMember) => row.payload.field ? row.member.page + '.' + row.payload.field.name : undefined;
 
-export class ProjectionMismatch extends Error {}
+// The view can add uses to a named anchor. Every other part of the clause's predicate is still native.
+function matchesPredicate(declared: unknown, projected: unknown): boolean {
+  if (!object(declared) || !object(projected)) return canonical(declared) === canonical(projected);
+  const keys = Object.keys(declared);
+  return keys.length === Object.keys(projected).length && keys.every(key => {
+    if (!Object.hasOwn(projected, key)) return false;
+    const expected = declared[key];
+    const actual = projected[key];
+    if ((key === 'all' || key === 'any') && Array.isArray(expected)) {
+      return Array.isArray(actual) && expected.length === actual.length &&
+        expected.every((term, index) => matchesPredicate(term, actual[index]));
+    }
+    if (key === 'not') return matchesPredicate(expected, actual);
+    if (key === 'use') {
+      const uses = Array.isArray(expected) ? expected : [expected];
+      if (uses.length && uses.every(use => typeof use === 'string' && use.trim())) {
+        return Array.isArray(actual) && actual.every(use => typeof use === 'string' && use.trim()) &&
+          uses.every(use => actual.includes(use));
+      }
+    }
+    return canonical(expected) === canonical(actual);
+  });
+}
+
+export class ProjectionMismatch extends ProjectionReadFailure {
+  constructor() { super('inconsistent'); }
+}
 
 /** Only a well-formed answer for the bound view can describe candidates. Everything else is a channel state. */
 function candidateAnswer(value: unknown, key: Pick<ProjectionView, 'target' | 'audience' | 'snapshot'>):
@@ -39,12 +68,13 @@ function page<T>(rows: Entry<T>[], after: string, count: number | undefined, gap
 }
 
 export function enterpriseIndex(view: PublishedView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
-  const { exact: exactChannel, search: searchChannel, commitment, withdrawn: withheld, ...metadata } = view;
+  const { exact: exactChannel, search: searchChannel, commitment, withdrawn: withheld, projectionDigest, ...metadata } = view;
   return projectionIndex(metadata, access, backend, candidates && (request =>
-    searchChannel === 'verified' ? candidates(request) : { status: 'unavailable' }));
+    searchChannel === 'verified' ? candidates(request) : { status: 'unavailable' }), projectionDigest);
 }
 
-export function projectionIndex(view: ProjectionView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates) {
+export function projectionIndex(view: ProjectionView, access: Scope, backend: QueryProjection, candidates?: SearchCandidates,
+    projectionDigest?: string) {
   const key = { target: view.target, audience: view.audience, snapshot: view.snapshot };
   const withdrawn = new Set(access.withdrawn);
   const allowed = access.allowed && new Set(access.allowed);
@@ -53,11 +83,35 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
   let incomplete = false;
   const listGaps = () => incomplete ? [missing] : [];
   const viewKey = canonical(view);
+  const observed = new Map<string, ProjectionEvent>();
+  let observedDigest = projectionDigest;
   function selection(query: ProjectionQuery['select']) {
     const slice = backend({ ...key, access, select: query });
-    if (slice && canonical(slice.view) !== viewKey) throw new ProjectionMismatch();
-    incomplete ||= !slice?.complete;
-    return { events: slice?.events ?? [], complete: slice?.complete === true };
+    if (!slice) {
+      incomplete = true;
+      return { events: [], complete: false };
+    }
+    if (!slice.view || typeof slice.complete !== 'boolean' || !Array.isArray(slice.events)) {
+      throw new ProjectionReadFailure('unavailable');
+    }
+    if (canonical(slice.view) !== viewKey) throw new ProjectionReadFailure('version_mismatch');
+    if (slice.projectionDigest !== undefined) {
+      if (observedDigest !== undefined && slice.projectionDigest !== observedDigest) throw new ProjectionMismatch();
+      observedDigest = slice.projectionDigest;
+    }
+    const received = new Set<string>();
+    for (const event of slice.events) {
+      if (!projectionSelects(query, event)) throw new ProjectionMismatch();
+      const identity = eventKey(event);
+      const prior = observed.get(identity);
+      if (received.has(identity) || prior && prior !== event && canonical(prior) !== canonical(event)) {
+        throw new ProjectionMismatch();
+      }
+      received.add(identity);
+      observed.set(identity, event);
+    }
+    incomplete ||= !slice.complete;
+    return slice;
   }
   const select = (query: ProjectionQuery['select']) => selection(query).events;
   const keep = <K extends Kind,>(events: ProjectionEvent[], kind: K): Event<K>[] =>
@@ -172,16 +226,35 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
       ambiguous: matching.length > 1, registered: !!row || matching.length > 0 };
   }
   function edgeRows(roots: string[], relation: string, direction: 'in' | 'out') {
+    if (!roots.length) return { rows: [], gap: false };
     const events = select({ kind: 'edge', direction, relation, roots });
-    const related = keep(events, 'edge').map(event => event.value);
-    load(related.flatMap(row => [row.edge.from, row.owner, ...row.accesses]));
-    const valid = related.filter(row =>
-      (!relation || row.edge.relation === relation) && (direction === 'out' ? roots.includes(row.edge.from)
-        : roots.includes(row.edge.to) || !!row.finishOwner && roots.includes(row.finishOwner)) &&
-      baseVisible(members.get(row.edge.from)) && baseVisible(members.get(row.owner)) &&
-      accessVisible(row.accesses) && accessVisible(members.get(row.owner)!.accesses));
-    const gap = keep(events, 'gap').some(row => row.direction === direction && roots.includes(row.root) &&
-      (!relation || row.relation === relation) && !!lookup(row.owner));
+    const related = keep(events, 'edge').map(({ value }) => ({ row: value, witness: exact.exec(value.edge.ref)?.[2] }));
+    load(related.flatMap(({ row, witness }) => [row.edge.from, ...witness ? [witness] : [], ...row.accesses]));
+    const valid = related.flatMap(({ row, witness }) => {
+      const { edge, owner, finishOwner } = row;
+      if (!baseVisible(members.get(edge.from)) || !accessVisible(row.accesses)) return [];
+      // The reason's exact ref witnesses the stable owner. Its suffix belongs to the ref alone.
+      const entry = witness && members.get(witness);
+      if (!entry) {
+        incomplete = true;
+        return [];
+      }
+      if (!baseVisible(entry) || !accessVisible(entry.accesses)) return [];
+      const end = members.get(edge.to);
+      const dependency = edge.relation === 'depends_on';
+      if (end && !baseVisible(end) || finishOwner && (allowed && !allowed.has(finishOwner) || withdrawn.has(finishOwner))) return [];
+      const expectedOwner = end && end.member.page !== end.member.id ? end.member.page : undefined;
+      const invalidFinish = dependency && end ? finishOwner !== expectedOwner : finishOwner !== undefined &&
+        (!dependency || !row.accesses.some(id => members.get(id)?.member.page === finishOwner));
+      if (owner !== witness || entry.member.ref !== edge.ref || invalidFinish ||
+          row.key !== canonical([edge.from, edge.relation, edge.to, unversionedRef(edge.ref)])) throw new ProjectionMismatch();
+      if (!dependency && !end) {
+        incomplete = true;
+        return [];
+      }
+      return [row];
+    });
+    const gap = keep(events, 'gap').some(row => !!lookup(row.owner));
     return { rows: valid.sort((a, b) => order(a.key, b.key)), gap };
   }
   function neighbors(request: RequestV2<'neighbors'>, after: string): Slice<EdgeV2> {
@@ -200,18 +273,70 @@ export function projectionIndex(view: ProjectionView, access: Scope, backend: Qu
       uniq([...listGaps(), ...(gap ? [missing] : [])]));
   }
 
-  function rules(ids: string[], point?: ProjectionQuery['select'] & { kind: 'rule' }) {
+  function loadedReference(ref: string, page?: string) {
+    const direct = members.get(ref) ?? (page ? members.get(page + '/' + ref) : undefined);
+    if (direct || exact.test(ref) || !ref.includes('@')) return direct;
+    const id = ref.replace(/@\d+$/, '');
+    const candidate = members.get(id) ?? (page ? members.get(page + '/' + id) : undefined);
+    const full = candidate && unversionedRef(candidate.member.ref);
+    if (full && (full === ref || page && full === page + '/' + ref)) return candidate;
+  }
+  function verifiesRule(stored: ProjectedRule, entry: ProjectedMember) {
+    const { clause, evidence, point } = entry.payload;
+    const { member } = entry;
+    if (!clause || member.kind !== 'clause' || member.id !== member.page + '/' + clause.id) return false;
+    const { rule } = stored.data;
+    const { controls, event, stage } = rule;
+    const pointRule = !!controls || member.type === 'BusinessRule' || rule.kind === 'requirement';
+    const pointControl = pointRule ? (controls ? loadedReference(controls)?.member.id : undefined) ?? '' : undefined;
+    const proofs = unique((clause.evidence ?? []).flatMap(ref => {
+      const proof = loadedReference(ref, member.page);
+      return proof?.member.kind === 'record' && proof.member.type === 'Evidence' ? [proof.member.ref] : [];
+    }));
+    const window = { ...(clause.from !== undefined || clause.until !== undefined ? { from: clause.from, until: clause.until } : {}),
+      ...clause.valid };
+    const declaredFields = ['kind', 'scope', 'modality', 'time_basis', 'zone'] as const;
+    const within = rule.within?.all;
+    // A page-level condition can precede the clause's own condition in this conjunction.
+    const matchesWithin = !clause.within || (Object.keys(rule.within ?? {}).length === 1 &&
+      Array.isArray(within) && within.length <= 2 && matchesPredicate(clause.within, within.at(-1)));
+    return rule.id === member.id && canonical(stored.data.clause) === canonical(clause) &&
+      canonical(stored.data.evidence) === canonical(evidence) && canonical(rule.evidence) === canonical(proofs) &&
+      rule.effective?.evidence?.every(ref => evidence.includes(ref)) !== false && (pointControl !== '' || !!rule.limitations?.length) &&
+      matchesPredicate(clause.when, rule.when) && matchesWithin &&
+      canonical(rule.effect) === canonical(clause.effect) && canonical(rule.state) === canonical(clause.state) &&
+      declaredFields.every(field => clause[field] == null || rule[field] === clause[field]) &&
+      canonical({ from: rule.from, until: rule.until }) === canonical(window) &&
+      canonical({ controls, event, stage }) === canonical(point) && stored.controls === pointControl &&
+      stored.event === (event ?? '') && stored.stage === (stage ?? '') &&
+      canonical([...stored.accesses].sort()) === canonical([...entry.accesses].sort());
+  }
+  function rules(ids: string[], point?: Extract<ProjectionQuery['select'], { kind: 'rule' }>) {
     const rows = keep(select(point ?? { kind: 'rule', ids }), 'rule').map(event => event.value);
-    load(rows.flatMap(row => [row.id, ...row.accesses]));
-    const priorities = Map.groupBy(keep(select({ kind: 'priority', rules: rows.map(row => row.id) }), 'priority'), row => row.rule);
-    return rows.flatMap(stored => {
-      const member = members.get(stored.id);
-      if (!member || !visible([member]).length || !accessVisible(stored.accesses)) return [];
+    load(rows.map(row => row.id));
+    const entries = visible(rows.flatMap(row => members.get(row.id) ?? []));
+    const readable = new Map(entries.map(entry => [entry.member.id, entry]));
+    if (rows.some(row => !members.get(row.id))) incomplete = true;
+    const found = rows.filter(row => readable.has(row.id));
+    if (!found.length) return [];
+    const priorities = Map.groupBy(keep(select({ kind: 'priority', rules: found.map(row => row.id) }), 'priority'), row => row.rule);
+    const observedOrders = new Map<string, string>();
+    return found.map(stored => {
+      const member = readable.get(stored.id)!;
+      if (!verifiesRule(stored, member)) throw new ProjectionMismatch();
       const orders = priorities.get(stored.id) ?? [];
       load(orders.flatMap(item => item.accesses));
-      const available = orders.filter(item => accessVisible(item.accesses)).map(item => item.value);
+      const available = orders.filter(item => accessVisible(item.accesses)).map(({ value }) => {
+        const current = canonical(value);
+        const prior = observedOrders.get(value.id);
+        if (prior && prior !== current || value.over !== stored.id && ![value.under].flat().includes(stored.id)) {
+          throw new ProjectionMismatch();
+        }
+        observedOrders.set(value.id, current);
+        return value;
+      });
       const row: RuleV2 = { ...stored.data, member: member.member, priorities: available };
-      return [{ row, limited: member.limited || available.length !== orders.length }];
+      return { row, limited: member.limited || available.length !== orders.length };
     });
   }
   function rulesFor(request: RequestV2<'rulesFor'>, after: string): Slice<RuleV2> {

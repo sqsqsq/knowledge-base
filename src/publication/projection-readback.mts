@@ -1,4 +1,4 @@
-import { projectionFileQuery } from '../shared/projection-query.mjs';
+import { projectionEdgeRoots, projectionFileQuery } from '../shared/projection-query.mjs';
 import type { ProjectionFile, ProjectionQuery } from '../ports/enterprise-reading.mjs';
 import { projectionFormat } from '../ports/enterprise-reading.mjs';
 import type { PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
@@ -21,10 +21,19 @@ function previousSelections(file: ProjectionFile | undefined, access: Projection
   const members = events.flatMap(event => event.kind === 'member' ? [event.value] : []);
   const permitted = new Set(members.flatMap(({ member }) =>
     (!allowed || allowed.has(member.page)) && !withdrawn.has(member.id) && !withdrawn.has(member.page) ? [member.id] : []));
-  const readable = (id: string, accesses: string[]) => permitted.has(id) && accesses.every(key => permitted.has(key));
+  const readable = (id: string, accesses: string[] = []) => permitted.has(id) && accesses.every(key => permitted.has(key));
   return {
     members: members.filter(row => readable(row.member.id, row.accesses)).map(row => row.member),
-    rules: events.flatMap(event => event.kind === 'rule' && readable(event.value.id, event.value.accesses) ? [event] : []),
+    selected: events.filter(event => {
+      switch (event.kind) {
+        case 'rule': return readable(event.value.id, event.value.accesses);
+        case 'edge': return readable(event.value.owner, event.value.accesses) && readable(event.value.edge.from);
+        case 'gap': return readable(event.owner);
+        case 'priority': return readable(event.rule, event.accesses);
+        case 'evidenceUse': return readable(event.proof) && readable(event.member);
+        default: return false;
+      }
+    }),
   };
 }
 
@@ -43,6 +52,15 @@ export function checkProjection(
   access: ProjectionQuery['access'],
   previousSnapshot = request.baseline,
 ) {
+  return verifiedProjection(binding, request, access, previousSnapshot)?.digest;
+}
+
+export function verifiedProjection(
+  binding: NonNullable<PublicationReadback['projection']>,
+  request: ReadbackRequest,
+  access: ProjectionQuery['access'],
+  previousSnapshot = request.baseline,
+) {
   const { target, audience, projectionSnapshot: snapshot } = request;
   if (!snapshot) return;
   const key = { target, audience, snapshot };
@@ -52,13 +70,15 @@ export function checkProjection(
       projectionFile(expected.view, expected.events).digest !== expected.digest ||
       new Set(expected.events.map(eventKey)).size !== expected.events.length) return;
 
-  const reference = projectionFileQuery(expected);
+  const reference = projectionFileQuery(expected, true);
   const view = canonical(expected.view);
+  const digest = expected.digest;
   function matches(select: Select) {
     const query = { ...key, access, select };
     const wanted = reference(query)!;
     const actual = binding.query(query);
-    return actual?.complete === true && canonical(actual.view) === view &&
+    return actual?.complete === true && Array.isArray(actual.events) && canonical(actual.view) === view &&
+      (actual.projectionDigest === undefined || actual.projectionDigest === digest) &&
       canonical(actual.events.map(canonical).sort()) === canonical(wanted.events.map(canonical).sort());
   }
 
@@ -72,41 +92,42 @@ export function checkProjection(
       before.view.snapshot !== previousSnapshot || before.view.format !== projectionFormat)) return;
   const previous = previousSelections(before, access);
   const deleted = previous.members.filter(row => !members.has(row.id));
+  const supersededRefs = previous.members.filter(row => members.get(row.id)?.ref !== row.ref).map(row => row.ref);
   if (!matches({ kind: 'inspect' })) return;
   for (const refs of batches([...members.keys(), ...request.removed, ...deleted.map(row => row.id)])) {
     if (!matches({ kind: 'member', refs })) return;
   }
-  // Ask for exact references separately so a backend answering only stable ids cannot pass.
-  for (const refs of batches([...members.values(), ...deleted].map(row => row.ref))) {
+  // A current ref can mask an incorrect stable-id fallback for an older ref in the same request.
+  for (const refs of batches([...members.values()].map(row => row.ref))) {
+    if (!matches({ kind: 'member', refs })) return;
+  }
+  for (const refs of batches(supersededRefs)) {
     if (!matches({ kind: 'member', refs })) return;
   }
 
   const relations = new Map<string, { direction: 'in' | 'out'; relation: string; roots: Set<string> }>();
-  function addRoots(direction: 'in' | 'out', relation: string, roots: Iterable<string>) {
+  const related = { in: new Set<string>(), out: new Set<string>() };
+  function addRoots(direction: 'in' | 'out', relation: string, roots: readonly string[]) {
+    for (const root of roots) related[direction].add(root);
+    if (!relation) return;
     const key = canonical([direction, relation]);
     const prior = relations.get(key);
     if (prior) for (const root of roots) prior.roots.add(root);
     else relations.set(key, { direction, relation, roots: new Set(roots) });
   }
-  for (const direction of ['in', 'out'] as const) {
-    addRoots(direction, '', [...members.keys(), ...request.removed]);
-  }
   const rules = new Set<string>();
   const proofs = new Set([...members.values()].filter(row => row.type === 'Evidence').map(row => row.id));
   const points = new Map<string, NonNullable<Extract<Select, { kind: 'rule' }>['point']>>();
-  for (const event of [...expected.events, ...previous.rules]) {
+  for (const event of [...expected.events, ...previous.selected]) {
     switch (event.kind) {
       case 'edge': {
-        const { edge, finishOwner } = event.value;
-        addRoots('out', edge.relation, [edge.from]);
-        const ends = finishOwner ? [edge.to, finishOwner] : [edge.to];
-        addRoots('in', edge.relation, ends);
-        addRoots('in', '', ends);
+        const { relation } = event.value.edge;
+        addRoots('out', relation, projectionEdgeRoots(event, 'out'));
+        addRoots('in', relation, projectionEdgeRoots(event, 'in'));
         break;
       }
       case 'gap':
         addRoots(event.direction, event.relation, [event.root]);
-        addRoots(event.direction, '', [event.root]);
         break;
       case 'rule': {
         const { id, controls, event: when, stage } = event.value;
@@ -121,11 +142,23 @@ export function checkProjection(
       case 'evidenceUse': proofs.add(event.proof); break;
     }
   }
-  for (const { direction, relation, roots } of relations.values()) {
-    // A combined read can hide an error in the ordinary single-root lookup.
-    for (const subset of batches(roots, relation ? 1 : batchSize)) {
-      if (!matches({ kind: 'edge', direction, relation, roots: subset })) return;
+  function matchesEdges(direction: 'in' | 'out', relation: string, roots: Iterable<string>, singles: ReadonlySet<string>) {
+    const checked = new Set<string>();
+    for (const subset of batches(roots)) {
+      if (!matches({ kind: 'edge', direction, relation, roots: subset })) return false;
+      if (subset.length === 1) checked.add(subset[0]!);
     }
+    // A combined read can hide an error in an ordinary single-root lookup, and vice versa.
+    for (const root of singles) {
+      if (!checked.has(root) && !matches({ kind: 'edge', direction, relation, roots: [root] })) return false;
+    }
+    return true;
+  }
+  for (const direction of ['in', 'out'] as const) {
+    if (!matchesEdges(direction, '', [...members.keys(), ...request.removed, ...related[direction]], related[direction])) return;
+  }
+  for (const { direction, relation, roots } of relations.values()) {
+    if (!matchesEdges(direction, relation, roots, roots)) return;
   }
   for (const ids of batches(rules)) {
     if (!matches({ kind: 'rule', ids }) || !matches({ kind: 'priority', rules: ids })) return;
@@ -136,5 +169,5 @@ export function checkProjection(
   for (const subset of batches(proofs)) {
     if (!matches({ kind: 'evidenceUse', proofs: subset })) return;
   }
-  return expected.digest;
+  return { digest, view: JSON.parse(view) as ProjectionFile['view'] };
 }

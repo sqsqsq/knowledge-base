@@ -125,9 +125,10 @@ test('managed time cutoffs compare authorized versions as instants across date a
   const files = [];
   const views = versions.map(([entry, knownAt], index) => {
     const file = join(root, 'time-projection-' + index + '.json');
-    writeFileSync(file, JSON.stringify(projectionFile({ ...entry.view, knownAt }, entry.events)));
+    const projected = projectionFile({ ...entry.view, knownAt }, entry.events);
+    writeFileSync(file, JSON.stringify(projected));
     files.push(file);
-    return { ...reader.views.find(view => view.snapshot === entry.view.snapshot), knownAt };
+    return { ...reader.views.find(view => view.snapshot === entry.view.snapshot), knownAt, projectionDigest: projected.digest };
   });
   const config = join(root, 'time-managed.json');
   writeFileSync(config, JSON.stringify({ ...demo.staffBinding, files, reader: { ...reader, current: views[1].snapshot, views } }));

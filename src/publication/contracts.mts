@@ -1,3 +1,4 @@
+import type { ProjectionView } from '../ports/enterprise-reading.mjs';
 import type { Manifest, Page, Piece, Platform } from '../ports/legacy-reading.mjs';
 import type { PublicationCoverageGap, PublicationReadback, ReadbackRequest } from '../ports/publication.mjs';
 import type { RecordPage } from '../knowledge/records.mjs';
@@ -61,6 +62,7 @@ export type Observation = {
   searchProof?: string;
   projectionSnapshot?: string;
   projectionDigest?: string;
+  projectionView?: ProjectionView;
 };
 export type Candidate = {
   id: string;

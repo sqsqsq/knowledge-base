@@ -23,9 +23,12 @@ export type { Actual, ActualAttachment, AttachmentIdentity, BoundActual, Natural
   NaturalReview, Stage, Use } from '../app/consumption/contract.mjs';
 export { readerV2 } from '../access/reading.mjs';
 export { enterpriseReading } from '../adapters/providers/enterprise.mjs';
+export { ProjectionReadFailure } from '../ports/enterprise-reading.mjs';
+export { eventKey } from '../shared/projection-events.mjs';
+export { projectionSelects } from '../shared/projection-query.mjs';
 export { openProjectionFiles } from '../adapters/providers/projection-file.mjs';
 export type { EnterpriseBinding, ProjectionFile, ProjectionKey, ProjectionQuery, ProjectionSlice, ProjectionView,
-  PublishedView, QueryProjection, SearchCandidates } from '../ports/enterprise-reading.mjs';
+  ProjectionFailureStatus, PublishedView, QueryProjection, SearchCandidates } from '../ports/enterprise-reading.mjs';
 
 const loadLocal = createRequire(import.meta.url);
 export function installationV2(root: string): SendV2 {

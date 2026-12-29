@@ -28,7 +28,14 @@ type Select =
   | { kind: 'search'; terms: string[]; types?: string[] };
 
 export type ProjectionQuery = ProjectionKey & { access: Access; select: Select };
-export type ProjectionSlice = { view: ProjectionView; events: ProjectionEvent[]; complete: boolean };
+export type ProjectionSlice = { view: ProjectionView; events: ProjectionEvent[]; complete: boolean;
+  /** Optional identity of the actual stored projection, if independently available at this exact source. */
+  projectionDigest?: string };
+export type ProjectionFailureStatus = 'unavailable' | 'denied' | 'version_mismatch' | 'inconsistent';
+export class ProjectionReadFailure extends Error {
+  constructor(readonly status: ProjectionFailureStatus, message: string = status) { super(message); }
+}
+/** Throw ProjectionReadFailure for known failures. Legacy undefined means no usable response. */
 export type QueryProjection = (query: ProjectionQuery) => ProjectionSlice | undefined;
 
 // Accepted only from a trusted host. The public V2 request has no identity, policy or channel flags.
@@ -36,6 +43,7 @@ export type PublishedView = ProjectionView & {
   exact: 'verified' | 'pending';
   search: 'verified' | 'pending';
   commitment: 'independent' | 'both';
+  projectionDigest?: string;
   withdrawn?: string[];
 };
 export type EnterpriseBinding = {

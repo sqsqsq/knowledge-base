@@ -26,6 +26,7 @@ export async function bindingPublication(root, writerKit, access) {
   const { parsePage, renderRecord } = await load('knowledge/format');
   const { assemble } = await load('access/fragments');
   const { publish } = await load('publication/release');
+  const { projectionFile } = await load('shared/projection-events');
   const [k, w, source, hooks] = ['k', 'w', 'source', 'hooks'].map(name => join(root, name));
   for (const dir of [root, k, w, source, hooks, join(k, 'kb')]) mkdirSync(dir);
   const sourceUses = join(source, 'approved-flows.txt');
@@ -247,7 +248,20 @@ export async function bindingPublication(root, writerKit, access) {
   const m2 = enable(second, changing).snapshot;
   const receipt = ledger.read(JSON.stringify([targetId, audience]), { activatedReadbacks: true })
     .activatedReadbacks.find(row => row.snapshot === m2);
-  assert.equal(receipt.observation.projectionDigest, catalog.get(m2).digest);
+  const sealed = catalog.get(m2);
+  assert.equal(receipt.observation.projectionDigest, sealed.digest);
+  assert.deepEqual(receipt.observation.projectionView, sealed.view);
+  const replacement = projectionFile({ ...sealed.view, policy: 'unverified-replacement' }, sealed.events);
+  catalog.set(m2, replacement);
+  readFault = (_, slice) => ({ ...slice, view: replacement.view, projectionDigest: replacement.digest });
+  try {
+    assert.equal(run(['verify', '--target', targetId, '--revision', k2]).result, 'unverified');
+    assert.ok(!binding().views.some(view => view.snapshot === m2));
+  } finally {
+    readFault = (_, slice) => slice;
+    catalog.set(m2, sealed);
+  }
+  assert.equal(run(['verify', '--target', targetId, '--revision', k2]).result, 'visible');
   assert.equal(query('open', undefined, { purpose: 'impact' }).snapshot, m2);
   const updated = uses(m2, 'in', capability);
   assert.deepEqual(new Set(updated.items.map(row => row.from)), new Set([save, enroll]));
