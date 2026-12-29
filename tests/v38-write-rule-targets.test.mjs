@@ -30,7 +30,7 @@ test('a formal rule replacement occupies its target until the candidate branch i
   const guide = join(root, 'guide.md');
   const frames = writer => [true, false].map(clipped => JSON.stringify({ 动作: event, 夹签: clipped, 阶段: '核验',
     result: clipped ? 'OPEN' : 'HOLD', 记录: writer })).join('\n') + '\n';
-  writeFileSync(first, frames('来自入口'));
+  writeFileSync(first, frames('来自入口') + JSON.stringify({ 动作: event, 夹签: true, 阶段: '复审', result: 'OPEN' }) + '\n');
   writeFileSync(second, frames('来自窗口'));
   writeFileSync(guide, '# 夹签登记\n\n核对夹签负责区分能否登记。\n封套交接以本次核对的结果为准。\n');
   sandbox.init([sandbox.source(source, { 'first.jsonl': first, 'second.jsonl': second, 'guide.md': guide })]);
@@ -110,6 +110,21 @@ test('a formal rule replacement occupies its target until the candidate branch i
   assert.equal(replay.replay, true);
   assert.deepEqual(replay.items, loser.items);
 
+  const alternateStage = read(editing.task, left, 'first.jsonl', '3-3');
+  const beforeRetiming = run(['review', editing.task, '--summary']).writeRevision;
+  const competing = [
+    { id: 'retime', group: 'modify', op: 'replace', item: left, target: saved.ref,
+      text: '入口有夹签可在复审登记。', reason: '以复审原件订正阶段',
+      basis: [a[0]], stage: '复审', stageBasis: [alternateStage] },
+    ...rightIntents,
+  ];
+  for (const mode of ['preview', 'apply']) {
+    const retimed = write(editing.task, 'retime-and-take-target-' + mode, competing, mode);
+    assert.equal(retimed.items.find(row => row.id === 'replace')?.status, 'stale_input', JSON.stringify(retimed.items));
+    assert.equal(retimed.items.find(row => row.id === 'retime')?.status, 'blocked', JSON.stringify(retimed.items));
+    assert.equal(run(['review', editing.task, '--summary']).writeRevision, beforeRetiming);
+  }
+
   const otherText = '窗口无夹签时仍暂停登记。';
   const other = write(editing.task, 'update-other-branch', replace(right, b, exact(unchanged), otherText, 1));
   assert.equal(other.items.find(row => row.id === 'replace')?.status, 'saved', JSON.stringify(other.items));
@@ -121,6 +136,8 @@ test('a formal rule replacement occupies its target until the candidate branch i
   const claims = next.changes.modified.find(row => row.id === rule.id)?.after.claims;
   assert.deepEqual(new Set(claims?.map(row => row.text)), new Set(['窗口有夹签可登记。', otherText]));
   const rightReplacement = next.items.find(row => row.id === 'replace').ref;
+  const occupied = write(editing.task, 'still-occupied', leftIntents, 'preview');
+  assert.equal(occupied.items.find(row => row.id === 'replace')?.status, 'stale_input', JSON.stringify(occupied.items));
   const transfer = write(editing.task, 'transfer-within-group', [
     { id: 'release', group: 'modify', op: 'withdraw', item: right, target: rightReplacement,
       reason: '同组退让该候选', basis: [b[0]] },

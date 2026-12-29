@@ -13,7 +13,7 @@ import { all, normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import { clauseUse } from '../../knowledge/projection/clauses.mjs';
 import { fixedRevision, localId } from '../../knowledge/projection/formal-identity.mjs';
 import { revisions } from '../../knowledge/revisions.mjs';
-import { ordinaryKey, type Candidate, type Claim, type RecordEdit } from '../../knowledge/reconstruction/revisions.mjs';
+import { merge as mergeRevision, ordinaryKey, rules, type Candidate, type Claim, type RecordEdit } from '../../knowledge/reconstruction/revisions.mjs';
 import { conditional } from '../../knowledge/reconstruction/source-distinctions.mjs';
 import { historySteps, localReading, locations, validate, type History, type Observation } from './item.mjs';
 import { review } from './review.mjs';
@@ -224,20 +224,57 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     for (const claim of kept) if (claim !== prior) draft.candidate.claims!.splice(draft.candidate.claims!.indexOf(claim), 1);
   }
 
+  function changesAfterWithdrawal(page: RecordPage, member: Clause) {
+    function occupying(candidate: Candidate | undefined) {
+      const resolve = names(candidate, baseline);
+      return rules(candidate).filter(rule => rule.scope === member.scope && resolve(rule.detail.controls) === page.controls)
+        .flatMap(rule => rule.detail.branches.filter(branch => branch.replaces === member.id)
+          .map(branch => ({ rule: rule.subject, branch: branch.id })));
+    }
+    let released = false;
+    let stillOccupied = false;
+    const active = histories.map(history => {
+      const draft = drafts.get(history.task.item);
+      if (!draft?.candidate.withdraw?.length) return history;
+      const accepted = current(history);
+      const occupied = occupying(accepted);
+      const withdraw = draft.candidate.withdraw.filter(entry => !entry.kind &&
+        occupied.some(target => target.rule === entry.rule && target.branch === entry.id));
+      if (!withdraw.length) return history;
+      // A candidate revision withdraws its old branch but may retain the same formal target.
+      if (occupying(mergeRevision(accepted, draft.candidate)).length) {
+        stillOccupied = true;
+        return history;
+      }
+      released = true;
+      const { workspace, task, item, input, revision } = draft.candidate;
+      const raw = JSON.stringify({ workspace, task, item, input, revision, authoring: true, withdraw });
+      return { ...history, submissions: [...history.submissions, {
+        raw, revision: revision + 1, dependencies: [...draft.deps.values()],
+      }] };
+    });
+    return released && !stillOccupied ? mergeCurrent(active, baseline, context.vocabulary) : undefined;
+  }
+
   function requireFormalTarget(selected: Selected) {
     if (context.hiddenSubmissions) {
       throw new WriteIssue('denied', '本次可见范围不足以确认正式目标的当前候选，请按获准评审核定目标');
     }
     const page = selected.page!;
     const { member, collection } = selected;
-    const changes = currentChanges();
-    const blocked = changes.blocked?.some(row => row.record === page.id && (!row.member || row.member === member?.id));
-    const after = changes.modified.find(change => change.id === page.id)?.after;
-    if (blocked || after && (!same([page.identity, page.type, page.approval], [after.identity, after.type, after.approval]) ||
-      (collection ? !same(member, after[collection]?.find(row => row.id === member?.id)) :
-        !same([page.name, page.aliases], [after.name, after.aliases])))) {
-      throw new WriteIssue('stale_input', '正式目标在本次候选中已有变更或尚未核定，请重新核对当前评审中的维护位置');
+    function unchanged(changes: ReturnType<typeof mergeCurrent>) {
+      if (changes.blocked?.some(row => row.record === page.id && (!row.member || row.member === member?.id))) return false;
+      const after = changes.modified.find(change => change.id === page.id)?.after;
+      return !after || same([page.identity, page.type, page.approval], [after.identity, after.type, after.approval]) &&
+        (collection ? same(member, after[collection]?.find(row => row.id === member?.id)) :
+          same([page.name, page.aliases], [after.name, after.aliases]));
     }
+    if (unchanged(currentChanges())) return;
+    if (page.type === 'BusinessRule' && collection === 'claims' && member) {
+      const after = changesAfterWithdrawal(page, member as Clause);
+      if (after && unchanged(after)) return;
+    }
+    throw new WriteIssue('stale_input', '正式目标在本次候选中已有变更或尚未核定，请重新核对当前评审中的维护位置');
   }
 
   function select(value: string, kind?: Selected['view']['kind'], preferred?: string): Selected {
