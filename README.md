@@ -70,10 +70,10 @@
 | 行业新人、跨模块接手或转换角色的人 | 启用了 kb-tutor 的现有 Agent，或解压后的独立体验目录 | [导师体验说明](examples/tutor/体验说明.md) · [知识学习](docs/workflows/learning.md) |
 | 做产品、架构、方案、开发和测试的人 | 原来的专业套件和任务目录，不用换入口 | [知识消费](docs/workflows/consumption.md) |
 | 只想查阅知识的人 | 获准的知识仓或平台页面，两个包都不用装 | [一份合成的阅读样本](examples/shared/README.md) |
-| 在内网组合企业版本的人 | 内网自己的集成仓，取本仓发布的通用包 | [平台接入](docs/integration/platform-integration.md) · [企业扩展与发布](docs/integration/extensions.md) · [套件接入](docs/integration/suite-integration.md) |
+| 开发或接收企业版的人 | 当前仓统一研发，内网接收同版源码和企业候选。企业版待实施 | [同仓架构](docs/enterprise/README.md) · [Git 与升级](docs/enterprise/release.md) · [开发计划](docs/enterprise/plan.md) · [平台接入](docs/integration/platform-integration.md) · [套件接入](docs/integration/suite-integration.md) |
 | 评审方案的业务或架构负责人 | 架构主文档一份就够 | [4+1 架构设计](docs/architecture.md) |
 
-外网维护通用工具，内网组合企业版本。工作区包和只读包共用同一套读取和判定程序。只读包不带写入能力。
+[Enterprise 设计](docs/enterprise/README.md)将通用版与企业版放在本仓统一开发。两种发行都共用读取和判定实现，按工作区与只读角色裁剪。内网接收同版工程并批准发布。
 
 ## 第一次接手开发
 
