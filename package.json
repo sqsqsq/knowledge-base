@@ -13,7 +13,8 @@
     "package:workspace": "node scripts/package-workspace.mjs",
     "package:access": "node scripts/package-access.mjs",
     "package:enterprise": "node scripts/package-enterprise.mjs",
-    "package:all": "node scripts/package-enterprise.mjs --all"
+    "package:all": "node scripts/package-enterprise.mjs --all",
+    "package:transfer": "node scripts/package-transfer.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

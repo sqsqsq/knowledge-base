@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { buildTarget } from './build-targets.mjs';
 import { release } from './release.mjs';
+import { assembleSite, checkSite, siteInputs } from './site-build.mjs';
 
 const workspace = { edition: 'standard', role: 'workspace' };
 const workspaceDocs = ['AGENTS.md', '使用说明.md'];
@@ -45,13 +46,19 @@ export function checkAccessKit(kit, edition = 'standard') {
   checkKit(kit, buildTarget({ edition, role: 'access' }));
 }
 
-export function compile(output, target, metadata = release(target, 'build'), project = buildTarget(target).project) {
+export function compile(output, target, metadata = release(target, 'build'), project = buildTarget(target).project, { internalSite = false } = {}) {
   const selected = buildTarget(target);
   if (metadata.role !== selected.role || metadata.edition !== selected.edition) throw new Error('Build target and role metadata differ.');
   const kit = join(output, 'kit');
+  const sites = siteInputs();
+  if (sites.length && !(internalSite && selected.edition === 'enterprise' && metadata.distribution === 'archive' && metadata.source.commit)) {
+    throw new Error('Site modules require the Enterprise internal rebuild of a committed integration.');
+  }
+  const site = sites.find(entry => entry.role === selected.role);
   execFileSync(process.execPath, [
     'node_modules/typescript/bin/tsc', '--project', project, '--outDir', kit,
   ], { stdio: 'inherit' });
+  if (site) metadata = { ...metadata, siteModule: assembleSite(kit, site, project) };
   checkKit(kit, selected);
   checkFiles(kit, [selected.entry + '.mjs', selected.entry + '.d.mts']);
 
@@ -124,6 +131,7 @@ export function checkProduct(output, target, metadata) {
   }
   const kit = join(output, 'kit');
   checkKit(kit, selected);
+  checkSite(kit, selected.role, metadata.siteModule);
   const roleEntry = selected.role === 'workspace' ? 'api/workspace' : 'api/access';
   const entries = [selected.entry, roleEntry];
   if (selected.edition === 'enterprise') {
@@ -177,9 +185,9 @@ function accessFiles(output, edition) {
   else writeFileSync(join(output, 'targets.example.json'), JSON.stringify({ format: 1, targets: [] }) + '\n');
 }
 
-export function buildProduct(output, target, metadata = release(target, 'build')) {
+export function buildProduct(output, target, metadata = release(target, 'build'), options) {
   const selected = buildTarget(target);
-  compile(output, selected, metadata);
+  metadata = compile(output, selected, metadata, selected.project, options);
   writeFileSync(join(output, launcherName(selected)), launcher(selected));
   if (selected.role === 'workspace') workspaceFiles(output, metadata, selected.edition);
   else accessFiles(output, selected.edition);

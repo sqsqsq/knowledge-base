@@ -2,7 +2,7 @@ import { parseArgs } from 'node:util';
 import { Problem } from '../../shared/values.mjs';
 import { assembleGitReview } from './git-review.mjs';
 
-export function bindGitReview(root: string, args: string[]) {
+export function bindGitReview(root: string, args: string[], options?: Parameters<typeof assembleGitReview>[1]) {
   const selection = { command: 'git-review', useCheck: false, handoff: undefined };
   if (args.length === 1 && ['--help', '-h'].includes(args[0]!)) return {
     ...selection, file: undefined, requestFile: undefined,
@@ -20,7 +20,7 @@ export function bindGitReview(root: string, args: string[]) {
       try { request = JSON.parse(input ?? ''); } catch {
         throw new Problem('invalid_arguments', '送审请求需要 UTF-8 JSON');
       }
-      return assembleGitReview(root)(positionals[0]!, request);
+      return assembleGitReview(root, options)(positionals[0]!, request);
     },
   };
 }

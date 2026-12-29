@@ -8,8 +8,8 @@ const access = { edition: 'enterprise', role: 'access' };
 const enterprise = [work, access];
 const all = [...enterprise, { edition: 'standard', role: 'workspace' }, { edition: 'standard', role: 'access' }];
 
-export function packageEnterprise(destination, source = releaseSource()) {
-  return enterprise.map(target => packageRole(target, destination, source));
+export function packageEnterprise(destination, source = releaseSource(), options) {
+  return enterprise.map(target => packageRole(target, destination, source, options));
 }
 
 export function packageAll(destination, source = releaseSource()) {

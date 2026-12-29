@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { accessApiVersion, protocols } from '../src/ports/access.mts';
 import { workspaceApiVersion, workspaceCompatibility } from '../src/ports/workspace-version.mts';
@@ -10,13 +10,14 @@ import { buildProjects, buildTarget } from './build-targets.mjs';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const trees = ['src', 'rules', 'hosts', 'skills/access', 'skills/workspace', 'skills/enterprise'];
+const inputTrees = () => existsSync('site') ? [...trees, 'site'] : trees;
 const fixed = ['.gitattributes', 'package.json', 'package-lock.json', ...buildProjects,
-  'scripts/build-targets.mjs', 'scripts/build.mjs', 'scripts/release.mjs', 'scripts/package-role.mjs',
+  'scripts/build-targets.mjs', 'scripts/build.mjs', 'scripts/site-build.mjs', 'scripts/release.mjs', 'scripts/package-role.mjs',
   'scripts/package-access.mjs', 'scripts/package-workspace.mjs', 'scripts/package-enterprise.mjs'];
 
 export function releaseInputs() {
   const files = [...fixed];
-  for (const tree of trees) {
+  for (const tree of inputTrees()) {
     for (const entry of readdirSync(tree, { recursive: true, withFileTypes: true })) {
       const path = join(entry.parentPath, entry.name).replaceAll('\\', '/');
       if (entry.isFile()) files.push(path);
@@ -34,7 +35,7 @@ function sourceCommit(files) {
     const commit = git(['rev-parse', '--verify', 'HEAD']).trim();
     const tracked = new Set(git(['ls-tree', '-r', '-z', '--name-only', '--full-tree', commit]).split('\0'));
     if (files.every(file => tracked.has(file)) &&
-        !git(['status', '--porcelain=v1', '--', ...fixed, ...trees]).trim()) return commit;
+        !git(['status', '--porcelain=v1', '--', ...fixed, ...inputTrees()]).trim()) return commit;
   } catch {
     // Source archives and workspaces without a commit still have a reproducible input digest.
   }

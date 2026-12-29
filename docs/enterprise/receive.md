@@ -95,6 +95,13 @@ $approval = '替换为受控的批准记录引用'
 2. 依内网流程把本次标签、软件原件、回执和恢复所需的交付资料放入该项目受控发布记录。另一台机器取回原件后以可信工具执行 `.\start.cmd check --release-dir "<取回的正式目录>"`。成功后才报告可交付。
 3. 生产者领取工作区 ZIP、`producer.md`、`init.example.json` 和获准配置。打开独立解压根（工作区 W）。正式投产时才登记真实业务来源 S 和知识归档仓 K。`kb-suite` 只领同版 `kb-enterprise-release.json` 和 `kb-enterprise-access.zip`，并从可信渠道核摘要。读包解到独立空目录，里面的 `release.json` 不能替代外层正式回执。
 4. 发布工具不修改 W、K、活动图视图或套件。用户安装和切换由各角色按批准范围办理。缺证据时单列未切换、未联调或待回执项。
+套件维护者从可信运输件取维护工具 `maintenance/suite/consumer.mjs`。在套件工作目录用 Node 24 锁定经核的正式回执及只读 ZIP，摘要须来自独立的受控发布记录。
+
+```powershell
+node "<可信维护工具目录>\consumer.mjs" lock --receipt "$receipt" --archive "$accessZip" --trusted-sha256 "$trustedReceiptSha256" --lock ".\consumer.json"
+```
+
+使用相同文件与摘要执行 `install` 时，追加 `--installation "<新的只读安装目录>"`。用 `check` 和相同安装目录核对现有安装。套件保留自己的安装与部署授权。
 
 ## 6　收到下一版
 

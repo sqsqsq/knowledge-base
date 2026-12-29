@@ -140,6 +140,9 @@ export async function trialLocal({ workspace, access, runDir }) {
   if (![workspace, access, runDir].every(value => typeof value === 'string' && isAbsolute(value))) {
     throw new Error('Use absolute roots for the two kits and the trial.');
   }
+  if (['kb.workspace.json', '.kb'].some(name => existsSync(join(workspace, name)))) {
+    return { mode: 'local', status: 'unavailable', reason: 'The local trial requires a fresh unpacked workspace copy.' };
+  }
   const root = join(realpathSync(runDir), 'local-journey');
   mkdirSync(root);
   const code = join(root, 'code'), policy = join(root, 'policy'), k = join(root, 'K'), hooks = join(root, 'hooks');
@@ -148,6 +151,11 @@ export async function trialLocal({ workspace, access, runDir }) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(?:GIT_|KB_ENTERPRISE_|KB_USE_CHECK_SUGGESTIONS)/i.test(key)));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: 'NUL', GIT_TERMINAL_PROMPT: '0' });
+  const { call, work } = workCommands(workspace, root, env);
+  const help = call(['git-review', '--help']);
+  if (help.code !== 0 || !help.body.usage?.startsWith('kb.cmd git-review ')) {
+    return { mode: 'local', status: 'unavailable', reason: 'The installed workspace lacks Enterprise Git review commands.' };
+  }
   const sourceGit = gitIn(code, env, hooks), git = gitIn(k, env, hooks);
   sourceGit('init', '-q', '-b', 'main', '--template=' + hooks);
   git('init', '-q', '-b', 'main', '--template=' + hooks);
@@ -165,7 +173,6 @@ export async function trialLocal({ workspace, access, runDir }) {
     '接收记录是收件人保留的交接凭证。', '寄送存根是寄件人保留的交接凭证。',
     '包裹交接单分成接收记录和寄送存根。核对接收看接收记录，核对寄送看寄送存根。', '',
   ].join('\n'));
-  const { call, work } = workCommands(workspace, root, env);
   const cfg = { format: 1, knowledge: { id: target, root: k, ref: formalRef },
     sources: [{ id: 'operation', kind: 'git', root: code }, { id: 'desk', kind: 'directory', root: policy }],
     authoring: { identity: { strategy: 'anchored-local/1', namespace: 'parcel-lab', period: 'trial' } },
@@ -361,6 +368,15 @@ export async function trialLocal({ workspace, access, runDir }) {
       principal: { tenant: 'local-trial', reader: 'desk-reader' } },
     { id: 'visitor', audience: 'visitor', current: other.snapshot, snapshots: [entry(other)] }] };
   writeFileSync(bindingFile, JSON.stringify(readerBinding));
+  const configured = workCommands(workspace, root, { ...env, KB_ENTERPRISE_READING_ROOT: published });
+  const doctor = configured.work(['doctor']);
+  assert.equal(doctor.enterprise.reading.status, 'configured');
+  assert.equal(doctor.enterprise.reading.mode, 'sqlite');
+  const opened = configured.work(['ask', '--request-file', '-'], {
+    providerV: 2, requestId: 'workspace-open', target, op: 'open', purpose: '核对工作区安装的正式读取范围',
+  });
+  assert.equal(opened.status, 'ok');
+  assert.equal(opened.snapshot, current.snapshot);
   const archived = [[workspace, join(root, 'offline-workspace')], [k, join(root, 'offline-K')],
     [code, join(root, 'offline-code')], [policy, join(root, 'offline-policy')]];
   for (const [live, isolated] of archived) renameSync(live, isolated);
@@ -436,6 +452,7 @@ export async function trialLocal({ workspace, access, runDir }) {
     const observations = [
       { kind: 'workspace_task', tasks: [first.task, second.task], revisions: [adopted.revision, latest.revision] },
       { kind: 'git_reconciliation', approvals, retainedManualPage: manualPath },
+      { kind: 'workspace_reading', mode: doctor.enterprise.reading.mode, snapshot: opened.snapshot },
       { kind: 'standalone_sqlite_readback', snapshots: [old.snapshot, current.snapshot], outcomes: [before, after],
         unchanged, unresolved: unconfirmed, deskBefore, deskAfter, invalidSnapshot: wrongVersion.status,
         unauthorizedTarget: deniedTarget.status, revoked: statusFor(afterRevocation) },

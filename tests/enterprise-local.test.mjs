@@ -85,6 +85,9 @@ test('Enterprise makes an authorized Git change and an independent, verified sui
   assert.notEqual(observation.knowledge.first.revision, observation.knowledge.latest.revision);
   assert.equal(observation.handoff.product.corrected, true);
   assert.equal(observation.handoff.design.corrected, true);
+  const occupied = await trialLocal({ workspace, access, runDir: root });
+  assert.equal(occupied.status, 'unavailable');
+  assert.match(occupied.reason, /fresh unpacked workspace/);
 
   // Change a producer command only, then rebuild an actual newer access kit from its own clean source.
   const nextVersion = built.version + '-producer-fix';
@@ -101,13 +104,27 @@ test('Enterprise makes an authorized Git change and an independent, verified sui
   const changed = original.replace('Git review arguments', 'Git review request arguments');
   assert.notEqual(changed, original);
   writeFileSync(command, changed);
-  git('add', '--', producer, 'package.json', 'package-lock.json');
+  mkdirSync(join(source, 'site'));
+  writeFileSync(join(source, 'site', 'workspace.mjs'), [
+    '/** @type {import("../src/ports/source.mjs").SourceProvider} */',
+    'const sourceProvider = { sourceV: 1, version: "trial-site",',
+    '  open: ({ id }) => id === "site-catalog"',
+    '    ? { status: "ok", pin: { revision: "trial-revision", scope: "trial-scope" } }',
+    '    : { status: "denied" },',
+    '  list: () => ({ status: "denied" }), read: () => ({ status: "denied" }), diff: () => ({ status: "denied" }),',
+    '};',
+    'export default function configure() { return { sourceProvider }; }',
+    '',
+  ].join('\n'));
+  git('add', '--', producer, 'package.json', 'package-lock.json', 'site/workspace.mjs');
   git('commit', '-qm', 'Producer-only help change');
   const nextCommit = git('rev-parse', 'HEAD');
   const versioned = JSON.parse(packageFrom('--input-type=module', '-e',
     "import { releaseSource } from './scripts/release.mjs'; console.log(JSON.stringify(releaseSource()));"));
   assert.equal(versioned.source.commit, nextCommit);
-  const [nextWorkspaceZip, nextZip] = packageFrom('scripts/package-enterprise.mjs').trim().split(/\r?\n/)
+  const [nextWorkspaceZip, nextZip] = packageFrom('--input-type=module', '-e',
+    "import { packageEnterprise } from './scripts/package-enterprise.mjs'; import { report } from './scripts/release.mjs'; " +
+    "for (const file of packageEnterprise(undefined, undefined, { internalSite: true })) report(file);").trim().split(/\r?\n/)
     .map(line => JSON.parse(line).archive);
   const nextInput = inputFrom(nextZip, versioned);
   assert.throws(() => verifyConsumer(nextInput, locked), /differs from consumer.json/);
@@ -139,6 +156,22 @@ test('Enterprise makes an authorized Git change and an independent, verified sui
     targets: [{ id: 'parcel-desk', audience: 'desk-staff', current: indexed.snapshot,
       snapshots: [{ snapshot: indexed.snapshot, knownAt: indexed.knownAt, path: indexed.output }] }],
   }));
+  const producerCli = (args, input) => JSON.parse(execFileSync(process.execPath,
+    [join(producerRoot, 'kit/enterprise/workspace/entry.mjs'), producerRoot, ...args], {
+      cwd: configRoot, env: { ...env, KB_ENTERPRISE_READING_ROOT: configRoot },
+      encoding: 'utf8', input: input && JSON.stringify(input),
+    }));
+  assert.match(producerCli(['git-review', '--help']).usage, /^kb\.cmd git-review /);
+  assert.equal(producerCli(['init', '--config-file', '-', '--apply'],
+    { format: 1, sources: [{ id: 'site-catalog', kind: 'managed' }] }).result, 'applied');
+  const doctor = producerCli(['doctor']);
+  assert.deepEqual(doctor.sources, [{ id: 'site-catalog', kind: 'managed', status: 'readable' }]);
+  assert.equal(doctor.enterprise.reading.mode, 'sqlite');
+  const siteReading = producerCli(['ask', '--request-file', '-'], {
+    providerV: 2, target: 'parcel-desk', requestId: 'site-producer-reading', op: 'open', purpose: 'Review authorized knowledge',
+  });
+  assert.equal(siteReading.status, 'ok');
+  assert.equal(siteReading.snapshot, indexed.snapshot);
   const oldReaderReply = JSON.parse(execFileSync(process.execPath, [join(access, 'kit/enterprise/access/entry.mjs')], {
     cwd: configRoot, env: { ...env, KB_ENTERPRISE_READING_ROOT: configRoot },
     input: JSON.stringify({ providerV: 2, target: 'parcel-desk', requestId: 'old-reader-new-producer',
