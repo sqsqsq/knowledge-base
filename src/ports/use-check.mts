@@ -70,6 +70,7 @@ export type UseCheckSummary = {
   more: boolean;
   nextCursor?: string;
   newMaterial?: true;
+  sourceBasis?: { section: '/sourceBasis'; observed: number; pending: number };
 };
 
 // Stored identifiers are opaque to requests. Scope is derived from checked author permissions.
@@ -170,6 +171,7 @@ export type UseCheckStore = {
   capture(workspace: string, task: string, preparedKey?: string): string;
   latest(binding: UseCheckBinding, at?: string): UseCheckEntry | undefined;
   priorQuestions(binding: UseCheckBinding): TrialQuestion[];
+  priorChangedWork?(binding: UseCheckBinding): boolean;
   /** In the order they were shown, across every version of this work. */
   listings(binding: UseCheckBinding): UseCheckListing[];
   authorQuestions?(workspace: string, task: string, scope: string, revision: string): TrialQuestion[];

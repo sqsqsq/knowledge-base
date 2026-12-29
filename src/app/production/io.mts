@@ -48,6 +48,7 @@ export type Inspection = {
 /** Stored in place of a member's names while its content could not be read. No name is spelled this way. */
 export const unreadKey = '?';
 export type KeyCursor = { source: number; cursor: number };
+export type KeyMember = { source: number; path: string };
 export type ScanStore = {
   pending(): { task: Task; state: Checkpoint; plan: ScanPlan } | undefined;
   progress(): ScanProgress;
@@ -66,8 +67,10 @@ export type ScanStore = {
   rekey(rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]): void;
   findAll(groups: readonly { id: string; keys: readonly string[] }[]):
     { group: string; source: number; member: number; path: string; done: boolean; lines: number[][] }[];
-  findKeys(keys: readonly string[], limit: number): { members: number;
-    matches: Map<string, { source: number; path: string; lines: number[] }[]> };
+  keyMembers(scope: readonly KeyMember[], limit: number, after?: KeyCursor): { source: number; ordinal: number; member: Member }[];
+  findKeys(keys: readonly string[], limit: number, scope?: readonly KeyMember[],
+    after?: ReadonlyMap<string, KeyCursor>): { members: number;
+    matches: Map<string, { source: number; path: string; lines: number[] }[]>; next: Map<string, KeyCursor> };
   comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T): T | undefined;
   advance(state: Checkpoint, next: Checkpoint): void;
   include(source: SourceVersion, path: string): void;

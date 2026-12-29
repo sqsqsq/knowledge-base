@@ -1,5 +1,8 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 
+export const validUseCheckSection = (section: string) =>
+  /^\/(?:items|sourceBasis)(?:\/(?:0|[1-9]\d{0,11}))?$/.test(section);
+
 // The command table validates the public syntax even before an operation is available.
 const commands = new Map([
   ['status', { slots: 1, options: [] }],
@@ -114,7 +117,7 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
       evidence !== undefined && (entry === 'managed' || !useCheck || requestFile !== undefined || useCheckPage) ||
       probe !== undefined && !validProbeSelection(evidence, probe) ||
       !useCheckPage && (values.cursor || values['page-size']) ||
-      useCheckPage && !/^\/items(?:\/(?:0|[1-9]\d{0,11}))?$/.test(useCheckPage.section))) {
+      useCheckPage && !validUseCheckSection(useCheckPage.section))) {
     throw new Error('Invalid trial request or author check');
   }
   const recover = values.recover as string | undefined;

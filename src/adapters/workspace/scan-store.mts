@@ -6,7 +6,7 @@ import type { Observation, SourceVersion, Task } from '../../investigation/item.
 import type { Scan, Work } from '../../knowledge/inventory.mjs';
 import { matchesLocalUse, matchesUse } from '../../knowledge/reconstruction/source-survey.mjs';
 import { relativePath, type Member, type SourceReceipt } from '../../ports/source.mjs';
-import { unreadKey, type Checkpoint, type ScanPlan, type Chunk, type Links, type ReviewField, type ReviewRows, type ScanParts, type ScopedRead } from '../../app/production/io.mjs';
+import { unreadKey, type Checkpoint, type ScanPlan, type Chunk, type Links, type ReviewField, type ReviewRows, type ScanParts, type ScopedRead, type KeyCursor, type KeyMember } from '../../app/production/io.mjs';
 export type { Checkpoint, ScanPlan, Chunk, Links } from '../../app/production/io.mjs';
 import { memberPath, sourceSnapshot } from '../sources/material.mjs';
 import { retired } from './registration.mjs';
@@ -20,6 +20,8 @@ const keySchema = 'CREATE TABLE IF NOT EXISTS scan_keys (task TEXT NOT NULL REFE
   'source INTEGER NOT NULL, member INTEGER NOT NULL, lines TEXT NOT NULL, PRIMARY KEY(task, key, source, member)) WITHOUT ROWID;\n' +
   'CREATE TABLE IF NOT EXISTS scan_key_pages (task TEXT PRIMARY KEY REFERENCES scan_plans(task), source INTEGER NOT NULL, ' +
   'cursor INTEGER NOT NULL)';
+const scopedMembers = "FROM json_each(?) s CROSS JOIN scan_members m " +
+  "ON m.task=? AND m.source=json_extract(s.value, '$.source') AND m.path=json_extract(s.value, '$.path')";
 const schema = [
   'CREATE TABLE IF NOT EXISTS scan_plans (task TEXT PRIMARY KEY REFERENCES tasks(id), phase TEXT NOT NULL, ' +
     'source INTEGER NOT NULL, cursor INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL)',
@@ -404,7 +406,9 @@ export function openScan(root: string, workspace: string, id: string) {
         .map(row => ({ source: Number(row.source), ordinal: Number(row.member), member: JSON.parse(row.data as string) as Member })));
     },
     rekey(rows: readonly { source: number; member: number; keys: ReadonlyMap<string, readonly number[]> }[]) {
+      if (!rows.length) return;
       use(true, db => {
+        db.exec(keySchema);
         const insert = db.prepare('INSERT OR REPLACE INTO scan_keys VALUES (?,?,?,?,?)');
         const remove = db.prepare('DELETE FROM scan_keys WHERE task=? AND key=? AND source=? AND member=?');
         for (const { source, member, keys } of rows) {
@@ -426,19 +430,39 @@ export function openScan(root: string, workspace: string, id: string) {
             lines: (row.lines as string).split(';').map(places => places.split(',').map(Number)) }));
       });
     },
-    /** Members sharing a key, up to `limit` per key. `members` is the size of the indexed range. */
-    findKeys(keys: readonly string[], limit: number) {
+    keyMembers(scope: readonly KeyMember[], limit: number, after?: KeyCursor) {
+      return use(false, db => db.prepare('SELECT DISTINCT m.source, m.ordinal, m.data ' + scopedMembers +
+        ' WHERE (m.source, m.ordinal)>(?,?) ORDER BY m.source, m.ordinal LIMIT ?')
+        .all(JSON.stringify(scope), id, after?.source ?? -1, after?.cursor ?? 0, limit).map(row =>
+        ({ source: Number(row.source), ordinal: Number(row.ordinal), member: JSON.parse(row.data as string) as Member })));
+    },
+    /** One ordered page per key. The manifest scope is applied before taking the page. */
+    findKeys(keys: readonly string[], limit: number, scope?: readonly KeyMember[], after?: ReadonlyMap<string, KeyCursor>) {
       return use(false, db => {
-        const rows = db.prepare('SELECT source, member, lines FROM scan_keys WHERE task=? AND key=? LIMIT ?');
-        const path = db.prepare('SELECT path FROM scan_members WHERE task=? AND source=? AND ordinal=?');
-        const names = new Map<string, string>();
-        const members = Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n);
-        return { members, matches: new Map(keys.map(key => [key, rows.all(id, key, limit).map(row => {
-          const at = row.source + ':' + row.member;
-          const name = names.get(at) ?? path.get(id, row.source!, row.member!)!.path as string;
-          names.set(at, name);
-          return { source: Number(row.source), path: name, lines: (row.lines as string).split(',').map(Number) };
-        })])) };
+        const matches = new Map<string, { source: number; path: string; lines: number[] }[]>();
+        const next = new Map<string, KeyCursor>();
+        const members = scope?.length ?? Number(db.prepare('SELECT count(*) AS n FROM scan_members WHERE task=?').get(id)!.n);
+        if (!members || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='scan_keys'").get()) {
+          return { members, matches, next };
+        }
+        const scoped = scope && JSON.stringify(scope);
+        const rows = db.prepare(scoped === undefined ?
+          'SELECT k.source, k.member, m.path, k.lines FROM scan_keys k JOIN scan_members m ' +
+          'ON m.task=k.task AND m.source=k.source AND m.ordinal=k.member ' +
+          'WHERE k.task=? AND k.key=? AND (k.source, k.member)>(?,?) ORDER BY k.source, k.member LIMIT ?' :
+          'SELECT DISTINCT k.source, k.member, m.path, k.lines ' + scopedMembers + ' CROSS JOIN scan_keys k ' +
+          'ON k.task=m.task AND k.key=? AND k.source=m.source AND k.member=m.ordinal ' +
+          'WHERE (k.source, k.member)>(?,?) ORDER BY k.source, k.member LIMIT ?');
+        for (const key of keys) {
+          const at = after?.get(key);
+          const page = rows.all(...scoped === undefined ? [] : [scoped], id, key, at?.source ?? -1, at?.cursor ?? 0, limit + 1);
+          const visible = page.slice(0, limit);
+          const last = visible.at(-1);
+          if (last && page.length > limit) next.set(key, { source: Number(last.source), cursor: Number(last.member) });
+          matches.set(key, visible.map(row =>
+            ({ source: Number(row.source), path: row.path as string, lines: (row.lines as string).split(',').map(Number) })));
+        }
+        return { members, matches, next };
       });
     },
     comparison<T>(read: (task: Task, revision: unknown, count: number, rows: ReviewRows) => T) {

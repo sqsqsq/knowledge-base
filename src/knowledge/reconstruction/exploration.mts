@@ -1,5 +1,7 @@
 import { canonical } from '../../shared/values.mjs';
-import type { Fact, Row } from './inventory.mjs';
+import type { Fact, Row, Scan } from './inventory.mjs';
+import type { UseCheckPosition } from '../../ports/use-check.mjs';
+import { lineSpan } from './source-windows.mjs';
 
 // Split physical source lines without interpreting the language or executing it.
 export function sourceLines(content: string) {
@@ -37,6 +39,68 @@ function outlet(row: Row, guards: ReadonlyMap<string, Fact>) {
 
 export function parsedExits(rows: Row[], guards: ReadonlyMap<string, Fact>) {
   return rows.map(row => outlet(row, guards));
+}
+
+/** Dependencies of parsed exit paths and of raw terminals whose reach remains unresolved. */
+export function exitDependencies(scan: Scan | null | undefined,
+    at: Pick<UseCheckPosition, 'source' | 'path' | 'snapshot' | 'version' | 'lines'>,
+    { includeUnparsed = false, visibleOnly = false } = {}) {
+  const sameFile = (row: { source?: string; path?: string }) => row.source === at.source && row.path === at.path;
+  if (!scan?.ranges.some(range => sameFile(range) && range.snapshot === at.snapshot)) return [];
+  const refs = new Map(scan.locations.filter(ref => sameFile(ref) && ref.version === at.version && ref.lines && ref.digest)
+    .map(ref => [ref.id, ref]));
+  const facts = scan.facts.filter(sameFile);
+  const guards = new Map(facts.filter(fact => fact.op === 'guard').map(fact => [fact.id, fact]));
+  const actionKey = (origin: string | undefined, entry: string | undefined, text: string) => canonical([origin, entry, text]);
+  const actions = Map.groupBy(facts.filter(fact => ['write', 'call', 'read'].includes(fact.op)),
+    fact => actionKey(fact.origin, fact.entry, fact.text));
+  const original = (point: { evidence: string[] }) => point.evidence.flatMap(id => refs.get(id) ?? [])[0];
+  const selected = lineSpan(at.lines);
+  const gaps = Map.groupBy(scan.inventory.filter(row => row.by === 'scan' && row.kind === 'gap' && sameFile(row) && row.affects),
+    row => row.affects);
+  const exits = scan.inventory.filter(row => row.by === 'scan' && row.kind === 'exit' && sameFile(row));
+  // Fact origins are optional discovery metadata. File-local coordinates identify the occurrence.
+  // A scoped read may have clipped the exit's guards, so compare the two paths over the guards available here.
+  const terminal = (point: Pick<Row, 'entry' | 'line' | 'column' | 'when'>) =>
+    canonical([point.entry, point.line, point.column, point.when?.filter(([id]) => guards.has(id)) ?? []]);
+  const parsed = includeUnparsed ? new Set(exits.map(terminal)) : undefined;
+  const paths: { point: Row | Fact; unparsedExit?: 'return' | 'raise' }[] = [
+    ...exits.map(point => ({ point, unparsedExit: undefined })),
+    ...parsed ? facts.flatMap(point => (point.op === 'return' || point.op === 'raise') && !parsed.has(terminal(point)) ?
+      [{ point, unparsedExit: point.op } as const] : []) : [],
+  ];
+  return paths.flatMap(({ point, unparsedExit }) => {
+    const row: Pick<Row, 'id' | 'evidence' | 'column' | 'when' | 'did' | 'effects' | 'origin' | 'entry'> = point;
+    const site = original(row);
+    const span = lineSpan(site?.lines);
+    if (!site || !span || selected && (selected.line > span.line || span.end > selected.end)) return [];
+    const conditions = (row.when ?? []).flatMap(([id, holds]) => {
+      const fact = guards.get(id);
+      const site = fact && original(fact);
+      return visibleOnly && !site ? [] : [{ id, holds, column: fact?.column, site }];
+    });
+    const steps = Map.groupBy(row.did ?? [], text => text);
+    const controlling = new Set(row.when?.map(entry => canonical(entry)));
+    let unresolved = !!unparsedExit || conditions.some(row => !row.site) || !!row.effects?.incomplete;
+    const operations = [...steps].flatMap(([text, repeats]) => {
+      const found = new Map(actions.get(actionKey(row.origin, row.entry, text))?.flatMap(fact => {
+        if (fact.line > span.line || !fact.when.every(entry => controlling.has(canonical(entry)))) return [];
+        const at = original(fact);
+        return at ? [[canonical([at.id, fact.column, fact.op]), { op: fact.op, site: at, column: fact.column }] as const] : [];
+      }));
+      if (found.size === repeats.length) return [...found.values()];
+      unresolved = true;
+      return [];
+    }).sort((left, right) => lineSpan(left.site.lines)!.line - lineSpan(right.site.lines)!.line || left.column - right.column);
+    const start = Number(row.origin?.split(':')[0]);
+    const unresolvedSites = (gaps.get(row.entry) ?? []).flatMap(gap => {
+      if (!gap.line || !start || gap.line < start || gap.line > span.end) return [];
+      const at = original(gap);
+      return at ? [at] : [];
+    });
+    return [{ id: row.id, site, column: row.column, conditions, operations, unresolved,
+      ...(unparsedExit ? { unparsedExit } : {}), unresolvedSites: [...new Map(unresolvedSites.map(ref => [ref.id, ref])).values()] }];
+  });
 }
 
 // Group observed alternatives by resolved output and then by actions. Repeated observations of

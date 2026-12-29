@@ -2,7 +2,7 @@ import { validateTrialQuestions } from './try-read.mjs';
 import { validateReviewOutput } from '../app/production/review-output.mjs';
 import type { UseCheckNote, UseCheckPage, UseCheckRequest, UseCheckSelection, UseCheckTarget } from '../ports/use-check.mjs';
 import { Problem } from '../shared/values.mjs';
-import { validProbeSelection } from './workspace-request.mjs';
+import { validProbeSelection, validUseCheckSection } from './workspace-request.mjs';
 
 function bad(): never {
   throw new Problem('invalid_arguments', '使用复核请求格式无效');
@@ -37,7 +37,7 @@ export type UseCheckCall =
 export function parseUseCheck(input: unknown, requestFile: string | undefined, page?: UseCheckPage): UseCheckCall {
   if (page) {
     validateReviewOutput(page);
-    if (!/^\/items(?:\/(?:0|[1-9]\d{0,11}))?$/.test(page.section)) bad();
+    if (!validUseCheckSection(page.section)) bad();
   }
   if (requestFile === undefined) {
     if (input !== undefined && input !== '') bad();

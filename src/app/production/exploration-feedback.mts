@@ -3,7 +3,7 @@ import { canonicalDigest, Problem } from '../../shared/values.mjs';
 import type { Changes } from '../../knowledge/records.mjs';
 import type { Fact, Row, Scan } from '../../knowledge/reconstruction/inventory.mjs';
 import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
-import { exitAlternatives, literalWindows, parsedExits, sourceLines } from '../../knowledge/reconstruction/exploration.mjs';
+import { exitAlternatives, exitDependencies, literalWindows, parsedExits, sourceLines } from '../../knowledge/reconstruction/exploration.mjs';
 import type { advance, History, Observation, SourceVersion } from './item.mjs';
 import type { Production } from './io.mjs';
 import type { review } from './review.mjs';
@@ -91,7 +91,7 @@ function visibleEntryLabels(inventory: Row[], guards: ReadonlyMap<string, Fact>,
 }
 
 export function sourceReadFeedback(source: SourceVersion, observation: Observation, content: string | undefined,
-    coverage: Coverage, scan?: Scan, observations: readonly Observation[] = [], literal?: string) {
+    coverage: Coverage, scan?: Scan, observations: readonly Observation[] = [], literal?: string, dependencyScan = scan) {
   const at = { ...location(observation), snapshot: sourceSnapshot(source) };
   if (content === undefined) return { state: 'not_found', at, lastFailure: { state: 'not_found', at } };
   const lines = sourceLines(content);
@@ -113,10 +113,36 @@ export function sourceReadFeedback(source: SourceVersion, observation: Observati
   const inventory = scan?.inventory.filter(row => sameFile(row) && inSpan(row)) ?? [];
   const labels = at.lines ? visibleEntryLabels(inventory, guards, locations, lines, first) : undefined;
   const disclose = (row: Row, label?: string) => (!labels || label && labels.has(entryKey(row, label))) ? label : undefined;
+  // Outside the supplied excerpt, only locations in this same member are returned.
+  const basis = exitDependencies(dependencyScan, at, { includeUnparsed: true, visibleOnly: !!(source.managed || source.selection) });
+  const byExit = new Map(basis.map(row => [row.id, row]));
+  const locationsOf = (path: (typeof basis)[number]) => ({
+    conditions: path.conditions.map(({ holds, site, column }) => ({ holds, lines: site?.lines, column })),
+    operations: path.operations.map(({ op, site, column }) => ({ op, lines: site.lines, column })),
+    unresolved: path.unresolved || !!path.unresolvedSites.length || undefined,
+    unresolvedLines: path.unresolvedSites.length ? path.unresolvedSites.map(site => site.lines) : undefined,
+  });
+  const rawTerminals = basis.flatMap(row => row.unparsedExit ? [{
+    id: row.id, op: row.unparsedExit, lines: row.site.lines, column: row.column,
+    dependencies: locationsOf(row),
+  }] : []);
   const exits = parsedExits(rows.filter(row => row.kind === 'exit')
     .map(row => labels ? { ...row, entry: disclose(row, row.entry) } : row), guards).map(row => {
     const original = row.line === undefined ? undefined : lines[row.line - first];
-    return { ...row, original: fitsJson(original, maxDetailBytes) ? original : undefined };
+    const basis = byExit.get(row.id);
+    const dependencies = basis && (basis.conditions.length || basis.operations.length || basis.unresolved || basis.unresolvedSites.length) ?
+      locationsOf(basis) : undefined;
+    const record = { ...row, original: fitsJson(original, maxDetailBytes) ? original : undefined, dependencies };
+    if (!dependencies || fitsJson(record, maxDetailBytes)) return record;
+    const { id, source, path, line, evidence } = row;
+    if (fitsJson(dependencies, maxDetailBytes / 2)) return { id, source, path, line, evidence, dependencies, limited: true };
+    return { id, source, path, line, evidence, dependencies: {
+      conditions: dependencies.conditions.slice(0, 8), operations: dependencies.operations.slice(0, 8),
+      unresolved: dependencies.unresolved, unresolvedLines: dependencies.unresolvedLines?.slice(0, 8),
+      total: { conditions: dependencies.conditions.length, operations: dependencies.operations.length,
+        unresolvedLines: dependencies.unresolvedLines?.length ?? 0 },
+      section: '/inventory',
+    }, limited: true };
   });
   const local = range && scan && { ranges: [{ ...range, discovery: undefined }], items: [], locations,
     inventory,
@@ -129,7 +155,9 @@ export function sourceReadFeedback(source: SourceVersion, observation: Observati
     matches: matched && { hits: matched.hits, moreInRange: matched.next !== undefined },
     remaining: coverage?.remaining, parsed: { scope: 'loaded_work_items', status: range?.status ?? 'not_in_loaded_inventory', raw: range?.raw,
       limits: bounded(range?.localLimits ?? [], 3, '/ranges') },
-    exits: bounded(exits, 6, '/inventory'), limits: bounded(rows.filter(row => row.kind === 'gap')
+    exits: bounded(exits, 6, '/inventory'),
+    unparsedExits: rawTerminals.length ? bounded(rawTerminals, 6, '/facts') : undefined,
+    limits: bounded(rows.filter(row => row.kind === 'gap')
       .map(row => ({ where: row.where, why: row.why, affects: disclose(row, row.affects) })), 3, '/inventory'),
     lastFailure: lastFailure([...observations.filter(row => sameFile(row)), observation]), probes,
   };

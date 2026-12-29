@@ -1,11 +1,12 @@
 import { contrast, lineKeys, nameStrength, sourceKeys, sourceSayings, type SourceKey } from '../../knowledge/reconstruction/source-keys.mjs';
-import { definition, effectAt, openDistinctions, reach, roles, type Distinction, type Draft, type Outcome } from '../../knowledge/reconstruction/source-distinctions.mjs';
+import { conditional as setsCondition, definition, effectAt, openDistinctions, reach, roles, type Distinction, type Draft, type Outcome } from '../../knowledge/reconstruction/source-distinctions.mjs';
 import { mappedRows, type Mapped } from '../../knowledge/reconstruction/source-mappings.mjs';
 import { tableRow } from '../../knowledge/reconstruction/source-windows.mjs';
-import type { UseCheckItem, UseCheckProbeSite } from '../../ports/use-check.mjs';
+import type { UseCheckItem, UseCheckProbeSite, UseCheckSourceProbe } from '../../ports/use-check.mjs';
 import { canonicalDigest, digest } from '../../shared/values.mjs';
-import { unreadKey, type KeyCursor, type Production, type ScanStore } from './io.mjs';
+import { unreadKey, type KeyCursor, type KeyMember, type Production, type ScanStore } from './io.mjs';
 import type { SourceVersion } from './item.mjs';
+import type { Member } from '../../ports/source.mjs';
 import { flat, isProse, placesOf, quoted, withoutText, wordingOf, type Reading } from './use-check-distinctions.mjs';
 
 export const unreadCounterpart = 'unread-counterpart';
@@ -15,6 +16,9 @@ export const mappedRole = '尚未取材的对应行';
 const pageMembers = 64;
 const pageBytes = 16 * 1024 * 1024;
 const pageTime = 1500;
+const scopedBytes = 4 * 1024 * 1024;
+const scopedMembers = 8;
+export const changedSourcePrefix = 'changed:';
 const unread: ReadonlyMap<string, readonly number[]> = new Map([[unreadKey, [0]]]);
 const maximumKeys = 600;
 const spread = 8;
@@ -25,37 +29,102 @@ const relatedDrafts = 24;
 const questionBytes = 216;
 const bytes = (text: string) => Buffer.byteLength(text);
 
+function keysOf(path: string, content: Uint8Array | undefined) {
+  if (!content) return unread;
+  const text = Buffer.from(content).toString('utf8'), prose = isProse(path);
+  return new Map([...sourceKeys(text, lines => roles(lines, prose)), ...sourceSayings(text, prose)]);
+}
+
+function withinBytes<T extends { size: number; skipped?: string }>(members: readonly T[], bytes: number) {
+  let count = 0;
+  while (count < members.length) {
+    const member = members[count]!;
+    const size = member.skipped ? 0 : member.size;
+    if (size > bytes) break;
+    bytes -= size;
+    count++;
+  }
+  return { members: members.slice(0, count), left: bytes };
+}
+
 /** Extends the rebuildable lookup within one bounded step. An unfinished range resumes at the next review. */
 export function indexSourceKeys(sources: Production['sources'], store: ScanStore, fixed: readonly SourceVersion[]): boolean {
   let at: KeyCursor | undefined = store.keyCursor();
   if (!at) return false;
   const until = performance.now() + pageTime;
-  function keysOf(path: string, content: Uint8Array | undefined) {
-    if (!content) return unread;
-    const text = Buffer.from(content).toString('utf8'), prose = isProse(path);
-    return new Map([...sourceKeys(text, lines => roles(lines, prose)), ...sourceSayings(text, prose)]);
-  }
-  // An original that was briefly unreadable is tried again. Otherwise nothing would ever point at it.
-  if (at.source || at.cursor) for (const [source, rows] of Map.groupBy(store.unkeyed(pageMembers), row => row.source)) {
+  // An original that was briefly unreadable is tried again within the same byte budget.
+  const retry = at.source || at.cursor ? withinBytes(store.unkeyed(pageMembers).map(row => ({ ...row, size: row.member.size })),
+    Math.floor(pageBytes / 4)) : { members: [], left: Math.floor(pageBytes / 4) };
+  for (const [source, rows] of Map.groupBy(retry.members, row => row.source)) {
+    if (performance.now() >= until) break;
     const { contents } = sources.readBatch(fixed[source]!, rows.map(row => row.member));
     store.rekey(rows.flatMap(({ ordinal, member }) => contents.has(member.path) ?
       [{ source, member: ordinal, keys: keysOf(member.path, contents.get(member.path)) }] : []));
   }
-  let left = pageBytes;
+  let left = pageBytes - Math.floor(pageBytes / 4) + retry.left;
   while (at.source < fixed.length && left > 0 && performance.now() < until) {
     const from: KeyCursor = at;
     const { source, cursor } = from;
-    const members = store.members({ phase: 'ready', source, cursor }, pageMembers);
+    const listed = store.members({ phase: 'ready', source, cursor }, pageMembers);
+    const batch = withinBytes<Member>(listed, left);
+    const { members } = batch;
+    if (listed.length && !members.length) break;
+    left = batch.left;
     const { contents } = sources.readBatch(fixed[source]!, members.filter(member => !member.skipped));
     const rows = members.flatMap((member, index) => {
       const content = contents.get(member.path);
-      left -= content?.byteLength ?? 0;
       return content || member.key && !member.skipped ? [{ source, member: cursor + index + 1, keys: keysOf(member.path, content) }] : [];
     });
-    at = members.length < pageMembers ? { source: source + 1, cursor: 0 } : { source, cursor: cursor + members.length };
+    at = members.length === listed.length && listed.length < pageMembers ? { source: source + 1, cursor: 0 } : { source, cursor: cursor + members.length };
     store.saveKeys(from, at, rows);
   }
   return at.source >= fixed.length;
+}
+
+/** Check known changed members directly. The ordinary lookup frontier still describes its own prefix. */
+export function indexChangedSourceKeys(sources: Production['sources'], store: ScanStore, fixed: readonly SourceVersion[],
+    changed: ReadonlySet<string>, after?: KeyCursor) {
+  const sourceIndex = new Map(fixed.map((source, index) => [source.id, index]));
+  const wanted = [...changed].flatMap(key => {
+    const candidates = [];
+    // Retained work records use source/path strings, and a registered source name can contain a slash.
+    for (let slash = key.indexOf('/'); slash !== -1; slash = key.indexOf('/', slash + 1)) {
+      const source = sourceIndex.get(key.slice(0, slash));
+      if (source !== undefined) candidates.push({ source, path: key.slice(slash + 1) });
+    }
+    return candidates;
+  });
+  const members = store.keyMembers(wanted, scopedMembers + 1, after);
+  const until = performance.now() + pageTime;
+  let left = scopedBytes;
+  let processed = 0;
+  let limited = false;
+  const scope: KeyMember[] = [];
+  for (const [source, rows] of Map.groupBy(members.slice(0, scopedMembers), row => row.source)) {
+    if (processed && performance.now() >= until) break;
+    const readable = rows.filter(({ member }) => !member.skipped && member.key && member.size <= scopedBytes);
+    const batch = withinBytes(readable.map(row => ({ ...row, size: row.member.size })), left);
+    // Stop at the first member that fits a fresh byte window but needs more room than is left.
+    const deferred = readable[batch.members.length];
+    const next = deferred ? rows.indexOf(deferred) : rows.length;
+    left = batch.left;
+    processed += next;
+    limited ||= next > batch.members.length;
+    if (batch.members.length) {
+      const { contents } = sources.readBatch(fixed[source]!, batch.members.map(row => row.member));
+      limited ||= contents.size < batch.members.length;
+      store.rekey(batch.members.flatMap(({ member, ordinal }) => {
+        const content = contents.get(member.path);
+        if (!content) return [];
+        scope.push({ source, path: member.path });
+        return [{ source, member: ordinal, keys: keysOf(member.path, content) }];
+      }));
+    }
+    if (next < rows.length) break;
+  }
+  const last = members[processed - 1];
+  const cursor = last && processed < members.length ? changedSourcePrefix + last.source + '.' + last.ordinal : undefined;
+  return { scope, limited, cursor };
 }
 
 type Own = Reading;
@@ -68,15 +137,17 @@ type Input = {
   known(source: string, path: string, line: number): boolean;
   raised: ReadonlySet<string>;
   /** Set when the drafts are statements written before this material, optionally limited to members that changed since. */
-  earlier?: { changed?: ReadonlySet<string>; written: readonly Draft[] };
+  earlier?: { scope?: readonly KeyMember[]; limited?: boolean; written: readonly Draft[] };
   /** How many originals to name, one place in each. */
   limit?: number;
   open(source: string, path: string): { content: string; ref: string; position: Omit<UseCheckProbeSite, 'role' | 'lines' | 'digest'> } | undefined;
 };
 
 /** `crowded` names decide something in more originals than one step can look through. `points` holds the condition an item is about. */
-type Shared = SourceKey & { link: number; order: number; sparse: boolean; from?: { own: Own; line: number } };
-export type Counterparts = { items: UseCheckItem[]; drafts: Map<string, string>; crowded: string[]; points: Map<string, Distinction> };
+type Shared = SourceKey & { weight: number; link: number; order: number; sparse: boolean; from?: { own: Own; line: number } };
+export type Counterparts = { items: UseCheckItem[]; drafts: Map<string, string>; crowded: string[]; limited: boolean;
+  points: Map<string, Distinction>; pending: UseCheckSourceProbe[];
+  sameNameProse?: { total: number; sites: { source: string; path: string; lines: string }[] } };
 
 /** Follows names in the author's material to originals that were never registered for this task. */
 export function unreadCounterparts({ own, drafts, store, sources, known, raised, earlier, limit = itemLimit, open }: Input): Counterparts {
@@ -95,12 +166,12 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
     ...about ? lineKeys(about).map(found => ({ ...found, strength: 1 })) : []]);
   for (const found of draftKeys) include(found, 1);
   const wanted = [...keys.values()].sort((a, b) => b.strength * b.weight - a.strength * a.weight).slice(0, maximumKeys);
-  // ponytail: a name in more changed originals than this is cut off. Filter by member in the query if that ever matters.
-  const { members, matches } = store.findKeys(wanted.flatMap(({ key, strength }) => strength < nameStrength ? [key] : [key, '!' + key, '~' + key]),
-    earlier?.changed ? 1000 : spread + 1);
+  const scope = earlier?.scope;
+  const { members, matches, next } = store.findKeys(
+    wanted.flatMap(({ key, strength }) => strength < nameStrength ? [key] : [key, '!' + key, '~' + key]),
+    scope ? pageMembers : spread + 1, scope);
   const crowded: string[] = [];
   const named = new Set(draftKeys.flat().map(found => found.key));
-  const inScope = ({ source, path }: Place) => !earlier?.changed || earlier.changed.has(sources[source]?.id + '/' + path);
   const ownFiles = new Set(own.map(row => row.source + '\0' + row.path));
   const files = new Map<string, { source: string; path: string; lines: Map<number, Shared[]>; total: number; sparse: boolean; near: number }>();
   for (const key of wanted) {
@@ -108,8 +179,9 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
     const acting = merged([...deciding, ...limiting]);
     // A name found in many originals says little about any one of them, unless only a few decide something by it.
     const sparse = all.length <= Math.min(spread, Math.max(3, Math.ceil(members / 4)));
-    const pool = sparse ? all : earlier?.changed ? acting : [acting, deciding].find(rows => rows.length <= spread) ?? [];
-    const link = Math.min(4, Math.log2(Math.max(members, 12) / Math.min(spread, (pool.length ? pool : all).length || 1))) * key.strength * key.weight;
+    const pool = scope || sparse ? all : [acting, deciding].find(rows => rows.length <= spread) ?? [];
+    const scoring = scope && !sparse && acting.length ? acting : pool;
+    const link = Math.min(4, Math.log2(Math.max(members, 12) / Math.min(spread, (scoring.length ? scoring : all).length || 1))) * key.strength * key.weight;
     const fileOf = ({ source: index, path }: Place, source: string) => {
       const id = source + '\0' + path;
       return files.get(id) ?? files.set(id, { source, path, lines: new Map(), total: 0, sparse: false, near: 0 }).get(id)!;
@@ -120,11 +192,12 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
       if (source && place.lines.some(line => !known(source, place.path, line))) fileOf(place, source).near += link;
     }
     if (!pool.length) {
-      if (acting.length > spread && key.strength > nameStrength && named.has(key.key)) crowded.push(key.name);
+      if (named.has(key.key) && key.strength >= nameStrength &&
+          (acting.length > spread || next.has(key.key))) crowded.push(key.name);
       continue;
     }
     const acts = new Set(acting.map(({ source, path }) => sources[source]?.id + '\0' + path).filter(id => !ownFiles.has(id)));
-    for (const place of pool.filter(inScope)) {
+    for (const place of pool) {
       const source = sources[place.source]?.id;
       if (!source) continue;
       const unread = place.lines.filter(line => !known(source, place.path, line));
@@ -140,12 +213,18 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
   }
   const ranked: { score: number; sparse: boolean; path: string; item: UseCheckItem; about?: string; decides?: string; row?: string[] }[] = [];
   const conditions = new Map<string, Distinction>();
+  let unavailable = false;
+  const sameNameProse: NonNullable<Counterparts['sameNameProse']> = { total: 0, sites: [] };
   const acting = own.filter(row => !isProse(row.path)).map(row => ({ ...row, whole: () => open(row.source, row.path)?.content.split(/\r?\n/u) }));
   const rowsOf = mappedRows(acting);
   // A name that is everywhere leads on only after the names that are not.
-  for (const file of [...files.values()].sort((a, b) => Number(b.sparse) - Number(a.sparse) || b.total - a.total || b.near - a.near || (a.path < b.path ? -1 : 1)).slice(0, Math.max(candidateFiles, 2 * limit))) {
+  const fileLimit = Math.max(scope?.length ?? candidateFiles, 2 * limit);
+  for (const file of [...files.values()].sort((a, b) => Number(b.sparse) - Number(a.sparse) || b.total - a.total || b.near - a.near || a.path.localeCompare(b.path) || a.source.localeCompare(b.source)).slice(0, fileLimit)) {
     const original = open(file.source, file.path);
-    if (!original) continue;
+    if (!original) {
+      unavailable ||= !!scope;
+      continue;
+    }
     const lines = original.content.split(/\r?\n/u);
     const prose = isProse(file.path);
     const shared = new Map([...file.lines.values()].flat().map(key => [key.key, key.link]));
@@ -166,11 +245,15 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
     const [mapped] = tabled;
     if (!mapped && !file.lines.size) continue;
     const points = openDistinctions(lines, [...related, ...earlier?.written ?? []].map(draft => bare(draft.text)), prose).open;
+    const statementKeys = scope && prose ? new Set(related.flatMap(({ text, about }) => {
+      const objectKeys = new Set(about ? lineKeys(about).map(row => row.key) : []);
+      return lineKeys(text).flatMap(({ key }) => objectKeys.has(key) ? [] : [key]);
+    })) : undefined;
     const reached = [...file.lines].flatMap(([line, keys]) => keys.map(key => ({ key, line: line - 1, ...reach(lines, line - 1, key.name) })))
       // Two bodies that each define the name are namesakes. A caller, an event or a shared code still links them.
       .filter(row => !row.defines || !row.key.from || !definesName(row.key.from, row.key.name));
     const seen = new Map<string, number>();
-    const candidates: { point: Distinction | Outcome; key: typeof reached[number]; link: number; base: number; named: boolean }[] = points.flatMap(point => {
+    const candidates: { point: Distinction | Outcome; key: typeof reached[number]; link: number; relevance: number; base: number; named: boolean }[] = points.flatMap(point => {
       if (known(file.source, file.path, point.line + 1)) return [];
       const ends = [point, point.yes, point.no].flatMap(part => part ? [part] : []);
       const linked = reached.flatMap(row => row.defines && row.line < point.line && point.end <= row.end ? [{ row, link: row.key.link * 1.5 }] :
@@ -178,15 +261,20 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
         .sort((a, b) => b.link - a.link);
       const distinct = [...new Map(linked.toReversed().map(entry => [entry.row.key.key, entry])).values()].sort((a, b) => b.link - a.link);
       if (!distinct.length) return [];
-      return [{ point, key: distinct[0]!.row, link: distinct.slice(0, 3).reduce((sum, entry, i) => sum + entry.link / (i + 1), 0), base: point.score,
+      const link = distinct.slice(0, 3).reduce((sum, entry, i) => sum + entry.link / (i + 1), 0);
+      const relevance = scope ? distinct.map(({ row }) => 4 * row.key.strength * row.key.weight)
+        .sort((a, b) => b - a).slice(0, 3).reduce((sum, value, i) => sum + value / (i + 1), 0) : link;
+      return [{ point, key: distinct[0]!.row, link, relevance, base: point.score,
         named: distinct.some(entry => entry.row.key.strength >= nameStrength) }];
     });
     for (const row of reached) if (row.defines && !candidates.some(entry => row.line <= entry.point.line && entry.point.line <= row.end)) {
       const effect = effectAt(lines, row.line, row.end);
-      if (effect) candidates.push({ point: effect, key: row, link: row.key.link * 1.5, base: 20, named: row.key.strength >= nameStrength });
+      if (effect) candidates.push({ point: effect, key: row, link: row.key.link * 1.5,
+        relevance: 6 * row.key.strength * row.key.weight, base: 20, named: row.key.strength >= nameStrength });
     }
-    for (const { point, key, link, base, named } of candidates) {
-      if (link < (named ? minimumLink : 2 * minimumLink)) continue;
+    for (const { point, key, link, relevance, base, named } of candidates) {
+      // In a known changed range, frequency orders candidates but does not erase a substantive distinction.
+      if ((scope ? relevance : link) < (named ? minimumLink : 2 * minimumLink)) continue;
       const conditional = 'condition' in point;
       // Any row of a table that holds the name passes for a condition. Beside the matching one, only a row that denies or limits says more.
       if (mapped && tableRow(lines[point.line]!) && (mapped.row.lines.includes(point.line) || !contrast.test(lines[point.line]!))) continue;
@@ -196,11 +284,20 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
       seen.set(basis, count + 1);
       const id = count ? canonicalDigest([basis, count]) : basis;
       if (raised.has(id)) continue;
+      // A shared name alone leaves the prose's relationship to the old action open.
+      if (statementKeys && 'kind' in point && point.kind === 'clause' && !setsCondition(point.condition) &&
+          !lineKeys(point.condition).some(({ key }) => statementKeys.has(key))) {
+        sameNameProse.total++;
+        if (sameNameProse.sites.length < 3) sameNameProse.sites.push({
+          source: file.source, path: file.path, lines: `${point.line + 1}-${point.end + 1}`,
+        });
+        continue;
+      }
       if (conditional) conditions.set(id, point);
       const sites = [at(point, conditional ? '尚未取材的条件' : '尚未取材的动作'), ...conditional ? [
         ...[...placesOf(point.yes, '条件成立时'), ...placesOf(point.no, '条件不成立时')].filter(({ part }) => part.line !== point.line)
           .map(({ part, role }) => at(part, role))] : []];
-      const question = askUnread(point, file.path, key.key.name, key.defines, earlier && (earlier.changed ? '本次新增或改动' : '尚未核对'));
+      const question = askUnread(point, file.path, key.key.name, key.defines, earlier && (earlier.scope ? '本次新增或改动' : '尚未核对'));
       // Name the earlier statement that shares most with this very place, not with the file as a whole.
       const near = new Set(lines.slice(point.line, point.end + 1).flatMap(line => lineKeys(line)).map(found => found.key).concat(key.key.key));
       const about = earlier && related.map(draft => ({ text: draft.text,
@@ -257,8 +354,14 @@ export function unreadCounterparts({ own, drafts, store, sources, known, raised,
   }
   // A second original that lists the same values, such as the log of another day, only takes a place nothing else needs.
   const again = new Set(placed.filter((row, index) => row.row && placed.slice(0, index).some(former => former.row?.join('\0') === row.row!.join('\0'))));
-  const chosen = [...placed.filter(row => !again.has(row)), ...again].slice(0, limit);
-  return { items: chosen.map(row => row.item), drafts: new Map(chosen.flatMap(row => row.about ? [[row.item.id, row.about] as const] : [])), crowded, points: conditions };
+  const ordered = [...placed.filter(row => !again.has(row)), ...again];
+  const chosen = ordered.slice(0, limit);
+  const representatives = new Set(placed);
+  const pending = scope ? [...ordered.slice(limit), ...ranked.filter(row => !representatives.has(row))]
+    .map(({ item }) => ({ id: item.id, probe: item.probe! })) : [];
+  return { items: chosen.map(row => row.item), drafts: new Map(chosen.flatMap(row => row.about ? [[row.item.id, row.about] as const] : [])),
+    crowded, limited: unavailable || !!earlier?.limited || !!scope && next.size > 0 || files.size > fileLimit, points: conditions, pending,
+    sameNameProse: sameNameProse.total ? sameNameProse : undefined };
 }
 
 type Place = { source: number; path: string; lines: number[] };

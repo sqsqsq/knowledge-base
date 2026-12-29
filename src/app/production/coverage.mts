@@ -296,26 +296,26 @@ export function reviewSourceCoverage(runtime: Pick<WorkspaceRuntime, 'ports' | '
   const seenSnapshots = pin.partitions.map(part => part.snapshot);
   const reverse = Map.groupBy(histories.flatMap(history => history.observations.flatMap(row =>
     !row.query ? [] : [{ item: history.task.item, id: row.id, query: row.query }])), row => row.query.uses);
+  const queryScope = !reverse.size || completeScope && livePin.partitions.every(part => {
+    const index = sources.findIndex(source => source.id === part.source);
+    const source = sources[index]!;
+    try {
+      io.sources.recheck(task, source, { phase: 'ready', source: index, cursor: 0 }, true);
+      return true;
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return false;
+    }
+  });
   const queries = [...reverse].flatMap(([name, answers]) => {
-    if (!completeScope) return [];
+    if (!queryScope) return [];
     const bounded = store.surveyInput(name);
     const actual = sourceUses(survey, bounded?.rows ?? inventory, name,
       bounded ? [...bounded.local, ...local.observations] : observed);
     return answers.map(({ item, id, query }) => ({
       item, id, query, partitions: livePin.partitions,
       replayed: canonical(query.snapshots) === canonical(seenSnapshots) &&
-        !!query.fingerprint && query.fingerprint === useFingerprint(actual.query) &&
-        (query.coverage !== 'complete' || livePin.partitions.every(part => {
-          const index = sources.findIndex(source => source.id === part.source);
-          const source = sources[index]!;
-          try {
-            io.sources.recheck(task, source, { phase: 'ready', source: index, cursor: 0 }, true);
-            return true;
-          } catch (error) {
-            if (!(error instanceof Problem)) throw error;
-            return false;
-          }
-        })),
+        !!query.fingerprint && query.fingerprint === useFingerprint(actual.query),
     }));
   });
   function gaps(disclose: (question: CoverageQuestion, check: string) => string | undefined) {
@@ -328,7 +328,7 @@ export function reviewSourceCoverage(runtime: Pick<WorkspaceRuntime, 'ports' | '
       return gap ? [[canonical(gap), gap] as const] : [];
     })).values()];
   }
-  return { sourceCoverageV, pin: livePin, restricted: !completeScope, formal: officialRef, candidateRevision,
+  return { sourceCoverageV, pin: livePin, restricted: !completeScope || !queryScope, formal: officialRef, candidateRevision,
     candidateConflicts, items, retained, queries, gaps,
     processing: task.version === runtime.version && task.guide === io.state.fingerprint() ? 'current' : 'historical',
     baselineState: sameLineage ? 'comparable' : noKnowledge ? 'unconfigured' : sameTarget && valid ? 'unrelated' : 'unavailable' };

@@ -388,6 +388,8 @@ export function authorCheckFrame(base: string, runtime: WorkspaceRuntime, task: 
 
   return { context, rows, first, official, contents, store, guard, binding, held, access, disclosure, checkedProofs, preciseOriginal,
     previousAuthorRevision, deliveryItems, predecessorEvidence, earlierStatements, formalStatements,
+    predecessorChangedWork: () => !disclosure && access.original && !access.items && !!previous(
+      earlier => earlier.task, task => store.priorChangedWork?.({ ...binding, task, scope: access.predecessor?.scope ?? binding.scope })),
     predecessorQuestions: () => {
       if (!predecessor) return { questions: [] };
       if (access.managed && disclosure) return { questions: [], limited: true };

@@ -6,6 +6,7 @@ import { lineSpan } from '../../knowledge/reconstruction/source-windows.mjs';
 import type { UseCheckItem, UseCheckOccurrence, UseCheckPosition, UseCheckSourceBatch, UseCheckSourceProbe,
   UseCheckSourceUse } from '../../ports/use-check.mjs';
 import { canonicalDigest, digest, Problem } from '../../shared/values.mjs';
+import { exitDependency } from './source-discovery.mjs';
 
 type FixedPosition = UseCheckPosition & { version: string };
 
@@ -464,7 +465,7 @@ export function observeUseCheckSources(input: UseCheckSourcesInput): UseCheckSou
   for (const index of origins.keys()) if (!checked.has(index)) checkOrigin(index);
   for (const probe of rest) if (probe !== promoted) {
     const choice = choices.find(row => row.probe === probe);
-    inspect(probe, false, !!choice && fitsChoice(choice.sources));
+    inspect(probe, false, probe.probe.reason === exitDependency || !!choice && fitsChoice(choice.sources));
   }
   for (const probe of input.discover?.() ?? []) inspect(probe, false);
   const after = before ?? windowItems(input, read);

@@ -6,7 +6,7 @@ import { storedEvidence } from '../knowledge/merge.mjs';
 import { unversionedRef } from '../knowledge/projection/formal-identity.mjs';
 import { lineSpan } from '../knowledge/reconstruction/source-windows.mjs';
 import { localReading, type SourceVersion } from '../app/production/item.mjs';
-import { discoverSourceProbes } from '../app/production/source-discovery.mjs';
+import { discoverSourceProbes, exitDependencyProbes } from '../app/production/source-discovery.mjs';
 import { takesFrom } from '../knowledge/reconstruction/source-relation-terms.mjs';
 import type { Takes } from '../knowledge/reconstruction/source-relations.mjs';
 import { sourceReadFeedback } from '../app/production/exploration-feedback.mjs';
@@ -14,7 +14,7 @@ import { readFeedbackScan } from '../app/production/tasks.mjs';
 import { preciseSourceSelection, useCheckReadbackId, type PreciseSourceSelection } from '../app/production/use-check.mjs';
 import { observeUseCheckSources, type UseCheckSourceOrigin, type UseCheckSourceRead, type UseCheckSourceReference } from '../app/production/use-check-sources.mjs';
 import { citedDistinctions } from '../app/production/use-check-distinctions.mjs';
-import { indexSourceKeys, unreadCounterparts } from '../app/production/use-check-counterparts.mjs';
+import { changedSourcePrefix, indexChangedSourceKeys, indexSourceKeys, unreadCounterpart, unreadCounterparts } from '../app/production/use-check-counterparts.mjs';
 import type { Draft } from '../knowledge/reconstruction/source-distinctions.mjs';
 import { relativePath, sourceSnapshot } from '../ports/source.mjs';
 import type { UseCheckCapture, UseCheckFeedback, UseCheckItem, UseCheckObservation, UseCheckPosition, UseCheckProbeSite, UseCheckSourceInput,
@@ -38,7 +38,7 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
     pendingProbes?: readonly UseCheckSourceProbe[],
     prior: { items?: readonly UseCheckItem[]; feedback?: readonly UseCheckFeedback[]; pendingSources?: readonly UseCheckSourceInput[];
       focus?: readonly string[]; used?: readonly string[]; followedFrom?: readonly UseCheckItem[]; offerComplement?: boolean;
-      formalClaims?: readonly FormalSourceClaim[]; precise?: PreciseSourceSelection;
+      formalClaims?: readonly FormalSourceClaim[]; precise?: PreciseSourceSelection; changedCursor?: string;
       drafts?: readonly Draft[]; statements?: readonly Draft[]; raised?: readonly string[] } = {}) {
   const { context, rows, first: { task } } = frame;
   const sources = new Map(task.sources.map(source => [source.id, source]));
@@ -72,7 +72,8 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
   const window: UseCheckSourceReference[] = [];
   const windowSize = lookup?.coverage === 'limited' && lookup.members === 0 && lookup.localMatches === 0 ? 8 : 1;
   let nextCursor: string | undefined;
-  let [ordinal, offset] = cursor === null || frame.access.items || !lookup && !cursor ?
+  const changedCursor = cursor?.startsWith(changedSourcePrefix) ? cursor.slice(changedSourcePrefix.length).split('.').map(Number) : undefined;
+  let [ordinal, offset] = changedCursor || cursor === null || frame.access.items || !lookup && !cursor ?
     [task.sources.length, 0] : cursor?.split('.').map(Number) ?? [0, 0];
   const partitions = ordinal! < task.sources.length ? context.io.state.scan(task.workspace, task.task) : undefined;
   while ((ordinal ?? 0) < task.sources.length) {
@@ -318,8 +319,24 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
   const verifiedByMember = eligible && Map.groupBy(earlier.flatMap(item => item.observation === 'present' ?
     item.probe?.sites ?? [] : []), memberKey);
   const resumedProbe = !selecting && precise?.pending ? pendingProbes?.find(row => row.id === precise.pending) : undefined;
-  const probes = [...new Map([...resumedProbe ? [resumedProbe] : [], ...fresh, ...pendingProbes ?? []]
-    .map(row => [row.id, row])).values()];
+  const dependencies = new Map<string, UseCheckSourceProbe>();
+  if (selecting && !precise && !frame.disclosure && !frame.access.items) {
+    const store = context.io.state.scan(task.workspace, task.task);
+    const cited = Map.groupBy(positions(prior.drafts?.flatMap(draft => draft.refs) ?? []).filter(at => at.lines), memberKey);
+    for (const [key, originals] of cited) {
+      const [first] = originals;
+      const scanned = store.readContext({ ...first!, id: key });
+      for (const at of originals) for (const probe of exitDependencyProbes(scanned, at)) {
+        if (!retainedProbeIds.has(probe.id) && probe.probe.sites.every(site => probeSource(site))) dependencies.set(probe.id, probe);
+      }
+    }
+  }
+  const changedAllowed = frame.access.original && !frame.disclosure && !frame.access.items;
+  const choosingOriginal = !!(precise || prior.focus?.length);
+  const queuedChanges = changedAllowed ? pendingProbes?.filter(row => row.probe.reason === unreadCounterpart) ?? [] : [];
+  const others = pendingProbes?.filter(row => row.probe.reason !== unreadCounterpart) ?? [];
+  const probes = [...new Map([...resumedProbe ? [resumedProbe] : [], ...fresh, ...dependencies.values(), ...others,
+    ...choosingOriginal ? [] : queuedChanges].map(row => [row.id, row])).values()];
   const excludeRaw = new Set([...retainedProbeIds, ...probes.map(row => row.id)]);
   const rawDiscovery = { goal: task.goal, anchors: availableAnchors, anchorHints, excerpts, limit: 1, excludeIds: excludeRaw };
   function readOriginal(ref: string, maxBytes: number): UseCheckSourceRead {
@@ -358,23 +375,29 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
         const answer = readOriginal(source.ref, citedBytes);
         return answer.result === 'ok' ? answer.content : undefined;
       } }) : undefined;
-  const following = selecting && !lookup && !precise && !requestedAnchors.length && frame.access.original && !frame.disclosure && !frame.access.items;
+  const following = (selecting || changedCursor) && !lookup && !choosingOriginal && changedAllowed && !queuedChanges.length;
   const unread = distinctions?.readings.length && !frame.access.items ? followKeys(prior.drafts!, distinctions.readings) : undefined;
   // Statements written before this material may have no reference that leads to it.
+  const [partition, member] = changedCursor ?? [];
   const revisited = following && prior.statements?.length ? followKeys(prior.statements, [], {
-    changed: task.incremental && new Set(task.incremental.changed), written: prior.drafts ?? [] }) : undefined;
+    changed: task.incremental?.changed, written: prior.drafts ?? [] },
+    partition !== undefined && member !== undefined ? { source: partition, cursor: member } : undefined) : undefined;
   const counterparts = [...new Map([...unread?.items ?? [], ...revisited?.items ?? []].map(item => [item.id, item])).values()];
   function followKeys(drafts: readonly Draft[], own: NonNullable<typeof distinctions>['readings'],
-      earlier?: Parameters<typeof unreadCounterparts>[0]['earlier']) {
+      earlier?: { changed?: readonly string[]; written: readonly Draft[] }, after?: { source: number; cursor: number }) {
     const store = context.io.state.scan(task.workspace, task.task);
+    let targeted: ReturnType<typeof indexChangedSourceKeys> | undefined;
+    let indexed = true;
     try {
-      indexSourceKeys(context.io.sources, store, task.sources);
+      if (earlier?.changed) targeted = indexChangedSourceKeys(context.io.sources, store, task.sources, new Set(earlier.changed), after);
+      else indexed = indexSourceKeys(context.io.sources, store, task.sources);
     } catch (error) {
       if (!(error instanceof Problem)) throw error;
-      return;
+      return { items: [], drafts: new Map<string, string>(), limited: true, crowded: [], pending: [], cursor: undefined, sameNameProse: undefined };
     }
     const spans = Map.groupBy(anchors, memberKey);
-    return unreadCounterparts({ own, drafts, store, sources: task.sources, raised: new Set(prior.raised), earlier,
+    const result = unreadCounterparts({ own, drafts, store, sources: task.sources, raised: new Set(prior.raised),
+      earlier: earlier && { written: earlier.written, ...targeted },
       known: (source, path, line) => spans.get(memberKey({ source, path }))?.some(({ lines }) => {
         const span = lineSpan(lines);
         return !span || span.line <= line && line <= span.end;
@@ -385,6 +408,7 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
         const { lines: _lines, digest: _digest, ...position } = whole.answer.position;
         return { content: whole.answer.content, ref: whole.ref, position };
       } });
+    return { ...result, limited: result.limited || !indexed, cursor: targeted?.cursor };
   }
   const batch = observeUseCheckSources({
     scan: scan && lookup && cursor === undefined ? { inventory: scan.inventory, facts: scan.facts,
@@ -472,10 +496,26 @@ export function checkSourceWindow(frame: AuthorCheckFrame, observations: Pick<Us
   if (!precise && requestedAnchors.length && !focused.size) batch.items.push({ id: 'use-check:requested-source-limit', kind: 'source', basis: 'source',
     observation: 'unobserved', support: 'unknown', coverage: 'limited', refs: [],
     summary: '本批尚未从指定原位取得可复核的关联。可沿此原件自行调查或续做已选事项。' });
+  const sameNameProse = revisited?.sameNameProse;
+  const budgetLimited = unread?.limited || revisited?.limited || unread?.crowded.length || revisited?.crowded.length;
+  if (budgetLimited || sameNameProse) {
+    const summary = [
+      budgetLimited && '本批只核对已索引且在读取预算内的候选。有些同名成员或新增材料尚未逐一核对，可按已知来源、目录或原位缩小范围后续查。',
+      sameNameProse && `另有 ${sameNameProse.total} 处同名正文的业务影响待核，已列 ${sameNameProse.sites.length} 处可复读原位。`,
+    ].filter(Boolean).join(' ');
+    batch.items.push({ id: 'use-check:counterpart-range', kind: 'source', basis: 'source',
+      observation: 'unobserved', support: 'unknown', coverage: 'limited', refs: [], summary,
+      after: sameNameProse ? { sameNameProse } : undefined });
+  }
   const known = new Set(batch.items.map(item => item.id));
   batch.items.push(...[...distinctions?.items ?? [], ...counterparts].filter(item => !known.has(item.id)));
   batch.items.push(...formalVersionNotices(frame, prior.formalClaims ?? [], previousPositions));
-  return { ...batch, distinctions, counterparts, drafts: new Map([...revisited?.drafts ?? [], ...distinctions?.drafts ?? []]), recordedFeedback, retainedProbeIds, focusedProbeIds: focused, rechecked: [...rechecked.values()],
+  const heldCursor = changedAllowed && (choosingOriginal || queuedChanges.length) ?
+    changedCursor ? cursor : prior.changedCursor : undefined;
+  const pendingChanges = [...choosingOriginal ? queuedChanges : [], ...revisited?.pending ?? []];
+  const pendingProbesNext = [...batch.pendingProbes ?? [], ...pendingChanges];
+  return { ...batch, cursor: revisited?.cursor ?? heldCursor ?? batch.cursor,
+    pendingProbes: pendingProbesNext.length ? pendingProbesNext : undefined, distinctions, counterparts, drafts: new Map([...revisited?.drafts ?? [], ...distinctions?.drafts ?? []]), recordedFeedback, retainedProbeIds, focusedProbeIds: focused, rechecked: [...rechecked.values()],
     pendingFeedback: pending.flatMap(row => row.feedback ?? []), pendingSources: pending.flatMap(row => row.source ?? []) };
 }
 

@@ -914,12 +914,15 @@ function readOriginal(context: Context, action: Action, history: History, gaps: 
   const search = action.find && content !== undefined
     ? findInSource(content, action.find, observation.lines, coverage?.remaining) : undefined;
   let feedbackScan = task.scan;
+  let dependencyScan = task.scan;
   if (scopedRead) {
     const snapshot = sourceSnapshot(source);
     const cached = scopedRead.scan === undefined ? task.scan : scopedRead.scan;
+    dependencyScan = cached ?? undefined;
     feedbackScan = readFeedbackScan(cached, observation, snapshot);
     if (!feedbackScan && scopedRead.scan !== undefined && content !== undefined && observation.digest && observation.version) {
       const positioned = context.io.state.scan(task.workspace, task.task).readContext(observation);
+      dependencyScan = positioned;
       feedbackScan = readFeedbackScan(positioned, observation, snapshot);
     }
   }
@@ -931,7 +934,8 @@ function readOriginal(context: Context, action: Action, history: History, gaps: 
     ...identity, result: content === undefined ? 'not_found' : 'ok', revision: step.next.revision,
     input: step.next.input, next, ...(action.independent ? { gaps: [] } : sourceReadGaps(step.gaps)), source: source.id,
     current: action.independent ? undefined :
-      sourceReadFeedback(source, observation, content, coverage, feedbackScan, observations, action.find),
+      sourceReadFeedback(source, observation, content, coverage, feedbackScan, observations, action.find,
+        source.managed || source.selection ? feedbackScan : dependencyScan),
     path: observation.path, lines: observation.lines, version: observation.version, digest: observation.digest,
     evidence: content === undefined || action.find ? undefined : observation.id,
     content: action.find ? undefined : content, coverage, search,

@@ -6,7 +6,8 @@ import { authoringIdentity } from '../app/production/tasks.mjs';
 import { actionReasonLimit, actualUseCheckItems, advanceUseCheck, isVersionInquiry, preciseSourceSelection,
   presentUseCheck, useCheckPage, useCheckReadbackId, type PreciseSourceSelection } from '../app/production/use-check.mjs';
 import { citedCondition, flat } from '../app/production/use-check-distinctions.mjs';
-import { unreadCounterpart } from '../app/production/use-check-counterparts.mjs';
+import { changedSourcePrefix, unreadCounterpart } from '../app/production/use-check-counterparts.mjs';
+import { exitDependency } from '../app/production/source-discovery.mjs';
 import { compareUseChecks, useCheckOccurrenceInputs, type UseCheckContractComparison } from '../app/production/use-check-comparison.mjs';
 import { trialIssue } from '../app/production/try-read-view.mjs';
 import type { WorkspaceAction } from '../app/production/workspace.mjs';
@@ -477,6 +478,7 @@ const actualDifference = (item: UseCheckItem) => item.kind !== 'source' &&
 
 function checkActions(items: UseCheckItem[], retainedProbeIds?: ReadonlySet<string>, focusedProbeIds?: ReadonlySet<string>,
     questions?: ReadonlyMap<string, { question: string }>) {
+  items = items.filter(item => item.probe?.reason !== exitDependency);
   const difference = items.find(item => questions?.has(item.id)) ?? items.find(actualDifference);
   const cited = focusedProbeIds?.size ? [] : items.filter(item => item.probe?.reason === citedCondition);
   const unread = focusedProbeIds?.size ? [] : items.filter(item => item.probe?.reason === unreadCounterpart);
@@ -699,6 +701,11 @@ function computeBatch(frame: AuthorCheckFrame, request?: UseCheckRequest, contin
     if (visible.length === 16) pendingQuestions.push(explanation);
     else observe(explanation, 'diagnostic');
   }
+  if (!previous && frame.predecessorChangedWork()) items.push({
+    id: 'previous-changed-range', kind: 'source', basis: 'source', refs: [],
+    observation: 'unobserved', support: 'unknown', coverage: 'limited',
+    summary: '前驱任务尚有材料未取齐。本次按最近两版的差异调查，前次未核范围仍需单独复核。',
+  });
   if (predecessor?.limited) items.push({ id: 'previous-questions', kind: 'task', basis: 'author_check',
     observation: 'unobserved', support: 'unknown', summary: '本次还没有取得可按当前范围复验的前驱题面。', refs: [], coverage: 'limited' });
   if (feedbackLimited) items.push({ id: 'feedback-scope', kind: 'task', basis: 'author_check',
@@ -719,7 +726,8 @@ function computeBatch(frame: AuthorCheckFrame, request?: UseCheckRequest, contin
       store.latest({ ...binding, subject: { kind: 'baseline' }, revision: frame.beforeView().revision }) : undefined;
   const previousView = previous ? undefined : former;
   const delivery = !continuing && (response || binding.subject.kind !== 'baseline') ? frame.deliveryItems(response) : [];
-  const drafts = continuing ? undefined : withFormer(currentDrafts(frame), delivery);
+  const changingSources = continuing && previous?.run.sourceCursor?.startsWith(changedSourcePrefix);
+  const drafts = continuing && !changingSources ? undefined : withFormer(currentDrafts(frame), delivery);
   // A prepared view lists no changed pages. The sentences about to be handed over still say which originals they rest on.
   if (binding.subject.kind === 'prepared' && !requested.length) used.push(...(drafts ?? []).flatMap(row => row.refs));
   const formalClaims = items.flatMap(readFormalClaims);
@@ -732,7 +740,8 @@ function computeBatch(frame: AuthorCheckFrame, request?: UseCheckRequest, contin
     continuing ? [] : evidence,
     continuing ? previous?.run.sourceCursor ?? null : undefined, undefined,
     previous?.run.pendingProbes, { ...retained, pendingSources: previous?.run.pendingSources, focus: requested, precise, used, formalClaims,
-      drafts, statements: continuing ? undefined : relevantStatements(frame), raised,
+      changedCursor: reuseProgress && previous?.run.sourceCursor?.startsWith(changedSourcePrefix) ? previous.run.sourceCursor : undefined,
+      drafts, statements: continuing && !changingSources ? undefined : relevantStatements(frame), raised,
       offerComplement: !continuing && !requested.length && !delivery.some(actualDifference),
       followedFrom: reusableReadbacks(frame, previousView).items }) : undefined;
   items.push(...sourceBatch?.items ?? [], ...delivery);

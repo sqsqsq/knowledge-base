@@ -1,3 +1,4 @@
+import { changedSourcePrefix, unreadCounterpart } from '../../app/production/use-check-counterparts.mjs';
 import { randomBytes } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
@@ -156,6 +157,17 @@ function useChecks(root: string) {
     },
     priorQuestions(binding: UseCheckBinding) {
       return read(binding.workspace, binding.task, db => hasTable(db, 'trial_records') ? checkQuestions(db, binding) : []);
+    },
+    priorChangedWork(binding: UseCheckBinding) {
+      return read(binding.workspace, binding.task, db => {
+        if (!hasTable(db, 'trial_records')) return false;
+        const row = db.prepare(`SELECT json_extract(data, '$.entry.run.sourceCursor') AS cursor,
+          EXISTS (SELECT 1 FROM json_each(data, '$.entry.run.pendingProbes')
+            WHERE json_extract(value, '$.probe.reason')=?) AS queued
+          FROM trial_records WHERE task=? AND scope=? AND kind='check' ORDER BY rowid DESC LIMIT 1`)
+          .get(unreadCounterpart, binding.task, checkScope(binding));
+        return !!row?.queued || typeof row?.cursor === 'string' && row.cursor.startsWith(changedSourcePrefix);
+      });
     },
     listings(binding: UseCheckBinding) {
       return read(binding.workspace, binding.task, db => hasTable(db, 'trial_records') ? db.prepare(`SELECT json_extract(data, '$.entry.run.listed') AS row

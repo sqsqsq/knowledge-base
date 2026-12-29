@@ -38,8 +38,8 @@ export function coverageDelivery(review: Review) {
       questions: questions.get(row.id),
       candidate: row.candidate?.state, members: row.candidate?.members.map(member => member.member),
     })),
-    queries: queries.map(({ id, item, locator, outcome, fingerprint, replayed, partitions }) =>
-      ({ id, item, locator, outcome, fingerprint, replayed, partitions })),
+    queries: queries.map(({ id, item, locator, outcome, fingerprint, replayed, partitions, basis }) =>
+      ({ id, item, locator, outcome, fingerprint, replayed, partitions, basis })),
     pending: pending.map(item => item.id).concat(review.retained.map(item => item.id)).sort(),
     recheck,
     restricted: review.restricted,

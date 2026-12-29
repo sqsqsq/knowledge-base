@@ -1,6 +1,6 @@
-import type { ConventionResult } from '../../ports/conventions.mjs';
+import type { ConventionContribution, ConventionResult } from '../../ports/conventions.mjs';
 import type { CoveragePartition, KnowledgeRevision } from '../../ports/source-coverage.mjs';
-import { canonical } from '../../shared/values.mjs';
+import { canonical, canonicalDigest } from '../../shared/values.mjs';
 import type { reviewSourceCoverage } from './coverage.mjs';
 
 type Review = ReturnType<typeof reviewSourceCoverage>;
@@ -61,6 +61,9 @@ export function observedCoverageQueries(report: Review) {
     id, item, partitions, locator: query.uses, members: query.members, replayed,
     outcome: (query.coverage !== 'complete' ? 'limited' : query.members.length ? 'selected' : 'empty') as Outcome,
     fingerprint: query.fingerprint,
+    basis: replayed && query.coverage === 'complete' && query.fingerprint ?
+      [[{ kind: 'query' as const, key: canonicalDigest(['coverage:reverse-use', query.uses, scopes(partitions)]),
+        revision: query.fingerprint }]] : undefined,
   }));
 }
 
@@ -74,6 +77,26 @@ export function observedCoverageChecks(report: Review) {
   });
 }
 
+function conventionBasis(result: ConventionResult, row: ConventionContribution): CoverageUsage['basis'] {
+  const { lookup, evidence } = row;
+  if (!lookup || !row.revision || evidence.unresolved || !evidence.origins.length ||
+      (row.state !== 'value' && row.state !== 'unmatched')) return;
+  const origins = evidence.origins.flatMap(({ origin, positions }) => positions.map(at => ({
+    kind: 'evidence' as const, key: canonicalDigest([origin, at.source, at.path, at.lines]),
+    revision: canonicalDigest([at.version, at.digest]),
+  })));
+  const dependencies: CoverageDependency[] = [
+    { kind: 'rule', key: row.reference, revision: row.revision },
+    ...row.inputs.flatMap(input => input.from === 'rule' && input.state === 'known' ?
+      [{ kind: 'rule' as const, key: canonical(input.identity), revision: input.revision }] : []),
+    ...origins,
+    { kind: 'query', key: canonicalDigest(['coverage:convention-lookup', result.unit, result.site, lookup.table, lookup.key]),
+      revision: canonicalDigest([lookup.matches, origins]) },
+  ];
+  // Reading a selected row takes the same closure proof as proving there is no match.
+  return [[...new Map(dependencies.map(dep => [canonical(dep), dep])).values()]];
+}
+
 // All real contributions participate, even when recognition produced no edge.
 // The managed owner resolves input/evidence dependencies using the actual frame.
 export function observedConventionUses(result: ConventionResult) {
@@ -85,6 +108,8 @@ export function observedConventionUses(result: ConventionResult) {
       contribution.state === 'outside' ? 'excluded' : 'limited') as Outcome,
     // A contribution may be local while the group has no usable decision.
     result: group.state, lookup: contribution.lookup, evidence: contribution.evidence,
+    basis: group.state === contribution.state ? conventionBasis(result, contribution) : undefined,
+    fingerprint: canonicalDigest([group.identity, group.state, contribution.state, contribution.value, contribution.scope]),
   })));
 }
 
@@ -102,7 +127,7 @@ export async function reviewCoverageImpact(port: CoverageImpactPort, change: Cov
       basis.every(dependency => !changed.has(canonical(dependency))));
     const hasLocalBasis = !!use.basis?.some(basis => basis.length > 0);
     const original = { reference: use.reference, knowledge: use.knowledge, outcome: use.outcome };
-    if (!intersects && !hitsDependency || independent && use.outcome !== 'limited') {
+    if (!intersects && !hitsDependency || independent && change.cause !== 'withdrawn' && use.outcome !== 'limited') {
       rows.push({ ...original, action: 'preserve' as const,
         reason: !intersects && !hitsDependency ? 'unrelated_scope' : 'independent_basis' });
       continue;

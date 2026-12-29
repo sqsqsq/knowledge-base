@@ -8,6 +8,7 @@ import {
   type UseCheckRun, type UseCheckSummary,
 } from '../../ports/use-check.mjs';
 import { canonical, canonicalDigest, Problem } from '../../shared/values.mjs';
+import { exitDependency } from './source-discovery.mjs';
 import { fitsJson, reviewPage, reviewStartCursor, validateReviewOutput } from './review-output.mjs';
 
 export type UseCheckProgress = {
@@ -578,6 +579,8 @@ export function advanceUseCheck(input: UseCheckAdvanceInput & UseCheckProgress):
     if (locate.length) action.locate = locate;
   }
   const moreDetails = complete.length < details.length;
+  const basisObserved = details.filter(row => row.probe?.reason === exitDependency).length;
+  const basisPending = pendingProbes?.filter(row => row.probe.reason === exitDependency).length ?? 0;
   const coverage: Coverage = progress.stop === 'complete' ? 'complete' :
     nextCursor ? 'more' : ordered.length ? 'limited' : 'unknown';
   const result: UseCheckRun = {
@@ -590,6 +593,7 @@ export function advanceUseCheck(input: UseCheckAdvanceInput & UseCheckProgress):
         remaining,
       },
       items: shortlist, next, more: !!nextCursor || moreDetails, nextCursor,
+      sourceBasis: basisObserved || basisPending ? { section: '/sourceBasis', observed: basisObserved, pending: basisPending } : undefined,
     },
     items: details, checkpoint: progress.checkpoint, sourceCursor, pendingQuestions, feedback: feedbackQueue, pendingSources, pendingProbes,
     view: binding.revision, equivalents, comparisons,
@@ -603,11 +607,12 @@ export function useCheckPage(binding: UseCheckBinding, run: UseCheckRun, options
   }
   if (run.view !== binding.revision) throw new Problem('stale_input', '复核输入已变化，请从当前版本接续');
   validateReviewOutput(options);
-  if (!/^\/items(?:\/(?:0|[1-9]\d*))?$/.test(options.section)) {
-    throw new Problem('invalid_arguments', '使用复核只支持 /items 或单个项目的明细');
+  if (!/^\/(?:items|sourceBasis)(?:\/(?:0|[1-9]\d{0,11}))?$/.test(options.section)) {
+    throw new Problem('invalid_arguments', '使用复核支持 /items、/sourceBasis 或单个项目的明细');
   }
   const pin = detailsRevision(binding, run.summary.at, run.items);
-  return reviewPage({ workspace: binding.workspace, task: binding.task, result: 'ok', items: run.items }, options, pin);
+  const sourceBasis = run.items.filter(row => row.probe?.reason === exitDependency);
+  return reviewPage({ workspace: binding.workspace, task: binding.task, result: 'ok', items: run.items, sourceBasis }, options, pin);
 }
 
 export function actualUseCheckItems(binding: UseCheckBinding, feedback: readonly UseCheckFeedback[]): UseCheckItem[] {
