@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "expiresAt": "2000-01-01T00:00:00Z",
+  "cursorKey": "",
+  "diagnostics": false,
+  "connection": {
+    "baseUrl": "http://127.0.0.1:1",
+    "mode": "isolated-trial",
+    "trial": {
+      "target": "approved-trial-target",
+      "audience": "approved-trial-audience",
+      "approval": "approved-trial-reference"
+    }
+  },
+  "bindings": [
+    {
+      "target": "approved-trial-target",
+      "audience": "approved-trial-audience",
+      "tenant": "approved-tenant",
+      "reader": "approved-reader",
+      "current": "approved-trial-snapshot",
+      "views": [
+        {
+          "format": "kb.projection/1",
+          "target": "approved-trial-target",
+          "audience": "approved-trial-audience",
+          "snapshot": "approved-trial-snapshot",
+          "namespace": "approved-namespace",
+          "lineage": "approved-lineage",
+          "semanticVersion": "kb.reading/1",
+          "knownAt": "2000-01-01T00:00:00Z",
+          "policy": "approved-policy",
+          "restricted": true,
+          "revisions": [],
+          "exact": "pending",
+          "search": "pending",
+          "commitment": "independent"
+        }
+      ]
+    }
+  ]
+}

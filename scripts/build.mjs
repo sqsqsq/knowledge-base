@@ -10,6 +10,8 @@ const workspace = { edition: 'standard', role: 'workspace' };
 const workspaceDocs = ['AGENTS.md', '使用说明.md'];
 const hosts = ['claude', 'codex', 'dsh', 'pi'];
 const accessDocs = ['targets.example.json', '接入说明.md'];
+const graphReaderDocs = ['graph-reader.md', 'graph-reader.example.json'];
+const graphWriterDocs = ['graph-writer.md', 'graph-writer.example.json'];
 const production = [
   /^(?:api|ports)\/(?:workspace|conventions\.|convention-)|^api\/(?:handoff-workspace|index(?:-build)?)\./,
   /(?:^|\/)(?:use-check|try-read)(?:[./-]|$)|^adapters\/providers\/candidate\./,
@@ -22,8 +24,8 @@ const production = [
   /^investigation\/(?:item|incremental)\./,
   /(?:typescript\.cjs|\.py|\.sqlite)$/,
 ];
-const enterpriseAccess = /^enterprise\/(?:access\/|shared\/|graph\/(?:read|shared)\/|config\/reader\.example\.json$)/;
-const installedConfig = /(?:^|\/)(?:kb\.(?:targets|reading|workspace|sources)\.json|publisher\.json|reader\.json)$/;
+const enterpriseAccess = /^enterprise\/(?:access\/|shared\/|graph\/(?:read|shared)\/|config\/(?:reader\.example\.json|graph-reader\.(?:md|example\.json))$)/;
+const installedConfig = /(?:^|\/)(?:kb\.(?:targets|reading|graph-reading|graph-writing|workspace|sources)\.json|publisher\.json|reader\.json)$/;
 
 function checkKit(kit, { edition, role }) {
   for (const entry of readdirSync(kit, { recursive: true, withFileTypes: true })) {
@@ -124,8 +126,14 @@ export function checkProduct(output, target, metadata) {
   checkKit(kit, selected);
   const roleEntry = selected.role === 'workspace' ? 'api/workspace' : 'api/access';
   const entries = [selected.entry, roleEntry];
-  if (selected.edition === 'enterprise') entries.push('api/enterprise-access');
-  checkFiles(kit, [...entries.flatMap(entry => [entry + '.mjs', entry + '.d.mts']),
+  if (selected.edition === 'enterprise') {
+    entries.push('api/enterprise-access', 'enterprise/graph/read/worker');
+    if (selected.role === 'workspace') entries.push('api/enterprise-workspace', 'enterprise/graph/write/worker');
+  }
+  const graphDocs = selected.edition === 'enterprise' ? [...graphReaderDocs,
+    ...(selected.role === 'workspace' ? graphWriterDocs : [])] : [];
+  checkFiles(kit, [...graphDocs.map(name => 'enterprise/config/' + name),
+    ...entries.flatMap(entry => [entry + '.mjs', entry + '.d.mts']),
     'rules/catalog.json', 'vendor/yaml/package.json']);
 }
 
@@ -178,7 +186,9 @@ export function buildProduct(output, target, metadata = release(target, 'build')
   if (selected.edition === 'enterprise') {
     const config = join(output, 'kit/enterprise/config');
     mkdirSync(config, { recursive: true });
-    copyFileSync('skills/enterprise/reader.example.json', join(config, 'reader.example.json'));
+    for (const name of ['reader.example.json', ...graphReaderDocs, ...(selected.role === 'workspace' ? graphWriterDocs : [])]) {
+      copyFileSync(join('skills/enterprise', name), join(config, name));
+    }
   }
   return metadata;
 }
