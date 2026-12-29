@@ -40,7 +40,7 @@ async function activate(host, installation, artifact, rules) {
 
 test('the formal workspace API and declarations build with no installation port in the read-only role', () => {
   const access = join(temp, 'access');
-  compile(access, 'tsconfig.access.json');
+  compile(access, { edition: 'standard', role: 'access' });
   for (const entry of ['api', 'ports']) for (const ext of ['mjs', 'd.mts']) {
     const file = join('kit', entry, 'convention-installation.' + ext);
     assert.ok(existsSync(join(workspace, file)));

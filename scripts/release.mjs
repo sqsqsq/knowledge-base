@@ -1,49 +1,64 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { accessApiVersion, protocols } from '../src/ports/access.mts';
 import { workspaceApiVersion, workspaceCompatibility } from '../src/ports/workspace-version.mts';
 import { workspaceCommands } from '../src/api/workspace-request.mts';
+import { buildProjects, buildTarget } from './build-targets.mjs';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const json = path => JSON.parse(readFileSync(path, 'utf8'));
+const trees = ['src', 'rules', 'hosts', 'skills/access', 'skills/workspace', 'skills/enterprise'];
+const fixed = ['.gitattributes', 'package.json', 'package-lock.json', ...buildProjects,
+  'scripts/build-targets.mjs', 'scripts/build.mjs', 'scripts/release.mjs', 'scripts/package-role.mjs',
+  'scripts/package-access.mjs', 'scripts/package-workspace.mjs', 'scripts/package-enterprise.mjs'];
 
-function inputs() {
-  const fixed = ['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.access.json',
-    'scripts/build.mjs', 'scripts/release.mjs', 'scripts/package-access.mjs', 'scripts/package-workspace.mjs'];
-  for (const dir of ['src', 'rules', 'hosts', 'skills/access', 'skills/workspace']) {
-    for (const name of readdirSync(dir, { recursive: true })) {
-      const path = join(dir, name);
-      if (statSync(path).isFile()) fixed.push(path.replaceAll('\\', '/'));
+export function releaseInputs() {
+  const files = [...fixed];
+  for (const tree of trees) {
+    for (const entry of readdirSync(tree, { recursive: true, withFileTypes: true })) {
+      const path = join(entry.parentPath, entry.name).replaceAll('\\', '/');
+      if (entry.isFile()) files.push(path);
+      else if (!entry.isDirectory()) throw new Error('Invalid release input: ' + path);
     }
   }
-  return fixed.sort();
+  return files.sort();
 }
 
 function sourceCommit(files) {
   const git = args => execFileSync('git', ['--no-replace-objects', ...args], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim();
+  });
   try {
-    const commit = git(['rev-parse', '--verify', 'HEAD']);
-    const tracked = new Set(git(['ls-tree', '-r', '-z', '--name-only', '--full-name', commit, '--', ...files]).split('\0'));
-    if (files.every(file => tracked.has(file)) && !git(['status', '--porcelain=v1', '--', ...files])) return commit;
+    const commit = git(['rev-parse', '--verify', 'HEAD']).trim();
+    const tracked = new Set(git(['ls-tree', '-r', '-z', '--name-only', '--full-tree', commit]).split('\0'));
+    if (files.every(file => tracked.has(file)) &&
+        !git(['status', '--porcelain=v1', '--', ...fixed, ...trees]).trim()) return commit;
   } catch {
     // Source archives and workspaces without a commit still have a reproducible input digest.
   }
   return null;
 }
 
-export function release(workspace, distribution = 'archive') {
-  const files = inputs();
+export function releaseSource() {
+  const files = releaseInputs();
   const fingerprint = sha256(JSON.stringify(files.map(path => [path, sha256(readFileSync(path))])));
-  const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
-  const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
-  const packages = lock.packages;
+  const { version } = json('package.json');
+  const lock = json('package-lock.json');
+  if (lock.version !== version || lock.packages[''].version !== version) {
+    throw new Error('Product version must match the root lock entry.');
+  }
+  return { version, source: { commit: sourceCommit(files), fingerprint } };
+}
+
+export function release(target, distribution = 'archive', source = releaseSource()) {
+  const { edition, role } = buildTarget(typeof target === 'boolean'
+    ? { edition: 'standard', role: target ? 'workspace' : 'access' } : target);
+  const workspace = role === 'workspace';
+  const { packages } = json('package-lock.json');
   return {
-    version, source: { commit: sourceCommit(files), fingerprint }, role: workspace ? 'workspace' : 'access',
-    distribution,
-    ...protocols,
+    ...source, edition, role, distribution, ...protocols,
     apiVersion: workspace ? workspaceApiVersion : accessApiVersion,
     runtime: { node: '24.x', git: 'Git sources and formal Git references',
       ...(workspace ? { python: '3.10+ for Python AST' } : {}) },

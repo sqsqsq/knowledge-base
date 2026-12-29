@@ -147,7 +147,7 @@ function privateReport(root, trial) {
 test('the public build includes the collaboration declarations only in the workspace role', () => {
   assert.ok(existsSync(join(product, 'kit/api/convention-collaboration.d.mts')));
   const access = join(temp, 'access');
-  compile(access, 'tsconfig.access.json');
+  compile(access, { edition: 'standard', role: 'access' });
   assert.ok(!existsSync(join(access, 'kit/api/convention-collaboration.mjs')));
   assert.throws(() => assembleConventionCollaboration({ collaborationV: 2 }), { result: 'invalid_arguments' });
 });

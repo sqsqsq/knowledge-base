@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { compile } from '../scripts/build.mjs';
+import { release } from '../scripts/release.mjs';
 
 const kit = mkdtempSync(join(tmpdir(), 'kb-use-comparison-'));
 after(() => rmSync(kit, { recursive: true, force: true }));
-compile(kit, 'tsconfig.json', { version: '0.4.0' });
+const target = { edition: 'standard', role: 'workspace' };
+compile(kit, target, { ...release(target, 'build'), version: '0.4.0' });
 const moduleAt = path => import(pathToFileURL(join(kit, 'kit', path)).href);
 const { compareDelivery, compareUseChecks, useCheckInputFields, useCheckOccurrenceInputs } = await moduleAt('app/production/use-check-comparison.mjs');
 const { assessment } = await moduleAt('app/consumption/assessment.mjs');

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.access.json",
+  "compilerOptions": { "outDir": "dist/enterprise-access/kit" },
+  "include": ["src/access/prepare.mts", "src/access/verify.mts", "src/access/handoff.mts",
+    "src/api/enterprise-access.mts", "src/enterprise/access/entry.mts"]
+}

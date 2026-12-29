@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  copyFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync,
+  copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync,
   symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { after, test } from 'node:test';
 import { packageWorkspace } from '../scripts/package-workspace.mjs';
+import { releaseInputs } from '../scripts/release.mjs';
 
 const base = mkdtempSync(join(tmpdir(), 'kb-11-'));
 after(() => rmSync(base, { recursive: true, force: true }));
@@ -297,9 +298,10 @@ test('build and packaging run through a junction to the project', t => {
   const modules = join(project, 'node_modules');
   const dist = join(project, 'dist');
   mkdirSync(dist, { recursive: true });
-  for (const name of ['src', 'scripts', 'skills', 'hosts', 'rules', 'tsconfig.json', 'tsconfig.access.json',
-    'package.json', 'package-lock.json']) {
-    cpSync(name, join(project, name), { recursive: true });
+  for (const name of releaseInputs()) {
+    const destination = join(project, name);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(name, destination);
   }
   symlinkSync(resolve('node_modules'), modules, 'junction');
   t.after(() => unlinkSync(modules));

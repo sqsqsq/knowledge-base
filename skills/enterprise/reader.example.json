@@ -1,0 +1,14 @@
+{
+  "format": 2,
+  "cursorKey": "",
+  "targets": [
+    {
+      "id": "approved-target",
+      "audience": "approved-audience",
+      "current": "sealed-snapshot-id",
+      "snapshots": [
+        { "snapshot": "sealed-snapshot-id", "path": "sealed-view.sqlite", "knownAt": "2026-01-01" }
+      ]
+    }
+  ]
+}
