@@ -59,7 +59,9 @@ function assess(rows: Choice[], priorities: Priority[], scope: Map<string, Scope
         const cyclic = result.cycles.filter(cycle => cycle.ids.includes(id)).map(cycle => cycle.slot);
         const limited = result.limited || !completePoint && row.rule.kind === 'requirement' ? row.authorized : [];
         const pending = Object.entries(row.pendingSlots ?? {});
-        const blocked = unique([...comparisons.flatMap(pair => pair.slots), ...cyclic, ...limited, ...pending.map(([slot]) => slot)]);
+        const unverified = row.rule.kind !== 'requirement' && row.state === 'unknown' ? Object.keys(row.slots) : [];
+        const blocked = unique([...comparisons.flatMap(pair => pair.slots), ...cyclic, ...limited,
+          ...unverified, ...pending.map(([slot]) => slot)]);
         const applicabilityPending = cyclic.length || limited.length || comparisons.some(pair => pair.why !== 'legacy_text');
         const authorized = row.rule.kind === 'requirement' ? result.values.filter(value => value.id === id)
           .map(value => value.slot) : [];

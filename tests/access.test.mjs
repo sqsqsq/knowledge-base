@@ -52,15 +52,16 @@ const checkout = () => git('rev-parse', 'HEAD');
 const { query: read } = await import(pathToFileURL(join(access, 'kit/access/reader.mjs')).href);
 const { dispatch } = await import(pathToFileURL(join(access, 'kit/access/dispatch.mjs')).href);
 const { provider } = await import(pathToFileURL(join(access, 'kit/access/provider.mjs')).href);
+const { parsePage, renderRecord } = await import(pathToFileURL(join(w, 'kit/knowledge/format.mjs')).href);
 
 function build(folder, question) {
   const result = workspace(['build', '--source', folder, '--goal-file', '-'], question);
   return result;
 }
 
-function submit(task, claims) {
+function submit(task, claims, inventory) {
   const { workspace: id, next, task: number } = workspace(['resume', task.task]);
-  const body = { workspace: id, task: number, item: next.item, revision: next.revision, input: next.input, claims };
+  const body = { workspace: id, task: number, item: next.item, revision: next.revision, input: next.input, claims, inventory };
   workspace(['submit', task.task, '--item', next.item, '--file', '-'], JSON.stringify(body));
   const proposal = workspace(['prepare', task.task]);
   git('apply', '--check', join(w, proposal.patch));
@@ -178,6 +179,9 @@ test('shared reading starts from an actual K, points to other uses and stays pin
   const manualRead = task => workspace(['read', task.task, '--item', task.next.item, '--source', '端',
     '--path', 'service/operations.py', '--lines', '13-23', '--independent']);
   const manual = manualRead(task);
+  const earlyExit = { event: 'enroll', stateless: '只按本次 linkId 查绑定，与原申请状态无关',
+    when: { binding_check: 'NOT_ACTIVE' }, premises: [] };
+  const outside = '外部授权策略未取得';
   function uses(subject, ref) {
     return { subject, form: 'link', kind: 'implementation', scope: '调用', text: '使用',
       detail: { rel: 'uses', to: 'binding' }, evidence: [ref] };
@@ -188,12 +192,14 @@ test('shared reading starts from an actual K, points to other uses and stays pin
     object('save', '只保存', 'Scenario', entry.evidence[0]),
     object('open', '申请开通', 'Scenario', other.evidence[0]),
     uses('save', entry.evidence[0]), uses('open', other.evidence[0]),
-    { subject: 'condition', form: 'rule', kind: 'implementation', scope: '开通', text: '绑定无效时先退出，授权结果待核',
-      evidence: [manual.evidence], detail: { applies_to: 'open', controls: 'open', stateless: '每次进入都要核对',
-        branches: [{ id: 'stop', exit: result.id, when: {}, effect: { state: 'unchanged', returns: result.returns, sends: [] },
-          depends_on: ['binding'], evidence: [manual.evidence] }],
-        unknown: [{ id: 'scope', text: '外部授权策略未取得', affects: ['stop'], evidence: [manual.evidence] }] } },
-  ]);
+    { subject: 'condition', form: 'rule', kind: 'implementation', scope: '开通',
+      text: '绑定无效时先退出。' + outside + '，后续授权步骤仍待核。',
+      evidence: [manual.evidence], detail: { applies_to: 'open', controls: 'open', stateless: earlyExit.stateless,
+        branches: [{ id: 'stop', exit: result.id, event: earlyExit.event, when: earlyExit.when,
+          effect: { state: 'unchanged', returns: result.returns, sends: [] },
+          depends_on: ['binding'], evidence: [manual.evidence] }] } },
+  ], [{ id: 'enroll-guard', kind: 'event', by: 'read', name: 'enroll', on: 'open',
+    conditions: { binding_check: { named: ['NOT_ACTIVE'], unseen: ['ACTIVE'] } }, evidence: [manual.evidence] }]);
   const snapshot = checkout();
   const q = request('context', { question: '新增手工绑卡' });
   const answer = query(q);
@@ -205,7 +211,8 @@ test('shared reading starts from an actual K, points to other uses and stays pin
   const catalog = query(request('list'));
   const actor = catalog.items.find(row => [row.name, ...row.aliases].includes('绑卡'));
   const prepare = { v: 'kb.consume/1', op: 'prepare', requestId: 'new', target: '共享',
-    goal: '新增一种绑卡方式', scope: [], changes: [{ kind: '入口', item: 'new-entry', from: '没有', to: '新增', joins: [] }] };
+    goal: '新增一种绑卡方式', scope: [], values: { event: earlyExit.event, ...earlyExit.when },
+    changes: [{ kind: '入口', item: 'new-entry', from: '没有', to: '新增', joins: [] }] };
   const start = query(prepare);
   assert.deepEqual(start, ask(prepare));
   assert.equal(start.next.kind, 'need_user');
@@ -244,17 +251,81 @@ test('shared reading starts from an actual K, points to other uses and stays pin
   const both = choose.scope.map(row => ({ ...row, state: '包含', reason: '本次包含' }));
   host.choose(both);
   const registration = host.register([{ id: 'role', topic: '处理权限', disposition: 'pending', scope: '全部',
-    clauses: [ref], basis: basisRef, version: snapshot, reason: '决策未到', unresolved: ['是否允许'],
+    clauses: [ref], basis: basisRef, version: snapshot, reason: '决策未到', unresolved: ['是否允许', outside],
     options: ['允许', '拒绝'], owner: '负责人', affects: ['入口'] }]);
   const rule = registration.rules[0];
   assert.equal(rule.ref, ref);
-  const statement = { ref, condition: { stateless: '每次进入都要核对', when: {}, premises: [] },
+  const statement = { ref, condition: earlyExit, purpose: 'explanation',
     effect: { state: 'unchanged', returns: 'BINDING_REQUIRED', sends: [] }, disposition: 'use',
-    reason: '新入口也要先核实', result: '{"returns":"BINDING_REQUIRED","sends":[],"state":"unchanged"}' };
+    reason: '保留绑定不为 ACTIVE 时的实际早退，后续外部授权策略仍待核',
+    result: '{"returns":"BINDING_REQUIRED","sends":[],"state":"unchanged"}' };
+  const useSlot = (claim, slot, value) => ({ ...claim, results: [{ slot, value, basis: [claim.ref] }] });
   const content = render(registration, [statement]);
   const checked = host.verify('input', registration, content, 'i1');
-  assert.equal(checked.check.result, 'accepted');
+  assert.equal(checked.check.result, 'accepted', JSON.stringify(checked.check));
+  assert.equal(checked.check.usable, true);
   assert.deepEqual(checked.check.lost, []);
+  assert.ok(JSON.parse(content).items[0].unresolved.includes(outside));
+  const returned = useSlot(statement, 'returns', 'BINDING_REQUIRED');
+  const explicit = host.verify('input', registration, render(registration, [returned]), 'i1-slot').check;
+  assert.equal(explicit.result, 'accepted', JSON.stringify(explicit));
+  assert.equal(explicit.usable, true);
+  const activeInput = { ...prepare, scope: both, values: { ...prepare.values, binding_check: 'ACTIVE' } };
+  const active = query(activeInput);
+  assert.equal(active.findings.find(row => row.rule?.ref === ref).applicability, '排除');
+  for (const claimed of [statement, returned]) {
+    const wrong = query({ ...activeInput, snapshot, op: 'verify', stage: 'input', registration,
+      actual: { revision: 'active-input', purpose: '起草', content: render(registration, [claimed]) } }).check;
+    assert.equal(wrong.result, 'needs_more', JSON.stringify(wrong));
+    assert.equal(wrong.usable, false);
+    assert.equal(wrong.closed.length, 1);
+  }
+
+  // Reattach the old whole-clause limit in an actual, separate K revision.
+  const heldPath = 'kb/' + ref.split('/')[1] + '.md';
+  const heldPage = parsePage(heldPath, readFileSync(join(k, heldPath), 'utf8'));
+  git('switch', '-qc', 'whole-clause-limit');
+  try {
+    function inspectLimit(slots) {
+      writeFileSync(join(k, heldPath), renderRecord({ ...heldPage.record,
+        unknown: [{ id: 'scope', text: outside, affects: [rule.id], evidence: [basisRef.split('/')[1]], slots }],
+      }, heldPage));
+      git('add', '--', heldPath);
+      git('commit', '-qm', slots ? 'result limit fixture' : 'whole-clause limit fixture');
+      install([{ ...target, ref: 'refs/heads/whole-clause-limit' }]);
+      const host = suite(query, { ...prepare, scope: both });
+      const plan = host.prepare();
+      const finding = plan.findings.find(row => row.rule?.effect.returns === 'BINDING_REQUIRED');
+      assert.deepEqual(finding.rule.unknown, [outside]);
+      const current = host.register([{ ...registration.items[0], clauses: [finding.rule.ref],
+        basis: finding.rule.evidence[0], version: plan.snapshot }]);
+      return { finding, current, claim: { ...statement, ref: finding.rule.ref },
+        verify: use => host.verify('input', current, render(current, [use]), 'held-input').check };
+    }
+    const held = inspectLimit();
+    assert.equal(held.finding.applicability, '待定');
+    const pending = held.verify({ ...held.claim, disposition: 'pending', reason: outside });
+    assert.equal(pending.result, 'accepted', JSON.stringify(pending));
+    assert.equal(pending.usable, false);
+    assert.deepEqual(pending.lost, []);
+    for (const use of [held.claim, useSlot(held.claim, 'returns', 'BINDING_REQUIRED')]) {
+      const unproved = held.verify(use);
+      assert.equal(unproved.result, 'needs_more', JSON.stringify(unproved));
+      assert.equal(unproved.usable, false);
+      assert.equal(unproved.closed.length, 1);
+    }
+
+    const local = inspectLimit(['sends']);
+    assert.equal(local.finding.applicability, '适用');
+    const retained = local.verify(useSlot(local.claim, 'returns', 'BINDING_REQUIRED'));
+    assert.equal(retained.result, 'accepted', JSON.stringify(retained));
+    assert.equal(retained.usable, false);
+    assert.deepEqual(retained.closed, []);
+    assert.equal(local.verify(useSlot(local.claim, 'sends', [])).closed.length, 1);
+  } finally {
+    git('switch', '-q', 'main');
+    install([target]);
+  }
   assert.equal(host.verify('input', registration, render(registration, []), 'i2').check.lost.length, 1);
   const reversed = render(registration, [{ ...statement, effect: { ...statement.effect, state: 'OPEN' } }]);
   assert.ok(host.verify('artifact', registration, reversed, 'a1').check.changed.length);

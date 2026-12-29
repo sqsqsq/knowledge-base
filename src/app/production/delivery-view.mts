@@ -47,8 +47,12 @@ function clauseFields(record: RecordPage, clause: Clause, context?: RuleContextV
     kind, modality, from, until, zone, time_basis, order: clause.order,
     stateless: context?.stateless, conditions: context?.conditions,
     premises: context?.premises.length ? context.premises.map(({ id, text, evidence }) => ({ id, text, evidence: proof(evidence) })) : clause.premises,
-    unknown: context?.unknown.length ? context.unknown.map(item => typeof item === 'string' ? item :
-      { ...item, affects: item.affects.slice().sort(), slots: item.slots?.slice().sort(), evidence: proof(item.evidence) }) : undefined,
+    unknown: context?.unknown.length ? context.unknown.map(item => {
+      if (typeof item === 'string') return item;
+      const { affects, evidence, slots, ...limit } = item;
+      return { ...limit, affects: affects.slice().sort(), evidence: proof(evidence),
+        ...(slots?.length ? { slots: slots.slice().sort() } : {}) };
+    }) : undefined,
     depends_on: clause.depends_on, status: clause.status };
 }
 

@@ -185,6 +185,8 @@ export function verify(q: Request, response: Response, plan: Plan, binding?: Bin
         if (rule.structured && statement.disposition === 'use' && !statement.results) {
           check.review.push({ where, expected: rule, question: '按实际用途列出要采用的具体结果项和依据' });
         }
+        const included = now.dispositions.filter(row => row.use === undefined ||
+          data.scope.some(scope => scope.use === row.use && scope.state === '包含'));
         const verified = [];
         for (const entry of statement.results ?? []) {
           const proof = entry.basis.filter(ref => ref !== rule.ref && !decisionEvidence(rule).includes(ref));
@@ -197,10 +199,12 @@ export function verify(q: Request, response: Response, plan: Plan, binding?: Bin
           } else if (statement.disposition === 'use' && (statement.purpose === 'requirement' || rule.kind === 'requirement') &&
               !applicableAt(now, data.scope, plan.assessAt, undefined, entry.slot) && !planned(entry.slot)) {
             check.closed.push({ where: where + '/' + entry.slot, why: '此结果项没有当前条件下的有效批准或存在分歧' });
-          } else if (statement.disposition === 'use' && now.dispositions.some(row => row.matched !== '排除' &&
-              row.blocked.includes(entry.slot) && (row.use === undefined || data.scope.some(scope =>
-                scope.use === row.use && scope.state === '包含')))) {
+          } else if (statement.disposition === 'use' &&
+              included.some(row => row.matched !== '排除' && row.blocked.includes(entry.slot))) {
             check.closed.push({ where: where + '/' + entry.slot, why: '此结果项的条件或依据待核实' });
+          } else if (statement.disposition === 'use' && !pending && rule.kind !== 'requirement' &&
+              !included.some(row => row.matched === '适用')) {
+            check.closed.push({ where: where + '/' + entry.slot, why: '此结果项在本次包含的用途下尚未核实适用' });
           } else verified.push(entry.slot);
         }
         if (!statement.results && statement.result !== canonical(rule.effect) && statement.result !== rule.effect) {
