@@ -72,7 +72,7 @@
 
 ## v3.14 精确查询和运行时核对
 
-此节是下一版读回约定。精确口复用 [QueryProjection](../../src/ports/enterprise-reading.mts)的七种选择及通用事件身份。文本成员选择与 `SearchCandidates` 各有独立范围和就绪条件。复用 [文件选择](../../src/shared/projection-query.mts)与企业读端，适配只负责请求与响应之间的语义等价转换。
+此节是 v3.14 读回约定，隔离图端及本地入口见[候选实收](../v314/receipt.md)。精确口复用 [QueryProjection](../../src/ports/enterprise-reading.mts)的七种选择及通用事件身份。文本成员选择与 `SearchCandidates` 各有独立范围和就绪条件。复用 [文件选择](../../src/shared/projection-query.mts)与企业读端，适配只负责请求与响应之间的语义等价转换。
 
 - **精确选择。** 稳定 ID 可定位，完整引用逐字匹配，包括 40 或 64 位完整修订和子路径。边出向核 `from`，入向核 `to` 或 `finishOwner`，同行返回 gap。用精确端点筛掉服务按前缀扩大的返回。无 ID 且无 point 的规则请求直接给本地空集，有 point 仍实际查询。分别按点及 ID 查询可并集。文本词按受权范围逐词取并集，保留类型筛选和各路受限。相同选择实际重合可去重，同一原始回应中重复或同键异值须能检出。
 - **完整与失败。** 有同版、同范围且完整的空答才形成正常无匹配。超时或旧适配器的 `undefined` 表示未得可用回答。明确拒绝、错版、截断、载荷不一致要能在现有 `ReadStatus` 和可披露诊断中分辨，保持对外状态兼容。复用 [ProjectionMismatch 和提供方映射](../../src/access/enterprise-index.mts)的确定失真路径，拒绝不能变成空答。单个选择已超限且无服务游标时保留受限，客户端分页无法找回服务截掉的行。

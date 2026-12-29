@@ -2,9 +2,9 @@
 
 你在通用 KB 的研发仓。目标是让企业用已有 Agent 从多个来源建立有据、可修订的知识，帮助人查询和学习，让专业套件能独立读到适用条件并交接未决事项。任何一次实现都应能由只持有本仓的人接续。
 
-**[v3.14 联合实施](docs/v314/README.md)** 从[四个 P0 反例](docs/v314/acceptance.md#p0-最小反例)开始。先保证旧知识在各入口结论一致并走企业本地闭环，再按[读写兼容](docs/contracts/interfaces.md#v3.14-记录与读取兼容)开放分项写入。企业按[同仓计划](docs/enterprise/plan.md)做四包、跨网接收及分模式验证。
+**当前研发及交付候选为 [v3.14 / 0.15.0](docs/v314/README.md)。** 从[实际入口](docs/v314/runtime.md)、[候选实收](docs/v314/receipt.md)和[四个 P0 反例](docs/v314/acceptance.md#p0-最小反例)接手。改动分项依据或结果时依[读写兼容](docs/contracts/interfaces.md#v3.14-记录与读取兼容)验证原版与新版。企业按[同仓计划](docs/enterprise/plan.md)核四件、跨网接收及各模式。
 
-**运行基线为 0.14.4，在 [v3.13 改稿后的核对与合稿对照](docs/v313/README.md)上修复[专业准备把字面相近的命中当成必带](docs/v313/README.md#0.14.1-消费端修复)和[生产侧漏掉未查的实现与对应行](docs/v313/README.md#0.14.2-生产侧取材修复)，[认出带名字的取值](docs/v313/README.md#0.14.3-带名字的取值)，并[堵住停写后的迟到写入和变成问号的输入](docs/v313/README.md#0.14.4-停写与输入修复)。** 从[实际行为](docs/v313/README.md#实际行为)、[改动位置](docs/v313/README.md#改动位置)和[验收与实收](docs/v313/acceptance.md)接手。前版 0.13.0 加入 [v3.12 企业领域模型与知识演进](docs/v312/README.md)，见其[实际行为](docs/v312/runtime.md)和[实收记录](docs/v312/acceptance.md#0.13.0-实收)。0.12.0 包含 [v3.10 人可读知识仓](docs/v310/README.md)与 [v3.11 持续重建和写作复核](docs/v311/README.md)，见其[实际行为](docs/v311/runtime.md)和[实收记录](docs/v311/acceptance.md#0.12.0-实收)。
+**前版 0.14.4 在 [v3.13 改稿后的核对与合稿对照](docs/v313/README.md)上修复[专业准备把字面相近的命中当成必带](docs/v313/README.md#0.14.1-消费端修复)和[生产侧漏掉未查的实现与对应行](docs/v313/README.md#0.14.2-生产侧取材修复)，[认出带名字的取值](docs/v313/README.md#0.14.3-带名字的取值)，并[堵住停写后的迟到写入和变成问号的输入](docs/v313/README.md#0.14.4-停写与输入修复)。** 从[实际行为](docs/v313/README.md#实际行为)、[改动位置](docs/v313/README.md#改动位置)和[验收与实收](docs/v313/acceptance.md)接手。前版 0.13.0 加入 [v3.12 企业领域模型与知识演进](docs/v312/README.md)，见其[实际行为](docs/v312/runtime.md)和[实收记录](docs/v312/acceptance.md#0.13.0-实收)。0.12.0 包含 [v3.10 人可读知识仓](docs/v310/README.md)与 [v3.11 持续重建和写作复核](docs/v311/README.md)，见其[实际行为](docs/v311/runtime.md)和[实收记录](docs/v311/acceptance.md#0.12.0-实收)。
 
 更早的基线为设计 v3.9 的 0.10.1 生产者引导补丁，原始批次实收已封存。见[补丁范围](docs/v39/README.md#0.10.1-生产者引导补丁)、[补丁验收](docs/v39/acceptance.md#0.10.1-生产者引导补丁验收)和[独立实收](docs/v39/acceptance.md#0.10.1-原始批次实收)。
 

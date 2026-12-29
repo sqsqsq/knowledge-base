@@ -1,12 +1,12 @@
 # Knowledge Base
 
-[v3.14 联合实施设计](docs/v314/README.md) · [v3.13 总览](docs/v313/README.md) · [领域模型](docs/v312/README.md) · [验收与实收](docs/v313/acceptance.md)
+[v3.14 / 0.15.0](docs/v314/README.md) · [候选实收](docs/v314/receipt.md) · [v3.13 总览](docs/v313/README.md) · [领域模型](docs/v312/README.md) · [验收与实收](docs/v313/acceptance.md)
 
 一套让企业用现有 AI Agent 构建、核实和使用知识的工具。人可以查清一个问题、学会接手一项业务，也可以在专业套件里把知识用到需求、设计、开发和测试中。企业知识独立管理，业务仓不需要逐个安装框架。本仓是这套通用工具的研发仓。
 
-**[v3.14 设计](docs/v314/README.md)从 0.14.4 接续。** 第一份合成闭环先以现有知识格式走普通编写、正式 Git 合入和独立 SQLite，只取该用途下有依据的结果。企业四包与图接线按[实施和验收](docs/v314/plan.md)核定能力及现场范围。
+**当前研发及交付候选为 v3.14 / 0.15.0。** 普通编写可从引文查看原件对照，共用判定能区分不同结果的依据和未决。Enterprise 已有同源双角色构建、Git 合入回查、独立 SQLite 读取及本机 HTTP 图试验。实际命令和已核范围见[运行入口](docs/v314/runtime.md)与[候选实收](docs/v314/receipt.md)。
 
-**运行基线 0.14.4。** 工作区迁走以后，迟到的命令不再写进旧目录。中文在管道里变成问号时拒绝执行，不再存下来。[说明](docs/v313/README.md#0.14.4-停写与输入修复) · [验收](docs/v313/acceptance.md#0.14.4-停写与输入修复验收)
+**前版 0.14.4。** 工作区迁走以后，迟到的命令不再写进旧目录。中文在管道里变成问号时拒绝执行，不再存下来。[说明](docs/v313/README.md#0.14.4-停写与输入修复) · [验收](docs/v313/acceptance.md#0.14.4-停写与输入修复验收)
 
 **0.14.2 双包已归档。** 一次写几个动作时，没查过的实现不再被挤掉，明文表里与代码相符的那一行能直接看到。[修复说明](docs/v313/README.md#0.14.2-生产侧取材修复) · [验收](docs/v313/acceptance.md#0.14.2-生产侧取材修复验收)
 
@@ -72,14 +72,14 @@
 | 行业新人、跨模块接手或转换角色的人 | 启用了 kb-tutor 的现有 Agent，或解压后的独立体验目录 | [导师体验说明](examples/tutor/体验说明.md) · [知识学习](docs/workflows/learning.md) |
 | 做产品、架构、方案、开发和测试的人 | 原来的专业套件和任务目录，不用换入口 | [知识消费](docs/workflows/consumption.md) |
 | 只想查阅知识的人 | 获准的知识仓或平台页面，两个包都不用装 | [一份合成的阅读样本](examples/shared/README.md) |
-| 开发或接收企业版的人 | 当前仓统一研发，内网接收同版源码和企业候选。企业版待实施 | [同仓架构](docs/enterprise/README.md) · [Git 与升级](docs/enterprise/release.md) · [开发计划](docs/enterprise/plan.md) · [平台接入](docs/integration/platform-integration.md) · [套件接入](docs/integration/suite-integration.md) |
+| 开发或接收企业版的人 | 当前仓统一研发，内网可接同版候选及离线源码，按权限试跑、复建和验收 | [同仓架构](docs/enterprise/README.md) · [Git 与升级](docs/enterprise/release.md) · [开发计划](docs/enterprise/plan.md) · [平台接入](docs/integration/platform-integration.md) · [套件接入](docs/integration/suite-integration.md) |
 | 评审方案的业务或架构负责人 | 架构主文档一份就够 | [4+1 架构设计](docs/architecture.md) |
 
 [Enterprise 设计](docs/enterprise/README.md)将通用版与企业版放在本仓统一开发。两种发行都共用读取和判定实现，按工作区与只读角色裁剪。内网接收同版工程并批准发布。
 
 ## 第一次接手开发
 
-先读[根指令](AGENTS.md)和[接手说明](docs/development.md#第一次接手)，运行 `node scripts/check-baseline.mjs`。本轮从 [v3.14 P0 最小反例](docs/v314/acceptance.md#p0-最小反例)和[实施依赖](docs/v314/plan.md#开放实际入口的顺序)接手。回看人可读知识仓设计见 [v3.10 读者问题与工作包](docs/v310/plan.md)。复查已发布的线索续查时，从[v3.9 工作包](docs/v39/README.md#工作包与代码落点)和[最小反例](docs/v39/acceptance.md#先在前版复现选择失去作用点)选择要复现的行为。相邻既有行为按 [0.9.0 正式归档](docs/v38/acceptance.md#0.9.0-正式归档已验证)查。两包版本、指纹与独立解压按[发行检查](docs/development.md#4.4-发行、迁移和持续执行)核对。
+先读[根指令](AGENTS.md)和[接手说明](docs/development.md#第一次接手)，运行 `node scripts/check-baseline.mjs`。本轮由[实际运行入口](docs/v314/runtime.md)及[候选实收](docs/v314/receipt.md)接手，需要复核具体差异时看 [P0 最小反例](docs/v314/acceptance.md#p0-最小反例)和[实施依赖](docs/v314/plan.md#开放实际入口的顺序)。回看人可读知识仓设计见 [v3.10 读者问题与工作包](docs/v310/plan.md)。复查已发布的线索续查时，从[v3.9 工作包](docs/v39/README.md#工作包与代码落点)和[最小反例](docs/v39/acceptance.md#先在前版复现选择失去作用点)选择要复现的行为。相邻既有行为按 [0.9.0 正式归档](docs/v38/acceptance.md#0.9.0-正式归档已验证)查。两包版本、指纹与独立解压按[发行检查](docs/development.md#4.4-发行、迁移和持续执行)核对。
 
 - [准备两个 Git 来源、普通目录和空 K](examples/README.md#空库验收怎样准备输入)。只依赖本仓文件与开发工具，不要求内网凭据、历史讨论或研究目录。
 - [从工作项提交到回读](docs/contracts/interfaces.md#从命令到可观察结果) · [从原始事实重建候选](docs/development.md#工作包-2-从空库重建可核实的候选) · [从判定到专业交接](docs/contracts/judgment-contract.md#从一次查询到可交接的判定)。

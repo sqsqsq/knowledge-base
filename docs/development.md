@@ -1,8 +1,8 @@
 # 开发说明书
 
-**[v3.14 实施入口](v314/README.md)** 从[共同 P0 反例](v314/acceptance.md#p0-最小反例)和[代码落点](v314/plan.md#代码落点)接手。按[实际入口的开放顺序](v314/plan.md#开放实际入口的顺序)先验旧格式本地闭环，再启用分项正式写入。企业目标构建和跨网接收按[企业计划](enterprise/plan.md)逐项落地。
+**当前研发及交付候选为 [v3.14 / 0.15.0](v314/README.md)。** 从[实际入口](v314/runtime.md)、[候选实收](v314/receipt.md)及[代码落点](v314/plan.md#代码落点)接手。软件与知识的读写升级各核发布输入、真实权限和实收结果。
 
-**运行基线 0.14.4 在 0.14.0 的 [v3.13 改稿后的核对与合稿对照](v313/README.md)上补了[消费端修复](v313/README.md#0.14.1-消费端修复)和[生产侧取材修复](v313/README.md#0.14.2-生产侧取材修复)，认出[带名字的取值](v313/README.md#0.14.3-带名字的取值)，并修复了[停写与输入](v313/README.md#0.14.4-停写与输入修复)。** 接手先看[改动位置](v313/README.md#改动位置)与[验收和实收](v313/acceptance.md)。
+**前版 0.14.4 在 0.14.0 的 [v3.13 改稿后的核对与合稿对照](v313/README.md)上补了[消费端修复](v313/README.md#0.14.1-消费端修复)和[生产侧取材修复](v313/README.md#0.14.2-生产侧取材修复)，认出[带名字的取值](v313/README.md#0.14.3-带名字的取值)，并修复了[停写与输入](v313/README.md#0.14.4-停写与输入修复)。** 接手先看[改动位置](v313/README.md#改动位置)与[验收和实收](v313/acceptance.md)。
 
 **前版 0.13.0 加入 [v3.12 企业领域模型与知识演进](v312/README.md)。** 见其[改动位置](v312/README.md#改动位置)、[实际行为](v312/runtime.md)与[实收记录](v312/acceptance.md#0.13.0-实收)。
 
@@ -16,7 +16,7 @@ v3.0 是设计版本，不是程序版本。仓里的参考程序和两个体验
 
 ## 第一次接手
 
-接手当前版先看[v3.13 改动位置](v313/README.md#改动位置)，它建立在[v3.12](v312/README.md#改动位置)和[0.12.0 的实际行为](v311/runtime.md#代码落点)上。复查更早版本先看[v3.9 代码落点与反例](v39/README.md#工作包与代码落点)和[0.9.0 正式归档](v38/acceptance.md#0.9.0-正式归档已验证)。继承能力按[0.3.0 入口](v32/README.md#当前入口)和[公开纵向复验](v32/walkthrough.md)从实际工作区核对。更早的版本与历史目标保留在[0.2.0 契约和验收](next/v31-acceptance.md#可调用入口与待验范围)及[A–G 工作包](next/migration.md#新版工作包与交付顺序)。本篇 1.1–4.4 保留原路线、实现和兼容约束。
+接手当前版先看 [v3.14 实际入口](v314/runtime.md)与[验收范围](v314/receipt.md)。复查前版看[v3.13 改动位置](v313/README.md#改动位置)，它建立在[v3.12](v312/README.md#改动位置)和[0.12.0 的实际行为](v311/runtime.md#代码落点)上。复查更早版本先看[v3.9 代码落点与反例](v39/README.md#工作包与代码落点)和[0.9.0 正式归档](v38/acceptance.md#0.9.0-正式归档已验证)。继承能力按[0.3.0 入口](v32/README.md#当前入口)和[公开纵向复验](v32/walkthrough.md)从实际工作区核对。更早的版本与历史目标保留在[0.2.0 契约和验收](next/v31-acceptance.md#可调用入口与待验范围)及[A–G 工作包](next/migration.md#新版工作包与交付顺序)。本篇 1.1–4.4 保留原路线、实现和兼容约束。
 
 先做一件事。确定当前任务要让哪位使用者从哪个入口得到哪种可核实的结果。例如，“知识维护者中断一次调查，另一会话能读到原版条件和未决事项”。从这个结果反查下面的开发步骤、对应接口及失败样本。只有“继续开发 KB”时，按依赖顺序找到第一个还没有通过的本地步骤。
 
@@ -76,9 +76,9 @@ v3.0 是设计版本，不是程序版本。仓里的参考程序和两个体验
 
 ## 新版怎样开工和接续
 
-启动 v3.14 时先保存干净可恢复的基线，验[四个 P0 对照](v314/acceptance.md#p0-最小反例)中的原行为和期望。然后按[实施依赖](v314/plan.md)分开复用通用与企业路径。新增命令依[目标命令和证据](enterprise/plan.md#5　验收命令与证据)逐项确认可调用后才写入发行说明。
+接续 v3.14 时，从[四个 P0 对照](v314/acceptance.md#p0-最小反例)和实际受影响入口选测。用[企业构建和接收命令](enterprise/plan.md#5　验收命令与证据)核隔离安装和最终候选，沿[实施依赖](v314/plan.md)追踪公共与企业接点。
 
-从 0.14.4 接续时，先看[尚未证明的部分](v313/acceptance.md#还没有证明的部分)和[限制](v313/README.md#限制)。复查 0.13.0 时看[尚未证明的部分](v312/acceptance.md#还没有证明的部分)和[限制](v312/runtime.md#限制)。复查 0.12.0 时看[尚未落地的部分](v311/runtime.md#设计中尚未落地的部分)和[实收记录](v311/acceptance.md#0.12.0-实收)里没有证据的行。人读目录按[反例](v310/plan.md#必验场景与反例)复验，写作复核按[判级口径](v311/acceptance.md#5　怎么记成绩和作决定)复验。发行和迁移要求沿用本篇 4.4。
+复查 0.14.4 时，先看[尚未证明的部分](v313/acceptance.md#还没有证明的部分)和[限制](v313/README.md#限制)。复查 0.13.0 时看[尚未证明的部分](v312/acceptance.md#还没有证明的部分)和[限制](v312/runtime.md#限制)。复查 0.12.0 时看[尚未落地的部分](v311/runtime.md#设计中尚未落地的部分)和[实收记录](v311/acceptance.md#0.12.0-实收)里没有证据的行。人读目录按[反例](v310/plan.md#必验场景与反例)复验，写作复核按[判级口径](v311/acceptance.md#5　怎么记成绩和作决定)复验。发行和迁移要求沿用本篇 4.4。
 
 ### v3.9 线索续查的复验
 
@@ -102,6 +102,8 @@ node scripts/check-baseline.mjs
 |---|---|---|
 | 文档、编号、样例引用 | `node scripts/check-baseline.mjs` | 本地链接、示例 JSON、题目、场景与验收编号。业务结论另有独立用例 |
 | 正式 CLI、定向索引和消费 v2 | [选择实际复算命令](next/acceptance.md#当前可复验的范围) | 断开来源后的双包、分批恢复、作用点、历史和实物核对。参考脚本另列如下 |
+| v3.14 约定与企业角色 | `npm.cmd run typecheck` 和 `npm.cmd run package:all` | 核两种发行的四个角色。用[本版接手记录](v314/receipt.md)选普通编写、分项、来源与企业的独立失败对照 |
+| 企业只需双包或跨网件 | `npm.cmd run package:enterprise` · `npm.cmd run package:transfer -- --cache <已核缓存> --stage <仓外目录>` | 在干净隔离检出上选择企业构建与运输出口。按[接收手册](enterprise/receive.md)执行本地试跑及离线复建 |
 | 0.14.4 停写与输入 | `node --test tests/v317-*.test.mjs` | 从构建出的工作区包启动真实进程，在保存前后停住它，核对迁移、回退、竞争中断和变成问号的输入 |
 | 0.14.3 带名字的取值 | `node --test tests/v316-*.test.mjs` | 从构建出的工作区包写入、评审和准备，含重新赋值、分支、参数、成员、中转函数和现稿写错，并逐条插入 42 种可能的改写和 28 种读取 |
 | 0.14.2 未查的实现与表里的对应行 | `node --test tests/v315-*.test.mjs` | 从构建出的工作区包写入、评审和准备，含调换次序、同名、重新赋值、多接收者和清单额度 |
@@ -489,7 +491,7 @@ npm run package:access
 
 用 `node --test tests/release.test.mjs` 核对两个 ZIP 的版本、运行时、身份迁移、受管授权和回退。用 `node --test tests/publication.test.mjs` 核对旧台账停用和新根发布读回。[工作区迁移](contracts/interfaces.md#工作区迁移)说明支持的格式和操作。
 
-工作区版本记录为 `kit/version.json`，只读包为 `release.json`。软件版本以本次构建的 `package.json` 为准。`package-lock.json` 顶层的 `version` 和 `packages[""].version` 均须与该 `version` 一致。复验 0.3.0 等历史制品时，使用受试旧版本的包清单、锁文件与制品记录。版本登记、当前源码及实际归档签发分别核实。打包脚本写入 `distribution: "archive"`，直接构建写入 `distribution: "build"`。以打包命令报告的 ZIP 和核对值为发行制品。两包的 `source.fingerprint` 必须相同。按[输入清单](../scripts/release.mjs)将正式构建脚本、源码、规则、模板、宿主入口、两份 TypeScript 配置、包清单和锁文件排序。规范化为正斜杠的相对路径，计算各文件原始字节的 SHA-256，再对 `[路径,摘要]` 数组的 UTF-8 JSON 计算 SHA-256。可在研发仓运行 `node --input-type=module -e "import {release} from './scripts/release.mjs'; console.log(release(true).source)"` 重算。正式输入均有 Git 记录且工作副本无变化时填实际提交。未提交或没有 Git 元数据时 `source.commit` 为 null。工作区任务的处理指纹单独覆盖安装包中参与处理的代码和资源，使用从 `kit/` 起算的相对路径。任务核对值还纳入 Node 版本、受管组合版本和工作区指引。只移动安装根仍可核对，处理资源或组合变更时需要重新核实受影响的工作。
+工作区版本记录为 `kit/version.json`，只读包为 `release.json`。软件版本以本次构建的 `package.json` 为准。`package-lock.json` 顶层的 `version` 和 `packages[""].version` 均须与该 `version` 一致。复验 0.3.0 等历史制品时，使用受试旧版本的包清单、锁文件与制品记录。版本登记、当前源码及实际归档签发分别核实。打包脚本写入 `distribution: "archive"`，直接构建写入 `distribution: "build"`。以打包命令报告的 ZIP 和核对值为发行制品。同一发行构建四包的 `source.fingerprint` 必须相同。按[输入清单](../scripts/release.mjs)将正式构建脚本、源码、规则、模板、宿主入口、各角色 TypeScript 配置、包清单和锁文件排序。规范化为正斜杠的相对路径，计算各文件原始字节的 SHA-256，再对 `[路径,摘要]` 数组的 UTF-8 JSON 计算 SHA-256。可在研发仓运行 `node --input-type=module -e "import {releaseSource} from './scripts/release.mjs'; console.log(releaseSource())"` 重算。正式输入均有 Git 记录且工作副本无变化时填实际提交。未提交或没有 Git 元数据时 `source.commit` 为 null。工作区任务的处理指纹单独覆盖安装包中参与处理的代码和资源，使用从 `kit/` 起算的相对路径。任务核对值还纳入 Node 版本、受管组合版本和工作区指引。只移动安装根仍可核对，处理资源或组合变更时需要重新核实受影响的工作。
 
 #### 本轮归档的验收
 
