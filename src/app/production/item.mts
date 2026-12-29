@@ -10,7 +10,9 @@ import { actions, asList, domain, states } from '../../knowledge/grid.mjs';
 import type { Values } from '../../knowledge/rules.mjs';
 import type { Page } from '../../knowledge/records.mjs';
 import { names as distinctNames, validSlots, validSupport } from '../../knowledge/model/result-support.mjs';
-import { normalizeEffect, scalar, type Effect } from '../../knowledge/model/semantics.mjs';
+import { agreesWithAxes, rangePredicate, splitConditions, validRange } from '../../knowledge/model/numeric-conditions.mjs';
+import { intersect } from '../../knowledge/judgment/conditions.mjs';
+import { all, normalizeEffect, scalar, type Effect } from '../../knowledge/model/semantics.mjs';
 import type { Incremental } from '../../investigation/incremental.mjs';
 import type { LocalObservation, LocalObservations } from '../../knowledge/reconstruction/local-observations.mjs';
 import { parseConventionUses, type TaskConvention } from './convention-use.mjs';
@@ -460,10 +462,13 @@ export function validate(history: History, raw: string, readLocal?: (batch: unkn
     if (row.kind === 'event') {
       if (Array.isArray(row.conditions)) continue;
       for (const value of Object.values(dictionary(row.conditions))) {
-        const axis = object(value, ['named', 'rest', 'of', 'unseen']);
+        const axis = object(value, ['named', 'rest', 'of', 'unseen', ...(authored ? ['range'] : [])]);
         const named = list(axis.named).map(value => conditionValue(value, !!authored));
         if (axis.rest !== undefined && named.includes(text(axis.rest))) invalid('兜底值与已列取值重复');
-        if (!named.length && !axis.rest) invalid('条件取值为空');
+        if (axis.range !== undefined && (!validRange(axis.range) || named.length || axis.rest !== undefined)) {
+          invalid('数值域须有单位及口径，且不能混入列举值');
+        }
+        if (!axis.range && !named.length && !axis.rest) invalid('条件取值为空');
         if (axis.of !== undefined) text(axis.of);
         const unseen = list(axis.unseen ?? []).map(text);
         if (unseen.some(item => named.includes(item) || item === axis.rest)) invalid('未知条件与已列取值重叠');
@@ -574,6 +579,10 @@ function conditionValue(value: unknown, typed: boolean) {
 }
 
 function conditions(value: unknown, typed: boolean) {
+  if (typed) {
+    if (!splitConditions(value)) invalid('条件超出可核的列举或单字段数量范围');
+    return;
+  }
   for (const [key, field] of Object.entries(dictionary(value))) {
     text(key);
     if (Array.isArray(field)) {
@@ -610,7 +619,12 @@ function validateRules(inventory: Row[], candidate: Candidate, witnesses: Map<st
     for (const value of [...state ?? [], ...(next && next !== 'unchanged' ? [next] : [])]) {
       if (!values.includes(value)) invalid('未登记的状态 ' + value);
     }
-    for (const [key, raw] of Object.entries(when)) {
+    const parts = splitConditions(when);
+    if (!parts || !agreesWithAxes(parts, action.axes)) invalid('数量条件与已登记字段或单位不同');
+    if (parts.numeric && intersect(all(when, rangePredicate(parts.numeric.field, action.axes[parts.numeric.field]!.range!))).state !== 'yes') {
+      invalid('数量条件在已登记值域内不可达');
+    }
+    for (const [key, raw] of Object.entries(parts.enums)) {
       const axis = action.axes[key];
       if (!axis) invalid('未登记的条件 ' + key);
       for (const value of asList(raw)) {
@@ -642,6 +656,11 @@ function validateRules(inventory: Row[], candidate: Candidate, witnesses: Map<st
         });
       };
       if (!branch.evidence.some(anchorsExit)) invalid('分支依据未覆盖出口 ' + branch.exit);
+      const numeric = splitConditions(branch.when)?.numeric;
+      if (numeric && (!exit.observedEffect || !exit.exitWhen || !exit.evidence.length ||
+          exit.evidence.some(ref => !branch.evidence.includes(ref)))) {
+        invalid('数量分支须保留已核出口的守卫和返回依据 ' + branch.id);
+      }
       if (branch.support) {
         const slots = Object.keys(normalizeEffect(branch.effect) ?? {});
         if (!validSupport(branch.support, slots, branch.evidence)) invalid('分项依据已失去对应结果 ' + branch.id);
@@ -649,6 +668,9 @@ function validateRules(inventory: Row[], candidate: Candidate, witnesses: Map<st
         const preserves = (check: (group: string[]) => boolean) =>
           shared?.every(check) || slots.every(slot => Object.hasOwn(local ?? {}, slot) && local![slot]!.every(check));
         if (!preserves(group => group.some(anchorsExit))) invalid('每组分项依据须可复核同一出口 ' + branch.exit);
+        if (numeric && exit.evidence.some(ref => !preserves(group => group.includes(ref)))) {
+          invalid('每组数量分项依据须保留已核守卫和返回原位 ' + branch.id);
+        }
         if (branch.stageEvidence?.some(ref => !preserves(group => group.includes(ref)))) {
           invalid('分项依据须保留已经核对的阶段依据 ' + branch.id);
         }

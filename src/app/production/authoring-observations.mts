@@ -1,7 +1,13 @@
 import type { WriteIntent, WriteReference, WriteStatus } from '../../ports/authoring.mjs';
-import type { Condition } from '../../knowledge/records.mjs';
+import type { Condition, NumericRange } from '../../knowledge/records.mjs';
 import type { Effect, Scalar } from '../../knowledge/model/semantics.mjs';
-import { normalizeEffect, object, scalar, sortScalars } from '../../knowledge/model/semantics.mjs';
+import { all, normalizeEffect, object, scalar, sortScalars } from '../../knowledge/model/semantics.mjs';
+import { agreesWithAxes, comparisons, complements, rangePredicate, splitConditions, symbols, validRange,
+  type Boundary, type NumericCondition } from '../../knowledge/model/numeric-conditions.mjs';
+import { intersect } from '../../knowledge/judgment/conditions.mjs';
+import type { Scan } from '../../knowledge/reconstruction/inventory.mjs';
+import type { EvidenceLocation } from '../../knowledge/reconstruction/model.mjs';
+import { canonical } from '../../shared/values.mjs';
 import type { Values } from '../../knowledge/reconstruction/rules.mjs';
 import { asList, domain } from '../../knowledge/grid.mjs';
 
@@ -24,7 +30,7 @@ function comparison(text: string) {
   const match = /^\s*([^!=<>≤≥≠＜＞＝！≦≧≈≡]+?)\s*(!=|=)\s*(.+?)\s*$/u.exec(text);
   const field = match?.[1]?.trim();
   if (!match || !field || /&(?:lt|gt);$/i.test(field) || /^[!=]/.test(match[3]!)) {
-    throw new WriteIssue('unsupported', '比较语法仅支持“业务字段 = 值”和“业务字段 != 值”。请用 note 保留原话，或从独立原位核实可枚举取值后再登记：' + text);
+    throw new WriteIssue('unsupported', '比较语法仅支持“业务字段 = 值”和“业务字段 != 值”。数量条件请写明确的比较、有限数字和单位。请用 note 保留原话，或从独立原位核实可枚举取值后再登记：' + text);
   }
   return { field, symbol: match[2]!, value: match[3]! };
 }
@@ -50,6 +56,42 @@ function selectScalar(field: string, written: string, available: readonly Scalar
   return matches[0];
 }
 
+const decimal = '[-+]?(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?';
+const rangeDeclaration = new RegExp('^number\\s+([^\\s|,\\[\\]]+)(?:\\s*\\[\\s*(' + decimal + '|\\*)\\s*,\\s*(' +
+  decimal + '|\\*)\\s*\\])?\\s*\\|\\s*([^|]+?)\\s*\\|\\s*(unrounded|不舍入)$', 'iu');
+const numericExpression = new RegExp('^([^!=<>]+?)\\s*(<=|>=|<|>)\\s*(' + decimal + ')\\s+([^\\s|,;]+)$', 'iu');
+
+function decimalNumber(text: string) {
+  function plain(raw: string) {
+    const [mantissa, power] = raw.toLowerCase().split('e');
+    const [whole = '', fraction = ''] = mantissa!.replace(/^[-+]/u, '').split('.');
+    const digits = (whole + fraction).replace(/^0+/u, '');
+    const significant = digits.replace(/0+$/u, '');
+    return significant ? (raw.startsWith('-') ? '-' : '') + significant + 'e' +
+      ((power === undefined ? 0 : Number(power)) - fraction.length + digits.length - significant.length) : '0';
+  }
+  const value = Number(text);
+  return Number.isFinite(value) && plain(text) === plain(String(value)) ? value : NaN;
+}
+
+function declaredRange(field: string, value: string, sources: string[]): NumericRange | undefined {
+  if (!/^number\s/i.test(value)) return;
+  const parts = rangeDeclaration.exec(value);
+  if (!parts) throw new WriteIssue('needs_evidence', '数量值域须写明单位、起算口径和不舍入约定');
+  const [, unit, lower, upper, basis] = parts;
+  const range = { unit: unit!, basis: basis!.trim(), precision: 'unrounded' as const,
+    min: lower && lower !== '*' ? decimalNumber(lower) : undefined,
+    max: upper && upper !== '*' ? decimalNumber(upper) : undefined };
+  if (!validRange(range)) throw new WriteIssue('contradiction', '数值域的上下界无效');
+  const spelling = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '');
+  const declaration = spelling(field + '=' + value);
+  if (!sources.some(source => source.split(/\r?\n/).some(line =>
+      spelling(line.replace(/^\s*(?:\/\/|#|[-*]\s)\s*/u, '').replace(/[。.]\s*$/u, '')) === declaration))) {
+    throw new WriteIssue('needs_evidence', '所引原位未明确登记“' + field + '”的单位、数值范围、起算口径和精度');
+  }
+  return range;
+}
+
 export function axes(intent: WriteIntent, sources: string[]) {
   const result: Record<string, Condition> = Object.create(null);
   const unrecognized: string[] = [];
@@ -58,6 +100,12 @@ export function axes(intent: WriteIntent, sources: string[]) {
     const { field, value, symbol } = comparison(text);
     const written = listed(value);
     if (symbol !== '=' || !written.length || result[field]) throw new WriteIssue('ambiguous', '请逐项登记唯一的条件值域');
+    const range = declaredRange(field, value, sources);
+    if (range) {
+      if (Object.values(result).some(axis => axis.range)) throw new WriteIssue('unsupported', '同一动作只支持一个数量字段');
+      result[field] = { named: [], range };
+      continue;
+    }
     const observed = [...new Set(records.map(row => row[field]).filter(scalar))];
     const named: Scalar[] = [];
     const missing: string[] = [];
@@ -80,7 +128,7 @@ export function axes(intent: WriteIntent, sources: string[]) {
     for (const text of texts ?? []) {
       const { field, value, symbol } = comparison(text);
       const axis = result[field];
-      if (symbol !== '=' || !axis || axis.named.some(item => String(item) === value) || axis[member]) {
+      if (symbol !== '=' || !axis || axis.range || axis.named.some(item => String(item) === value) || axis[member]) {
         throw new WriteIssue('ambiguous', '请在原有轴上登记不同的兜底或未核情况');
       }
       if (member === 'rest') {
@@ -94,12 +142,26 @@ export function axes(intent: WriteIntent, sources: string[]) {
   return result;
 }
 
-export function conditions(expressions: readonly string[] | undefined, axes: Record<string, Condition>) {
-  const result: Values = Object.create(null);
+export function conditions(expressions: readonly string[] | undefined, axes: Record<string, Condition>, mode: 'rule' | 'filter' = 'rule') {
+  const result: Record<string, Scalar | Scalar[]> = Object.create(null);
+  const bounds: { field: string; boundary: Boundary }[] = [];
   for (const text of expressions ?? []) {
+    const normalized = text.normalize('NFKC').replace(/≤/g, '<=').replace(/≥/g, '>=').trim();
+    const typed = numericExpression.exec(normalized);
+    if (typed) {
+      const [, label, symbol, raw, unit] = typed;
+      const field = label!.trim();
+      const range = axes[field]?.range;
+      const value = decimalNumber(raw!);
+      if (!range || range.unit !== unit || !Number.isFinite(value)) {
+        throw new WriteIssue('needs_evidence', '数量字段、单位和数值精度须与有据清点一致：' + text);
+      }
+      bounds.push({ field, boundary: { op: symbols[symbol as keyof typeof symbols], value, unit: unit! } });
+      continue;
+    }
     const { field, value, symbol } = comparison(text);
     const axis = axes[field];
-    if (!axis) throw new WriteIssue('needs_evidence', '原位清点未登记“' + field + '”');
+    if (!axis || axis.range) throw new WriteIssue('needs_evidence', '原位清点未登记“' + field + '”的列举条件');
     const values = domain(axis);
     const selected = selectScalar(field, value, values);
     if (selected === undefined) throw new WriteIssue('needs_evidence', '清点未登记“' + field + ' = ' + value + '”');
@@ -112,7 +174,26 @@ export function conditions(expressions: readonly string[] | undefined, axes: Rec
     if (!possible.length) throw new WriteIssue('contradiction', '同一分支的条件互斥：' + text);
     result[field] = possible.length === 1 ? possible[0]! : sortScalars(possible);
   }
-  return result;
+  const ordered = [...new Map(bounds.map(row => [canonical(row), row])).values()]
+    .sort((a, b) => a.boundary.value - b.boundary.value || a.boundary.op.localeCompare(b.boundary.op));
+  const numeric = ordered.map(row => ({ [row.field]: row.boundary }));
+  const when = { ...result, ...(numeric.length > 1 ? { all: numeric } : numeric[0]) };
+  const checked = splitConditions(when);
+  if (!checked || (mode === 'rule' || checked.numeric) && !agreesWithAxes(checked, axes)) {
+    throw new WriteIssue('needs_evidence', '请写明同一数量字段的适用边界和单位');
+  }
+  if (checked.numeric) {
+    const range = rangePredicate(checked.numeric.field, axes[checked.numeric.field]!.range!);
+    if (intersect(all(when, range)).state !== 'yes') throw new WriteIssue('contradiction', '数量条件在已核值域内互斥或不可达');
+  }
+  return when;
+}
+
+export function describeConditions(when: Values) {
+  const parts = splitConditions(when);
+  if (!parts) return [];
+  return [...Object.entries(parts.enums).map(([field, value]) => field + ' = ' + asList(value).map(conditionText).join('、')),
+    ...parts.numeric?.bounds.map(bound => parts.numeric!.field + ' ' + comparisons[bound.op] + ' ' + bound.value + ' ' + bound.unit) ?? []];
 }
 
 export function outcome(expressions: readonly string[] | undefined): Effect {
@@ -222,18 +303,33 @@ function proseStates(sentence: string, stateDomain: string[]) {
 
 // The author's interpretation remains an observation. Check that the operands refer to the same occurrence.
 export function exitEvidenceGap(sources: string[], when: Values, effect: Effect, axes: Record<string, Condition>,
-    exitState?: string[], stateDomain: string[] = []) {
+    exitState?: string[], stateDomain: string[] = [], code?: { scan?: Scan; refs: EvidenceLocation[] }) {
+  const fields = splitConditions(when);
+  if (!fields) return '出口条件超出可核的单字段比较范围';
+  const numeric = fields.numeric;
+  if (numeric && code?.refs.some(row => /\.(?:[cm]?[jt]sx?|py)$/iu.test(row.path))) {
+    return matchesNumericExit(code, fields.enums, numeric, effect, exitState) ? undefined :
+      '所引代码未完整核实同一出口的数值守卫、结果和原始输入。请补守卫及返回原位，或保存有据说明。';
+  }
   const { records, prose } = passages(sources);
-  const sentences = prose.flatMap(sentence => {
-    const different = Object.entries(when).some(([name, values]) => domain(axes[name]!).some(value =>
+  const selected = numeric ? prose.filter(sentence => {
+    const returned = proseRangeReturn(sentence, numeric);
+    return returned !== undefined && (effect.returns === undefined || returned === effect.returns);
+  }) : prose;
+  if (numeric && !selected.length) {
+    return '所引原文未在同一句核实数值守卫、单位和明确的返回值。请补返回原位，或先保存有据说明。';
+  }
+  const enumValues = fields.enums;
+  const sentences = selected.flatMap(sentence => {
+    const different = Object.entries(enumValues).some(([name, values]) => domain(axes[name]!).some(value =>
       typeof value === 'string' && !asList(values).includes(value) && literal(sentence, value)));
-    return different ? sentence.split(/[，,]+/).filter(part => !Object.entries(when).some(([name, values]) =>
+    return different ? sentence.split(/[，,]+/).filter(part => !Object.entries(enumValues).some(([name, values]) =>
       domain(axes[name]!).some(value => typeof value === 'string' && !asList(values).includes(value) && literal(part, value)))) : [sentence];
   });
-  if (Object.values(when).reduce<number>((size, values) => size * asList(values).length, exitState?.length ?? 1) > 4096) {
+  if (Object.values(enumValues).reduce<number>((size, values) => size * asList(values).length, exitState?.length ?? 1) > 4096) {
     return '此出口的输入组合超出当前核验范围。请按各个已经明确的原位提交可核范围，或先保存有据说明。';
   }
-  const choices = Object.entries(when).reduce<[string, Scalar][][]>((points, [field, values]) =>
+  const choices = Object.entries(enumValues).reduce<[string, Scalar][][]>((points, [field, values]) =>
     points.flatMap(point => asList(values).map((value): [string, Scalar][] => [...point, [field, value]])), [[]]);
   function resultLabel(sentence: string, field: string) {
     const phrase = [...field];
@@ -247,14 +343,15 @@ export function exitEvidenceGap(sources: string[], when: Values, effect: Effect,
     return Object.entries(effect).every(([slot, value]) => {
       if (slot === 'state') return observed?.result.length === 1 && observed.result[0] === value;
       if (slot === 'sends') return (value as string[]).every(value => literal(sentence, value));
+      if (slot === 'returns' && numeric) return proseRangeReturn(sentence, numeric) === value;
       if (typeof value !== 'string' || !literal(sentence, value)) return false;
       return slot === 'returns' || resultLabel(sentence, slot);
     });
   }
   for (const choice of choices) for (const initial of exitState ?? [undefined]) {
-    if (records.some(row => structuredExit(row, choice, initial, stateDomain, effect)) ||
+    if (!numeric && records.some(row => structuredExit(row, choice, initial, stateDomain, effect)) ||
         sentences.some(sentence => passageConfirms(sentence, choice, initial))) continue;
-    const typed = records.find(row => choice.every(([field, value]) => scalar(row[field]) && String(row[field]) === String(value)) &&
+    const typed = !numeric && records.find(row => choice.every(([field, value]) => scalar(row[field]) && String(row[field]) === String(value)) &&
       structuredExit(row, choice.map(([field]) => [field, row[field] as Scalar]), initial, stateDomain, effect));
     if (typed) return '所引出口的条件类型与清点不同。请按原位校正值域后再写分支：' + choice.filter(([field, value]) => typed[field] !== value)
       .map(([field]) => field + ' = ' + conditionText(typed[field] as Scalar)).join('、');
@@ -280,4 +377,73 @@ export function exitEvidenceGap(sources: string[], when: Values, effect: Effect,
     return '所引片段分别可见这些字面值，但当前核验无法在同一出口按角色关联 ' + terms.map(({ label }) => label).join('、') +
       '。请回读同一分支的条件与后果，或提供记录同次输入和结果的独立观察。解释可先写成有依据的 claim。';
   }
+}
+
+function proseRangeReturn(sentence: string, numeric: NumericCondition) {
+  const roles = [...sentence.matchAll(/返回|\breturns?\b/giu)];
+  if (roles.length !== 1 || /\b(?:or|unless|except|not)\b|或者|除非|例外|否则|并非/iu.test(sentence)) return;
+  const role = roles[0]!;
+  const written = sentence.slice(0, role.index).normalize('NFKC').replace(/≤/g, '<=').replace(/≥/g, '>=');
+  const field = numeric.field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const expression = new RegExp('(?<![\\p{L}\\p{N}_])' + field + '\\s*(<=|>=|<|>)\\s*(' + decimal +
+    ')\\s+([^\\s，,：:。；;]+)', 'gu');
+  const found = [...written.matchAll(expression)];
+  if (found.length !== numeric.bounds.length || !numeric.bounds.every(bound => found.some(match =>
+    comparisons[bound.op] === match[1] && bound.value === decimalNumber(match[2]!) && bound.unit === match[3]))) return;
+  const first = found[0]!;
+  const last = found.at(-1)!;
+  if (!/^\s*(?:当|若|如果|if\b|when\b)?\s*$/iu.test(written.slice(0, first.index)) ||
+      !found.slice(1).every((next, index) => {
+        const prior = found[index]!;
+        return /^\s*(?:且|并且|and|&&)\s*$/iu.test(written.slice(prior.index + prior[0].length, next.index));
+      }) || !/^\s*(?:时)?\s*[,，]?\s*(?:then\s*)?$/iu.test(written.slice(last.index + last[0].length))) return;
+  // Only the literal in the return position counts. A separately marked log entry is not another outcome.
+  const tail = sentence.slice(role.index + role[0].length);
+  const value = /^\s*[:：]?\s*(?:"([^"]+)"|'([^']+)'|“([^”]+)”|([\p{L}\p{N}_][\p{L}\p{N}_-]*(?:\.[\p{L}\p{N}_-]+)*))/u.exec(tail);
+  if (!value) return;
+  const rest = tail.slice(value[0].length).trim().replace(/\.$/u, '');
+  if (rest && !/^(?:[,，]\s*)?(?:and\s+(?:record|log)\s+|(?:并)?记录\s*)[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/iu.test(rest)) return;
+  return value.slice(1).find(part => part !== undefined);
+}
+
+function matchesNumericExit({ scan, refs }: { scan?: Scan; refs: EvidenceLocation[] },
+    enums: Record<string, Scalar | Scalar[]>, numeric: NumericCondition, effect: Effect, exitState?: string[]) {
+  if (!scan || Object.keys(enums).length || exitState?.length || Object.keys(effect).some(key => key !== 'returns')) return false;
+  function covers(source: string, path: string, line: number, end = line) {
+    return refs.some(ref => {
+      if (ref.source !== source || ref.path !== path) return false;
+      if (!ref.lines) return true;
+      const [start, finish] = ref.lines.split('-').map(Number);
+      return start! <= line && end <= finish!;
+    });
+  }
+  const facts = new Map(scan.facts.map(fact => [fact.id, fact]));
+  return scan.inventory.some(row => {
+    if (row.kind !== 'exit' || !row.line || !row.path || !row.source || !covers(row.source, row.path, row.line) ||
+        row.output?.kind !== 'literal' || row.output.scalar !== effect.returns ||
+        row.effects?.incomplete || row.effects?.calls?.length || row.effects?.writes.length || row.effects?.sends.length ||
+        !row.when?.length) return false;
+    if (!scan.inventory.some(entry => entry.kind === 'entry' && entry.source === row.source && entry.path === row.path &&
+        entry.entry === row.entry && entry.parameters?.includes(numeric.field))) return false;
+    if (scan.facts.some(fact => fact.source === row.source && fact.path === row.path && fact.entry === row.entry &&
+        fact.line <= row.line! && (fact.assignedName === numeric.field || fact.op === 'unresolved_assignment'))) return false;
+    const conditions = row.when.map(([id, matched]) => {
+      const fact = facts.get(id);
+      const predicate = fact?.predicate;
+      if (!fact || !predicate || predicate.kind !== 'binary' || !covers(fact.source, fact.path, fact.line, fact.end)) return;
+      const [left, right] = predicate.parts ?? [];
+      if (left?.kind !== 'name' || left.text !== numeric.field || right?.kind !== 'literal' || typeof right.scalar !== 'number') return;
+      const op = Object.hasOwn(symbols, predicate.op ?? '') ? symbols[predicate.op as keyof typeof symbols] : undefined;
+      if (op && decimalNumber(right.text) === right.scalar) return { op: matched ? op : complements[op], value: right.scalar };
+    });
+    const verified = conditions.filter(value => value !== undefined);
+    if (verified.length !== conditions.length) return false;
+    const predicate = (bounds: typeof verified) => all(...bounds.map(bound => ({
+      [numeric.field]: { ...bound, unit: numeric.bounds[0]!.unit },
+    })));
+    const observed = predicate(verified);
+    const intended = predicate(numeric.bounds);
+    return intersect(all(observed, { not: intended })).state === 'no' &&
+      intersect(all(intended, { not: observed })).state === 'no';
+  });
 }

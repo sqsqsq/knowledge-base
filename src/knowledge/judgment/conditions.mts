@@ -75,7 +75,8 @@ export function evaluate(when: Predicate | undefined, values: Inputs, typed = fa
   for (const term of terms) {
     const checks = term.map(atom => {
       const value = Object.hasOwn(values, atom.field) ? values[atom.field] : undefined;
-      const apart = typed && atom.op === '=' && atom.values.every(known => typeof known !== typeof value);
+      const represented = object(value) && atom.unit !== undefined ? value.value : value;
+      const apart = typed && atom.op === '=' && atom.values.every(known => typeof known !== typeof represented);
       return { field: atom.field, state: test(atom, apart ? undefined : value) };
     });
     const failed = checks.filter(check => check.state === 'no').map(check => check.field);
@@ -106,13 +107,24 @@ function fieldIntersection(atoms: Atom[], known?: Scalar | Numeric) {
   const bounds = [...new Set(atoms.flatMap(atom => atom.values.filter((value): value is number => typeof value === 'number')))]
     .sort((a, b) => a - b);
   if (!bounds.length || !atoms.some(atom => atom.op !== '=')) return { state: 'unknown' as Truth };
-  const first = bounds[0]!;
-  const last = bounds.at(-1)!;
-  const candidates = [first - Math.max(1, Math.abs(first) * Number.EPSILON),
-    ...bounds.flatMap((value, index) => index ? [bounds[index - 1]! / 2 + value / 2, value] : [value]),
-    last + Math.max(1, Math.abs(last) * Number.EPSILON)].filter(Number.isFinite);
-  const matches = values(candidates).filter(satisfies);
-  return { state: (matches.length ? 'yes' : 'no') as Truth, matches };
+  // Between consecutive bounds every atom is constant. Witness values are optional.
+  const edges = [-Infinity, ...bounds, Infinity];
+  const open = edges.slice(1).flatMap((upper, index) => {
+    const lower = edges[index]!;
+    const match = atoms.every(atom => {
+      const bound = atom.values[0] as number;
+      const inside = atom.op === '=' ? false : atom.op === 'lt' || atom.op === 'lte' ? upper <= bound : lower >= bound;
+      return inside !== atom.not;
+    });
+    return match ? [{ lower, upper }] : [];
+  });
+  const matches = values(bounds).filter(satisfies);
+  for (const { lower, upper } of open) {
+    const sample = lower === -Infinity ? upper - Math.max(1, Math.abs(upper) * Number.EPSILON) :
+      upper === Infinity ? lower + Math.max(1, Math.abs(lower) * Number.EPSILON) : lower / 2 + upper / 2;
+    if (Number.isFinite(sample) && sample > lower && sample < upper) matches.push(...values([sample]));
+  }
+  return { state: (matches.length || open.length ? 'yes' : 'no') as Truth, matches };
 }
 
 export function intersect(when: Predicate | undefined, known: Inputs = {}) {

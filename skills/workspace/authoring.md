@@ -197,9 +197,9 @@ basis: <依据2>
 
 - `object` 用 `type`、`name`、`basis`。常用类型有 `BusinessObject`、`Capability`、`Scenario` 和 `Message`。可以用 `target` 复用已有登记。`claim` 用 `target`、`kind`、`scope`、`text` 和 `basis`。常用性质是 `observation`、`implementation`、`document`、`requirement` 和 `proposal`。材料和代码分别记录各自能证明的事实，批准走正式入口。
 - `link` 用 `target`、`relation`、`to` 和 `basis`，可附 `scope` 和 `premise`。`field` 用 `target`、`name`、`value` 和 `basis`，可附 `unit`。`note` 用 `text` 保存原话，取得原位后可附 `basis`。
-- 独立清点 `inventory` 的 `entry` 可选 `action`、`state`、`exit` 或 `message`。状态值用 `values`，相关的出口和规则用 `state`。规则可以逐行填写多个 `when` 和 `effect`。`when` 写有据的 `字段 = 值` 或 `字段 != 值`，`stage` 带 `stage-basis`，分支说明可写 `text`。
+- 独立清点 `inventory` 的 `entry` 可选 `action`、`state`、`exit` 或 `message`。状态值用 `values`，相关的出口和规则用 `state`。规则可以逐行填写多个 `when` 和 `effect`。枚举条件写 `字段 = 值` 或 `字段 != 值`。单个数值字段的条件可按下文写有单位的边界。`stage` 带 `stage-basis`，分支说明可写 `text`。
 
-CLI 表单的清点 `axis` 和结果 `effect` 用 `=`。`<`、`<=`、`>`、`>=` 等阈值比较返回 `unsupported`。可用 `note` 保存原话，或按独立原位已经证实的离散取值登记。阈值划分也需要原位依据。
+CLI 表单的清点 `axis` 和结果 `effect` 用 `=`。带单位的阈值比较写在出口和规则的 `when` 中。原位尚无法支持条件时，可用 `note` 保存原话。
 
 `basis`、`stage-basis` 每行只放一个回读编号，多条就重复字段。清点提示部分值未核时，按回执里的来源、路径和行段回读，沿用可核的原值。若出口的词分别出现但未能关联，补同一分支的守卫与后果，或提交把输入和结果放在同次记录里的独立观察。业务转述可以先写成有依据的 `claim`，仍待查的原话用 `note` 保存。
 
@@ -212,6 +212,8 @@ CLI 表单的清点 `axis` 和结果 `effect` 用 `=`。`<`、`<=`、`>`、`>=` 
 短表单用 `axis` 清点值域，用 `when` 指定分支。原生类型取自逐行 JSON 对象的同名字段。JSON 数组和普通源码仍按原材料核对，不能用来自动确定原生条件类型。数字按 JSON 解析后的值填写。原件的数字 `1.0` 解析为 `1`，没有同形歧义时可写 `1`，也可显式写 `json:1.0`。文本 `"01"` 保留前导零，不能转换为数字 `1`。旧的纯文字材料依旧按文本核对。`scope` 只说明适用范围，需要参与判断的条件写入 `when`。
 
 同一字段有 `true` 与 `"true"` 两种有据值时，回执会提示选择类型。短表单写 `axis: 复核值 = json:true, json:"true", json:false`，需要布尔分支时写 `when: 复核值 = json:true`。文本分支写 `when: 复核值 = json:"true"`。数字 `12` 用 `json:12`，文本编号 `"0012"` 用 `json:"0012"`。`json:` 可用于 `axis`、`when` 和草稿的 `where`，后面接一个布尔、有限数字或非空 JSON 字符串。数组、对象和 `null` 不支持。`!=` 只展开到独立清点已支持的其余取值，仍有未核范围时先补证。精读和试读时保留实际 JSON 输入类型。省略的条件输入保持待核，同形异型不会替代原值。[试读操作](try-read.md)
+
+数量条件先用 `axis: elapsed = number day [0,30] | receipt | unrounded` 登记，依据须写明单位、范围、起算口径及不舍入约定。`[0,30]` 两端都属于值域。出口和规则可写 `when: elapsed < 7 day`，也支持 `<=`、`>` 和 `>=`。同一字段的上下界各写一行 `when`。引用应核实同一出口的条件与结果。缺依据时先保留说明。草稿用带单位的 `where` 筛选整个已登记出口。读回判断用 `{ "value": 6.5, "unit": "day" }` 表达实值。
 
 回执指出条件类型不符时，回读同次原件，核对该字段的实际值及后果。按当前评审版重登有据值域和出口，再用 `replace` 指向受影响条款，给新 `exit`、`when` 及现行依据。其他有据的文本分支继续保留。缺少可计算依据时，先保留有据陈述及待核项。旧 W 的历史修订原样保留，旧准备补丁应先按原件复查再重备。已合入的错误条件由原责任方按精确引用和原评审处理，升级不会替作者改写条件。
 

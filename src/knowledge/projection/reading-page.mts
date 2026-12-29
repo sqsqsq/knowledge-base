@@ -203,6 +203,9 @@ export function readingPages({ root, records: given, limited, paths, judged, una
       const turns = (key: string, item: Clause) => clauseKeys(record, item).includes(key);
       const axes = Object.entries(record.conditions ?? {}).filter(([, axis]) => axis.unseen?.length || axis.rest)
         .filter(([key]) => turns(key, row) || !record.claims!.some(item => turns(key, item)));
+      const numeric = Object.entries(record.conditions ?? {}).flatMap(([field, axis]) =>
+        axis.range && turns(field, row) ? [field + ' 按 ' + line(axis.range.unit) + ' 计，起算 ' +
+          line(axis.range.basis) + '，不舍入'] : []).join('；');
       const asked = openQuestions(record, row);
       const unclaimed = (record.unknown ?? []).filter(item => !record.claims!.some(other => openQuestions(record, other).includes(item)));
       const orderRows = orders.filter(order => order.over === id || list(order.under).includes(id)).map(order =>
@@ -227,6 +230,7 @@ export function readingPages({ root, records: given, limited, paths, judged, una
         ['与原状态无关', record.stateless && line(record.stateless)],
         ['限定范围', [record.within, row.within].filter(Boolean).map(item => condition(item, record.id)).join('，且 ')],
         ['条件', row.when && condition(row.when, record.id)],
+        ['数值口径', numeric],
         ['前提', premises.join('；')],
         ['约束', rule.kind === 'requirement' || row.modality || record.modality ? modalities[rule.modality ?? 'must'] ?? rule.modality : ''],
         ['结果', typeof row.effect === 'string' && row.effect === text ? '' : effect(row.effect, record.id)],

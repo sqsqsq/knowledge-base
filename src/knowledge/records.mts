@@ -1,5 +1,6 @@
 import type { Approval, Effect, Limit, Modality, Predicate, Scalar, Support, Window } from './model/semantics.mjs';
-export type Condition = { named: Scalar[]; rest?: string; of?: string; unseen?: string[] };
+export type NumericRange = { unit: string; basis: string; precision: 'unrounded'; min?: number; max?: number };
+export type Condition = { named: Scalar[]; rest?: string; of?: string; unseen?: string[]; range?: NumericRange };
 
 export type Identity = { namespace: string; key: string; period: string };
 export type Clause = {

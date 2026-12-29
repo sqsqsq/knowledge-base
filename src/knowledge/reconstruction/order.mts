@@ -19,10 +19,10 @@ export function timing(inventory: Row[], branches: BranchRef[], answers: Answer[
   const questions: { ask: string; about: string; why: string; branch: string }[] = [];
   const messages = inventory.filter(row => row.kind === 'message');
   const index = new Map(answers.map(answer => [
-    canonical([answer.controls, answer.state, answer.event, answer.when, answer.use, answer.stage]), answer,
+    canonical([answer.controls, answer.state, answer.event, answer.when, answer.range, answer.use, answer.stage]), answer,
   ]));
   function apply(row: Answer, state: string) {
-    return index.get(canonical([row.controls, state, row.event, row.when, row.use, row.stage]));
+    return index.get(canonical([row.controls, state, row.event, row.when, row.range, row.use, row.stage]));
   }
   const asked = new Set<string>();
   for (const answer of answers) {

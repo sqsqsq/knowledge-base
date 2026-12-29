@@ -3,7 +3,7 @@ import { canonical } from '../../shared/values.mjs';
 import { normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import type { Row } from '../../knowledge/inventory.mjs';
 import { selections, short, type Selected } from './authoring-references.mjs';
-import { conditionText } from './authoring-observations.mjs';
+import { describeConditions } from './authoring-observations.mjs';
 import { sampleContrast, sourceContrast } from './authoring-source-contrast.mjs';
 
 type Exit = Selected & { row: Row };
@@ -74,7 +74,7 @@ export function openWriteDraft(context: AuthoringContext, query?: WriteDraftQuer
     const event = row.event ?? row.entry ?? row.name;
     if (!event || query?.event && query.event !== event) return [];
     const guards = new Map(history.task.scan?.facts.filter(fact => fact.op === 'guard').map(fact => [fact.id, fact.test]));
-    const conditions = row.exitWhen ? Object.entries(row.exitWhen).map(([name, value]) => name + ' = ' + [value].flat().map(conditionText).join('、')) :
+    const conditions = row.exitWhen ? describeConditions(row.exitWhen) :
       row.when?.flatMap(([id, yes]) => guards.get(id) ? [(yes ? '' : '非 ') + guards.get(id)] : []) ?? [];
     const effects = row.effects;
     const clipped = row.clause !== undefined && (row.returns?.length ?? 0) > 240;

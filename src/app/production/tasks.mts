@@ -737,9 +737,10 @@ export function investigate(context: Context, action: Action, input = '') {
           report.conflicts.length || comparison.some(change => change.state === 'competing')) {
         throw new Problem('stale_input', '基线、证据或候选存在冲突，须先复核');
       }
+      const numericLimit = report.checks.grid.limits.find(limit => limit.numeric);
       if (report.checks.exits.too_coarse.length || report.checks.grid.no_state.length ||
-          report.checks.grid.counts.unchecked || report.checks.grid.counts.unexplained) {
-        throw new Problem('stale_input', '规则仍有未核后果或缺少状态格');
+          report.checks.grid.counts.unchecked || report.checks.grid.counts.unexplained || numericLimit) {
+        throw new Problem('stale_input', numericLimit?.why ?? '规则仍有未核后果或缺少状态格');
       }
       const domain = domainReview(context, task, target, records);
       const waiting = domain?.view.statements.filter(row => row.state === 'held') ?? [];

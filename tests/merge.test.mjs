@@ -608,6 +608,22 @@ test('same-ID replacements replace the evidence declaration and cannot revise an
   assert.deepEqual(grouped.evidence, replaced.evidence);
   assert.deepEqual(grouped.support.shared, [grouped.evidence]);
 
+
+  const parallel = [5, 6].map(line => {
+    const history = candidateHistory([actor, rule({ ...renewed, support: undefined })], 'v2', 'work-' + line);
+    history.observations.push({ ...next, lines: line + '-' + line });
+    return history;
+  });
+  for (const order of [parallel, [...parallel].reverse()]) {
+    const contested = mergeCandidates(order, baseline);
+    assert.equal(contested.conflicts[0]?.kind, 'support');
+    assert.equal(contested.conflicts[0].id, originalClause.id);
+    assert.notDeepEqual(contested.conflicts[0].before.evidence, contested.conflicts[0].after.evidence);
+    assert.ok(contested.blocked.some(row => row.member === originalClause.id));
+  }
+  const duplicate = mergeCandidates([parallel[0], { ...parallel[1], observations: parallel[0].observations }], baseline);
+  assert.deepEqual(duplicate.conflicts, []);
+
   const approved = structuredClone(baseline);
   const declared = approved.find(row => row.record.id === original.id).record;
   const clause = declared.claims[0];

@@ -7,7 +7,9 @@ import { actions, asList, states } from '../../knowledge/grid.mjs';
 import { identifier, names } from '../../knowledge/identity.mjs';
 import { objectType, objectTypeNames, relation } from '../../knowledge/model/vocabulary.mjs';
 import { fieldWithdrawalPending, mergeCandidates, nature, storedEvidence } from '../../knowledge/merge.mjs';
-import { normalizeEffect, scalar } from '../../knowledge/model/semantics.mjs';
+import { describeRange, rangePredicate, splitConditions } from '../../knowledge/model/numeric-conditions.mjs';
+import { intersect } from '../../knowledge/judgment/conditions.mjs';
+import { all, normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import { clauseUse } from '../../knowledge/projection/clauses.mjs';
 import { fixedRevision, localId } from '../../knowledge/projection/formal-identity.mjs';
 import { revisions } from '../../knowledge/revisions.mjs';
@@ -581,7 +583,8 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         const exitState = intent.state && intent.state !== 'stateless' ? listed(intent.state).sort() : undefined;
         const known = states(inventory(draft), action.on, name);
         if (exitState?.some(value => !known.includes(value))) throw new WriteIssue('needs_evidence', '出口所用原状态尚未独立登记');
-        const gap = exitEvidenceGap(basis.originals, when, effect, action.axes, exitState, known);
+        const gap = exitEvidenceGap(basis.originals, when, effect, action.axes, exitState, known,
+          { scan: draft.history.task.scan, refs: basis.refs });
         if (gap) throw new WriteIssue('needs_evidence', gap);
         row = { ...start, kind: 'exit', entry: name, event: name, on: target, line,
           clause: line ? undefined : original.path, exitWhen: when, exitState, observedEffect: effect };
@@ -675,9 +678,17 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         basis.ids.some(ref => !branch!.evidence.includes(ref)))) {
       throw new WriteIssue('needs_evidence', '这次修订改变了已核语义或分项依据，请重新选择当前路径并指明订正目标');
     }
-    const refs = existingSupport ? evidenceFor(draft, branch!.evidence, true).ids : unique([...basis.ids, ...stageEvidence ?? []]);
-    const support = observed?.support ? { ...observed.support,
-      shared: observed.support.shared?.map(group => unique([...group, ...stageEvidence ?? []])) } : existingSupport;
+    const numeric = splitConditions(when)?.numeric;
+    if (numeric && (!exit.observedEffect || !exit.exitWhen || !exit.evidence.length)) {
+      throw new WriteIssue('needs_evidence', '请先登记已核的数量出口，并提供守卫和返回原位');
+    }
+    const numericEvidence = numeric ? evidenceFor(draft, [...action.evidence, ...exit.evidence], true).ids : [];
+    const common = unique([...stageEvidence ?? [], ...numericEvidence]);
+    const retained = existingSupport ? evidenceFor(draft, branch!.evidence, true).ids : basis.ids;
+    const refs = unique([...retained, ...common]);
+    const declared = observed?.support ?? existingSupport;
+    const support = declared && common.length ? { ...declared,
+      shared: (declared.shared ?? [[]]).map(group => unique([...group, ...common])) } : declared;
     const premises = intent.premise ? [...intent.premise] : branch?.premises;
     if (intent.premise?.length && !same(intent.premise, branch?.premises)) {
       throw new WriteIssue('unsupported', '复杂前提需先登记可计算守卫，原话已随请求保留');
@@ -862,11 +873,21 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
     }
     const action = actionAt(draft, view.event, view.target);
     const states = unique(members.flatMap(({ row }) => row.exitState ?? []));
-    const where = conditions(intent.where, states.length ? { ...action.axes, '原状态': { named: states } } : action.axes);
-    const chosen = members.filter(({ row }) => Object.entries(where).every(([field, values]) => {
-      const entry = field === '原状态' ? row.exitState : row.exitWhen?.[field];
-      return entry !== undefined && asList(entry).every(value => asList(values).includes(value));
-    }));
+    const where = conditions(intent.where, states.length ? { ...action.axes, '原状态': { named: states } } : action.axes, 'filter');
+    const filter = splitConditions(where)!;
+    const numeric = filter.numeric;
+    const subset = numeric && all(...numeric.bounds.map(bound => ({ [numeric.field]: bound })));
+    const domain = numeric && rangePredicate(numeric.field, action.axes[numeric.field]!.range!);
+    const chosen = members.filter(({ row }) => {
+      const matches = Object.entries(filter.enums).every(([field, values]) => {
+        const entry = field === '原状态' ? row.exitState : row.exitWhen?.[field];
+        return entry !== undefined && asList<unknown>(entry).every(value => asList<unknown>(values).includes(value));
+      });
+      if (!matches || !subset) return matches;
+      if (!row.exitWhen || !splitConditions(row.exitWhen)?.numeric) return false;
+      const whole = all(row.exitWhen, domain);
+      return intersect(whole).state === 'yes' && intersect(all(whole, { not: subset })).state === 'no';
+    });
     if (!chosen.length) throw new WriteIssue('needs_evidence', '当前草稿没有满足筛选条件的完整成员');
     const contrary = chosen.find(({ row }) => !same(normalizeEffect(row?.observedEffect), normalizeEffect(view.predicate)));
     if (contrary) throw Object.assign(new WriteIssue('contradiction', '共同效果与出口 ' + contrary.view.ref + ' 不同，请明确筛选适用范围'),
@@ -1050,8 +1071,7 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         }
         const exit = select(required(intent.exit, '新规则所依的已核出口'), 'exit', item);
         const when = clause.when;
-        if (!intent.when && (typeof when === 'string' || when && Object.values(when).some(value =>
-          !scalar(value) && !(Array.isArray(value) && value.length && value.every(scalar))))) {
+        if (!intent.when && when && !splitConditions(when)) {
           throw new WriteIssue('unsupported', '前版含复杂条件，请给出可核的明确比较');
         }
         const prior: Selected = { ...selected, branch: { id: clause.label, exit: exit.row!.id, event,
@@ -1218,7 +1238,9 @@ function compileGroup(context: AuthoringContext, histories: History[], id: strin
         gaps.push(unresolved.branch + '：' + unresolved.why);
       }
       for (const hole of report.checks.grid.holes) {
-        gaps.push(hole.event + '，' + Object.entries(hole.when).map(([name, value]) => name + ' = ' + conditionText(value)).join('，') + ' 尚无规则');
+        const fields = Object.entries(hole.when).map(([name, value]) => name + ' = ' + conditionText(value));
+        if (hole.range) fields.push(describeRange(hole.range));
+        gaps.push(hole.event + '，' + fields.join('，') + ' 尚无规则');
       }
       for (const exit of report.checks.exits.missing) gaps.push('出口 ' + exit + ' 尚无规则');
       for (const limit of report.checks.grid.limits) gaps.push(limit.event + '：' + limit.why);

@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import type { Frame, Values } from './rules.mjs';
+import type { Frame } from './rules.mjs';
 import type { Row, Fact } from './inventory.mjs';
 import type { Scalar } from '../model/semantics.mjs';
 
@@ -51,7 +51,7 @@ export function investigationPlan(incomplete: boolean, rows: Row[], facts: Fact[
 }
 
 type Observation = { ref: string; locator: string; data: object };
-type MatrixRow = { id: string; when: Values; effect: string };
+type MatrixRow = { id: string; when: Record<string, Scalar | Scalar[]>; effect: string };
 
 export function calculations(frame: Frame) {
   const selected = planner.plan({ goals: ['audit'] });

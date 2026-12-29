@@ -12,6 +12,7 @@ import { clauseId } from '../projection/formal-identity.mjs';
 import { objectType, relation, vocabulary, type Vocabulary } from '../model/vocabulary.mjs';
 import { dependencies } from '../ownership.mjs';
 import { fieldId, fieldReferences } from '../projection/formal-identity.mjs';
+import { rangePredicate, splitConditions } from '../model/numeric-conditions.mjs';
 import { combineSupport, coversSupport, mapSupport, supportRefs, validSlots, validSupport } from '../model/result-support.mjs';
 import { normalizeEffect, object, scalar, sortScalars, type Scalar } from '../model/semantics.mjs';
 
@@ -348,7 +349,7 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
           for (const [key, value] of Object.entries(row.conditions)) {
             const axis = { ...value, of: value.of ? stable(value.of) : undefined };
             const before = (conditions[key] as typeof axis | undefined) ?? record.conditions?.[key];
-            if (before && (before.of !== axis.of || before.rest !== axis.rest)) {
+            if (before && (before.of !== axis.of || before.rest !== axis.rest || canonical(before.range) !== canonical(axis.range))) {
               result.pending.push(claim.subject + ' 的条件 ' + key + ' 定义不一致');
               block(ruleId, 'pending');
               continue;
@@ -389,12 +390,20 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
             block(ruleId, 'pending', branch.id);
             continue;
           }
+          const numeric = splitConditions(branch.when)?.numeric;
+          const range = numeric && record.conditions?.[numeric.field]?.range;
+          if (numeric && !range) {
+            result.pending.push(branch.id + ' 的数量值域未取得');
+            block(ruleId, 'pending', branch.id);
+            continue;
+          }
           const clause: Clause = {
             id: carried?.id ?? number('clause', [...key, selected]), label: branch.id,
             kind: document(claim) ? 'observation' : rule.kind, applies_to: selected,
             status: document(claim) ? 'approval_pending' : undefined, scope: rule.scope, text: branch.text ?? rule.text,
             event: branch.event, ...(branch.stage !== undefined ? { stage: branch.stage } : {}),
             state: branch.state?.slice().sort(), when: branch.when, effect: branch.effect,
+            ...(numeric && range ? { within: rangePredicate(numeric.field, range), time_basis: range.basis } : {}),
             evidence: support ? supportRefs(support) : evidence(entry, branch.evidence), ...(support ? { support } : {}),
             premises: branch.premises, order: branch.order,
             depends_on: branch.depends_on?.map(id => stable(id)),
@@ -480,6 +489,13 @@ export function mergeCandidates(histories: CandidateHistory[], baseline: Page[],
             continue;
           }
           if (existingClause) {
+            if (replacesSame && revised.has(clause.id) &&
+                (canonical(unique(existingClause.evidence ?? [])) !== canonical(clause.evidence) ||
+                  canonical(existingClause.support) !== canonical(clause.support))) {
+              result.conflicts.push({ kind: 'support', id: clause.id, before: existingClause, after: clause });
+              block(ruleId, 'conflict', clause.id);
+              continue;
+            }
             if (existingClause.order && clause.order && existingClause.order !== clause.order ||
                 revised.has(clause.id) && existingClause.text !== clause.text) {
               result.conflicts.push({ kind: 'description', id: clause.id, before: existingClause, after: clause });

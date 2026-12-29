@@ -1,8 +1,10 @@
 import { calculations } from './calculations.mjs';
 import type { Condition, Row } from './inventory.mjs';
-import type { Answer, Branch, Cell, Frame, Point, Rule, Values } from './rules.mjs';
+import type { Answer, Branch, Cell, Frame, Point, RangeCell, Rule, Values } from './rules.mjs';
 import { canonical } from '../../shared/values.mjs';
-import { sortScalars } from '../model/semantics.mjs';
+import { all, sortScalars } from '../model/semantics.mjs';
+import { intersect } from '../judgment/conditions.mjs';
+import { cellPredicate, splitConditions, validRange, type NumericCondition } from '../model/numeric-conditions.mjs';
 
 export type Action = { name: string; on: string; axes: Record<string, Condition>; evidence: string[]; differences: string[] };
 export type BranchRef = { rule: Rule; branch: Branch; issue?: string };
@@ -21,10 +23,10 @@ export function actions(inventory: Row[]): Action[] {
     }
     const values = sortScalars([...new Set([...domain(old), ...domain(definition)])]);
     const same = JSON.stringify(sortScalars(domain(old))) === JSON.stringify(sortScalars(domain(definition))) &&
-      old.of === definition.of && old.rest === definition.rest;
+      old.of === definition.of && old.rest === definition.rest && canonical(old.range) === canonical(definition.range);
     if (!same) group.differences.push(name + ' 值域不一致，按并集列格');
     axes[name] = {
-      named: values, of: old.of ?? definition.of,
+      named: values, of: old.of ?? definition.of, range: old.range ?? definition.range,
       unseen: [...new Set([...old.unseen ?? [], ...definition.unseen ?? []])].filter(value => !values.includes(value)),
     };
   }
@@ -53,13 +55,45 @@ export function states(inventory: Row[], owner: string, event?: string) {
   return [...new Set([...legacy ? ['NONE'] : [], ...values])];
 }
 
-export function matches(when: Values, point: Point) {
-  return Object.entries(when).every(([key, value]) => asList(value).includes(point.when[key]!));
+function inCell(numeric: NumericCondition, cell: RangeCell | undefined) {
+  return cell?.field === numeric.field && cell.unit === numeric.bounds[0]!.unit &&
+    intersect(all(cellPredicate(cell), ...numeric.bounds.map(bound => ({ [numeric.field]: bound })))).state === 'yes';
 }
 
-function enumerate(action: Action, controls: string, values: string[]) {
-  const axes = Object.entries(action.axes);
-  const count = axes.reduce((size, [, axis]) => size * domain(axis).length, Math.max(values.length, 1));
+export function matches(when: Values, point: Point) {
+  const parts = splitConditions(when);
+  return !!parts && Object.entries(parts.enums).every(([key, value]) => asList(value).includes(point.when[key]!)) &&
+    (!parts.numeric || inCell(parts.numeric, point.range));
+}
+
+function rangeCells(action: Action, predicates: Values[]) {
+  const definitions = Object.entries(action.axes).filter(([, axis]) => axis.range !== undefined);
+  if (!definitions.length) return [];
+  const [field, axis] = definitions[0]!;
+  const range = axis.range;
+  if (definitions.length !== 1 || !validRange(range)) return;
+  const { unit, min, max } = range;
+  const candidates = [min, max, ...predicates.flatMap(when => {
+    const numeric = splitConditions(when)?.numeric;
+    return numeric?.field === field && numeric.bounds[0]!.unit === unit ? numeric.bounds.map(bound => bound.value) : [];
+  })];
+  const cut = [...new Set(candidates.filter((value): value is number => value !== undefined &&
+    (min === undefined || value >= min) && (max === undefined || value <= max)))].sort((a, b) => a - b);
+  const cells: RangeCell[] = [];
+  let lower = min;
+  for (const upper of cut) {
+    if (lower !== upper) cells.push({ field, unit, lower, upper });
+    cells.push({ field, unit, lower: upper, upper });
+    lower = upper;
+  }
+  if (!cut.length || max === undefined) cells.push({ field, unit, lower });
+  return cells;
+}
+
+function enumerate(action: Action, controls: string, values: string[], ranges: RangeCell[]) {
+  const axes = Object.entries(action.axes).filter(([, axis]) => !axis.range);
+  const count = axes.reduce((size, [, axis]) => size * domain(axis).length,
+    Math.max(values.length, 1) * Math.max(ranges.length, 1));
   if (!count || count > 4096) return undefined;
   let points: Point[] = (values.length ? values : [undefined]).map(state => ({
     controls, event: action.name, state, when: {},
@@ -69,7 +103,7 @@ function enumerate(action: Action, controls: string, values: string[]) {
       ...point, when: { ...point.when, [key]: value },
     })));
   }
-  return points;
+  return ranges.length ? points.flatMap(point => ranges.map(range => ({ ...point, range }))) : points;
 }
 
 export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], frame: Frame) {
@@ -78,7 +112,7 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
   const conflicts: (Point & { branches: string[] })[] = [];
   const unexplained: (Point & { why: string })[] = [];
   const unreachable: (Point & { why: string; evidence: string[] })[] = [];
-  const limits: { owner: string; event: string; why: string }[] = [];
+  const limits: { owner: string; event: string; why: string; numeric?: true }[] = [];
   const answers: Answer[] = [];
   const no_state = branches.filter(({ rule, branch }) => !branch.state && !rule.detail.stateless).map(ref => ref.branch.id);
   const groups = new Map<string, { action: Action; controls: string; refs: BranchRef[]; stage?: string }>();
@@ -115,12 +149,19 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
       inventory.some(row => row.kind === 'state' && row.owner === action.on && row.stateless &&
         (!row.forEvent || row.forEvent === action.name)));
     const values = stateless ? [] : original;
-    const raw = values.length || stateless ? enumerate(action, controls, values) : undefined;
+    const relevantCells = cells.filter(cell => cell.event === action.name && (!cell.controls || cell.controls === controls));
+    const ranges = rangeCells(action, [...refs.map(ref => ref.branch.when), ...relevantCells.map(cell => cell.when)]);
+    const raw = ranges && (values.length || stateless) && (!ranges.length || !action.differences.length)
+      ? enumerate(action, controls, values, ranges) : undefined;
     const useDomain = [...new Set(refs.flatMap(ref => ref.branch.checkedUses ?? ref.rule.detail.checkedUses ?? []))].sort();
     let useAxis = '$use';
     while (Object.hasOwn(action.axes, useAxis)) useAxis += '$';
+    let rangeAxis = '$range';
+    while (Object.hasOwn(action.axes, rangeAxis)) rangeAxis += '$';
     if (!raw || raw.length * Math.max(useDomain.length, 1) * Math.max(1, refs.length) > 500_000) {
-      limits.push({ owner: action.on, event: action.name, why: '缺少状态域或组合超过本地检查范围' });
+      const numeric = Object.values(action.axes).some(axis => axis.range) ? true as const : undefined;
+      limits.push({ owner: action.on, event: action.name, why: '缺少可比的状态或数值域，或组合超过本地检查范围。可按已核范围拆开复查',
+        ...(numeric ? { numeric } : {}) });
       continue;
     }
     const scoped = stage ? raw.map(point => ({ ...point, stage })) : raw;
@@ -128,24 +169,29 @@ export function grid(inventory: Row[], branches: BranchRef[], cells: Cell[], fra
     for (const ref of refs) {
       if (stateful && !ref.branch.state && !no_state.includes(ref.branch.id)) no_state.push(ref.branch.id);
     }
+    const bands = new Map(ranges!.map((range, index) => [range, String(index)]));
     const eligible = refs.filter(({ rule, branch }) => branch.state || !stateful && rule.detail.stateless);
-    const rows = eligible.map(({ rule, branch }, index) => {
+    const rows = eligible.flatMap(({ rule, branch }, index) => {
       const uses = branch.checkedUses ?? rule.detail.checkedUses;
-      return {
-        id: String(index), when: { ...branch.when, ...(branch.state ? { state: branch.state } : {}),
-          ...(uses?.length ? { [useAxis]: uses } : {}) },
+      const when = splitConditions(branch.when);
+      if (!when) return [];
+      const covered = when.numeric && ranges!.filter(cell => inCell(when.numeric!, cell)).map(cell => bands.get(cell)!);
+      if (covered && !covered.length) return [];
+      return [{
+        id: String(index), when: { ...when.enums, ...(branch.state ? { state: branch.state } : {}),
+          ...(uses?.length ? { [useAxis]: uses } : {}), ...(covered ? { [rangeAxis]: covered } : {}) },
         effect: canonical(branch.effect),
-      };
+      }];
     });
     const finding = rows.length ? engine.matrix(controls, points.map(point => ({
       ...point.when, ...(point.state !== undefined ? { state: point.state } : {}), ...(point.use ? { [useAxis]: point.use } : {}),
+      ...(point.range ? { [rangeAxis]: bands.get(point.range)! } : {}),
     })), rows) : undefined;
     if (finding) findings.push(engine.follow(finding));
     for (const [index, point] of points.entries()) {
       const test = finding?.detail.tests?.[index];
       const choices = test?.detail.choices?.map(choice => eligible[Number(choice.id)]!.branch) ?? [];
-      const declared = cells.filter(cell => cell.event === action.name && (!cell.controls || cell.controls === controls) &&
-        (!cell.state || cell.state.includes(point.state!)) && matches(cell.when, point));
+      const declared = relevantCells.filter(cell => (!cell.state || cell.state.includes(point.state!)) && matches(cell.when, point));
       const proof = declared.find(cell => cell.answer === 'unreachable' && cell.evidence.length &&
         !/本期不做|暂不整理|不在本次范围/.test(cell.why) &&
         cell.evidence.every(id => frame.verified.has(id)));
