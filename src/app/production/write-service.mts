@@ -1,5 +1,6 @@
-import type { AuthoringContext, WriteDraftQuery, WriteGroup as CompiledGroup, WriteIntent, WriteRequest } from '../../ports/authoring.mjs';
+import type { AuthoringContext, WriteDraftQuery, WriteGroup as CompiledGroup, WriteIntent, WriteItem, WriteRequest } from '../../ports/authoring.mjs';
 import { canonical, canonicalDigest, Problem } from '../../shared/values.mjs';
+import { sourceContrast } from './authoring-source-contrast.mjs';
 import { compileWrite, normalizeWriteRequest, openWriteDraft, parseProse, parseWriteForm, writeReferences } from './authoring.mjs';
 import { mergeProductionCandidates, overlayCandidates } from './coverage.mjs';
 import { acceptedRevision, historySteps, type History } from './item.mjs';
@@ -13,6 +14,7 @@ import type { Library } from '../../knowledge/domain/check.mjs';
 import type { Statement } from '../../knowledge/domain/statement.mjs';
 import { compileCarries, superseded, workingView, type CarryResult } from './working-memory.mjs';
 import { validateWriteOutput, writeOutput, type WriteOutputOptions } from './write-output.mjs';
+import { reviewPage } from './review-output.mjs';
 
 export type WriteScope = Omit<AuthoringContext, 'revision'> & {
   gaps: string[];
@@ -57,10 +59,21 @@ function requireCurrent(scope: WriteScope) {
   return currentWrite(scope);
 }
 
-export function draftWrite(scope: WriteScope, query: WriteDraftQuery) {
+export function draftWrite(scope: WriteScope, query: WriteDraftQuery, output?: WriteOutputOptions) {
   const current = requireCurrent(scope);
   if (query.item && !current.steps.has(query.item)) throw new Problem('invalid_arguments', '草稿工作项未在当前范围登记');
-  return { workspace: current.workspace, task: current.task, result: 'ok', ...openWriteDraft(current.context, query) };
+  const { workspace, task, context } = current;
+  if (!output) return { workspace, task, result: 'ok', ...openWriteDraft(context, query) };
+  validateWriteOutput(output, true);
+  if (!output.section || !/^\/sourceContrast(?:\/|$)/.test(output.section)) {
+    throw new Problem('invalid_arguments', '草稿分段支持 /sourceContrast 及其中的路径');
+  }
+  const contrast = sourceContrast(context, query).details;
+  const at = context.revision;
+  const revision = canonicalDigest(['kb.write-draft-details/1', workspace, task, at, query, contrast]);
+  if (output.at && output.at !== revision) throw new Problem('stale_input', '草稿修订或来源范围已变化，请重新打开草稿');
+  const page = reviewPage({ workspace, task, result: 'ok', sourceContrast: contrast }, { ...output, section: output.section }, revision);
+  return { workspace, task, result: 'ok', at, writeDetails: page.review };
 }
 
 function sameStep(left: WriteGuard, right: WriteGuard) {
@@ -212,8 +225,9 @@ function receiptView(storeReceipt: WriteReceipt, current: Current, replay: boole
     const now = current.steps.get(step.item);
     return now !== undefined && sameStep(step, now);
   }) && !groups.some(group => group.stale?.length || group.items.some(item => item.status === 'stale_input'));
+  const contrast = continuable && localContrast(current, after, JSON.parse(storeReceipt.input) as WriteRequest, items);
   return { workspace: current.workspace, task: current.task, request, at, revision: current.context.revision,
-    result, items, ...carries, ...domainOutput(domain), groups, replay, continuable, ...verification,
+    result, items, ...(contrast ? { sourceContrast: contrast } : {}), ...carries, ...domainOutput(domain), groups, replay, continuable, ...verification,
     gaps: [...new Set([...lost.map(({ id, reason }) => '待核问题 ' + id + ' 未留下：' + reason),
       ...unsettled.map(({ id, reason }) => '领域判断 ' + id + ' 未记录：' + reason), ...groups.flatMap(group => group.gaps ?? []), ...verification.gaps,
       ...(!sameFrame ? ['编写策略或有效词表已变化，请用当前评审修订接续'] : []),
@@ -285,6 +299,13 @@ function proposeDomain(store: WriteStore, current: Current, request: WriteReques
   }
 }
 
+function localContrast(current: Current, histories: History[], request: WriteRequest, items: WriteItem[]) {
+  if (!request.format) return undefined;
+  const prose = new Set(request.intents.filter(intent => intent.op === 'claim' || intent.op === 'replace').map(intent => intent.id));
+  const details = sourceContrast({ ...current.context, histories }, {}, items.filter(item => prose.has(item.id))).details;
+  return details.length ? details : undefined;
+}
+
 type LoadScope = (items?: readonly string[]) => WriteScope;
 
 export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, output: WriteOutputOptions = {}) {
@@ -329,9 +350,12 @@ export function beginWrite(store: WriteStore, load: LoadScope, value: unknown, o
     }
   }
   if (request.mode === 'preview') {
-    const verification = reviewed(initial, [...initial.context.histories], withPlan(initial.context.histories, compiled));
+    const planned = withPlan(initial.context.histories, compiled);
+    const verification = reviewed(initial, [...initial.context.histories], planned);
+    const items = compiled.flatMap(group => group.items);
+    const contrast = localContrast(initial, planned, request, items);
     const response = { workspace: initial.workspace, task: initial.task, request: request.request, at: request.at,
-      revision: initial.context.revision, result: 'preview', items: compiled.flatMap(group => group.items),
+      revision: initial.context.revision, result: 'preview', items, ...(contrast ? { sourceContrast: contrast } : {}),
       ...carryOutput(compiled.flatMap(group => group.carries ?? []), true), ...domainOutput(compiled.flatMap(group => group.domain ?? []), true), ...verification,
       gaps: [...new Set([...compiled.flatMap(group => (group.domain ?? []).flatMap(row => settled(row) ? [] : ['领域判断 ' + row.id + ' 无法记录：' + row.reason])),
         ...compiled.flatMap(group => group.gaps ?? []), ...verification.gaps])] };

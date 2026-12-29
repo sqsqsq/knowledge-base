@@ -50,7 +50,7 @@ export function workspaceWrite(runtime: WorkspaceRuntime, task: string, input: u
   const store = runtime.production.state.write;
   if (!store) throw new Problem('unavailable', '当前工作区未接入编写存储');
   const load = (items?: readonly string[]) => loadWriteScope(workspaceContext(runtime), task, items);
-  if (draft) return draftWrite(load(draft.item ? [draft.item] : []), draft);
+  if (draft) return draftWrite(load(draft.item ? [draft.item] : []), draft, output);
   return recover === undefined ? writeTask(store, load, input, output) : recoverWrite(store, load, recover, output);
 }
 

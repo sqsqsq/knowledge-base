@@ -22,6 +22,7 @@ export type WriteIntent = {
   group?: string;
   item?: string;
   target?: string;
+  controls?: string;
   name?: string;
   type?: string;
   anchor?: string;
@@ -80,6 +81,8 @@ export type AuthoringContext = {
   vocabulary?: Vocabulary;
   identity?: AuthoringIdentity;
   hiddenSubmissions?: boolean;
+  /** Whether the current author may inspect the fixed source of this work item. */
+  canInspectSource?(history: History): boolean;
   /** Read the exact fixed passage under current access. Undefined means unavailable. */
   evidenceText?(history: History, observation: Observation): string | undefined;
   /** Reads one position of a source fixed for this task, without registering it. A string says why it is unavailable. */
@@ -117,6 +120,35 @@ export type WriteGroup = Omit<StoredWriteGroup, 'items'> & {
   gaps: string[];
 };
 
+type SourceSite = { source: string; path: string; lines?: string; version?: string; column?: number };
+export type SourcePath = {
+  ref: string;
+  cited: boolean;
+  entry: string;
+  at: SourceSite;
+  returns?: string | number | boolean | null;
+  result?: { op: string; raw: string };
+  conditions: { raw?: string; holds: boolean; at?: SourceSite }[];
+  operations: { op: string; raw?: string; at: SourceSite }[];
+  bindings: { op: string; raw: string; at: SourceSite }[];
+  unresolved?: boolean;
+  gaps: SourceSite[];
+  enumerable?: { when: Values; returns: string };
+};
+
+export type SourceContrast = {
+  item: string;
+  intent?: string;
+  ref?: string;
+  basis: string;
+  at: SourceSite;
+  passage?: { text: string; status?: string; at: SourceSite };
+  partial?: boolean;
+  paths: SourcePath[];
+  remaining?: number;
+  pending: string;
+};
+
 export type WriteDraftQuery = { item?: string; event?: string; target?: string };
 export type WriteDraftMember = {
   ref: string;
@@ -127,6 +159,7 @@ export type WriteDraftMember = {
 };
 export type WriteDraft = {
   at: string;
+  sourceContrast?: SourceContrast[];
   observations: { ref: string; item: string; event: string; original?: string; excerpt?: true; conditions: string[]; effect?: Effect;
     actions?: string[]; basis: string[]; pending?: string }[];
   options: {

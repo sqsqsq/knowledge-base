@@ -216,14 +216,16 @@ export function assembleManagedWorkspace(root: string, ports: Ports | undefined,
   async function managedWrite(task: string, value: unknown, recover?: string, draft?: WriteDraftQuery, output?: WriteOutputOptions) {
     const request = recover === undefined && !draft ? readWriteRequest(value) : undefined;
     const items = request?.intents.flatMap(intent => intent.item ?? []) ?? (draft?.item ? [draft.item] : []);
-    const execution = await recheckedAuthoring(task, items, recover ?? (request?.mode === 'apply' ? request.request : undefined),
-      request?.intents.some(intent => [...intent.basis ?? [], ...intent.stageBasis ?? []].some(value => sourcePosition(value))));
+    const inspect = !!(recover || draft || request?.format || request?.intents.some(intent =>
+      intent.op === 'select' && intent.target?.startsWith('path-') ||
+      [...intent.basis ?? [], ...intent.stageBasis ?? []].some(value => sourcePosition(value) || value.startsWith('path-'))));
+    const execution = await recheckedAuthoring(task, items, recover ?? (request?.mode === 'apply' ? request.request : undefined), inspect);
     if (!request) return workspaceWrite(execution, task, undefined, recover, draft, output);
     const store = execution.production.state.write;
     if (!store) throw new Problem('unavailable', '当前工作区未接入编写存储');
     const attempt = beginWrite(store, requested => loadWriteScope(workspaceContext(execution), task, requested), request, output);
     const readback = attempt.kind === 'receipt' && attempt.receipt.groups.some(group => group.steps.length)
-      ? await recheckedAuthoring(task, [], request.request) : execution;
+      ? await recheckedAuthoring(task, [], request.request, inspect) : execution;
     const result = completeWrite(attempt, requested => loadWriteScope(workspaceContext(readback), task, requested));
     return withManagedUseCheck({ command: 'write', sources: [], apply: false, task, recover, writeDraft: draft,
       writeOutput: output }, result);

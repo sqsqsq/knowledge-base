@@ -17,7 +17,7 @@ const operations: Record<WriteOperation, string[]> = {
   replace: ['target', 'text', 'value', 'unit', 'to', 'relation', 'basis', 'when', 'effect', 'stage', 'stageBasis',
     'state', 'exit', 'reason'],
   withdraw: ['target', 'reason', 'basis'],
-  select: ['target', 'at', 'where', 'name', 'use', 'kind', 'stage', 'stageBasis'],
+  select: ['target', 'at', 'where', 'name', 'use', 'kind', 'stage', 'stageBasis', 'controls', 'scope', 'basis', 'prior', 'reason', 'text'],
   challenge: ['target', 'text', 'basis', 'when'],
   carry: ['target', 'text', 'basis', 'scope', 'reason', 'prior'],
   domain: ['target', 'to', 'kind', 'name', 'basis', 'text', 'domain'],
@@ -100,6 +100,7 @@ export function sourcePosition(value: string): SourcePosition | undefined {
 
 const proseFields = ['format', 'request', 'at', 'mode', 'item', 'source', 'target', 'type', 'name', 'anchor', 'kind', 'scope', 'replace', 'reason'];
 const basisLine = /^ {0,3}(?:[-*]\s+)?依据(?:[ \t]*[:：][ \t]*|[ \t]+)(.*(?:#L|:)\d.*?)\s*$/u;
+const shortBasis = /^ {0,3}(?:[-*]\s+)?依据(?:[ \t]*[:：][ \t]*|[ \t]+)((?:basis|path)-[a-f0-9]{20})[ \t]*$/u;
 /** Nothing but paths and line numbers after the word, yet not a citation this form can locate. */
 const brokenBasis = /^ {0,3}(?:[-*]\s+)?依据[ \t:：]*(?:(?:\S+\.[A-Za-z]\w{0,9}(?:[#:]\S*)?|#?L?\d+(?:-L?\d+)?)[ \t、，,；;。]*)+$/u;
 /** `用到 X` after the basis: this object uses X. `用于 X`: X uses this object. `参照 X`: X is only mentioned beside it. Before the basis every line is text. */
@@ -141,9 +142,11 @@ export function parseProse(text: string): WriteRequest {
     if (mark && !fence) fence = { mark, line: index + 1 };
     else if (mark && fence && mark.startsWith(fence.mark) && !rest.trim()) fence = undefined;
     const basis = quoted ? undefined : basisLine.exec(line)?.[1];
-    if (!basis && !quoted && brokenBasis.test(line)) invalid('第 ' + (index + 1) + ' 行的依据无法定位，请写成：' + example);
+    const selected = quoted ? undefined : shortBasis.exec(line)?.[1];
+    if (!basis && !selected && !quoted && brokenBasis.test(line)) invalid('第 ' + (index + 1) + ' 行的依据无法定位，请写成：' + example);
     const [, way, other] = !quoted && section.basis.length && usesLine.exec(line) || [];
     if (basis) section.basis.push(...basisOf(basis, index + 1, header.source));
+    else if (selected) section.basis.push(selected);
     else if (other) section.uses.push({ name: other, by: way === '用于', rel: way === '参照' ? 'references' : 'uses' });
     else if (line.trim() && section.basis.length) {
       invalid('第 ' + (index + 1) + ' 行在依据之后又有正文。请另起一个二级标题，让每段正文与它的依据对应');

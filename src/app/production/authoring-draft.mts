@@ -4,6 +4,7 @@ import { normalizeEffect } from '../../knowledge/model/semantics.mjs';
 import type { Row } from '../../knowledge/inventory.mjs';
 import { selections, short, type Selected } from './authoring-references.mjs';
 import { conditionText } from './authoring-observations.mjs';
+import { sampleContrast, sourceContrast } from './authoring-source-contrast.mjs';
 
 type Exit = Selected & { row: Row };
 
@@ -85,6 +86,7 @@ export function openWriteDraft(context: AuthoringContext, query?: WriteDraftQuer
       pending: row.observedEffect ? undefined : '先核业务对象、条件和值域，再从该原位登记可算出口',
     }];
   });
-  return { at: context.revision, observations,
+  const contrast = sourceContrast(context, query).details.map(row => sampleContrast(row, 8));
+  return { at: context.revision, observations, ...(contrast.length ? { sourceContrast: contrast } : {}),
     options: [...draftOptions(context, query, available).values()].map(option => option.view) };
 }

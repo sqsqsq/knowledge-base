@@ -1,4 +1,5 @@
-import type { WriteItem, WriteStatus } from '../../ports/authoring.mjs';
+import type { SourceContrast, WriteItem, WriteStatus } from '../../ports/authoring.mjs';
+import { sampleContrast } from './authoring-source-contrast.mjs';
 import { canonicalDigest, Problem } from '../../shared/values.mjs';
 import { describeReviewSection, reviewPage, validateReviewOutput, type ReviewOutput } from './review-output.mjs';
 
@@ -15,6 +16,7 @@ export function validateWriteOutput(options: WriteOutputOptions, readOnly: boole
 type WriteReport = {
   workspace: string; task: string; request: string; at: string; revision: string; result: string;
   items: WriteItem[]; gaps: string[]; replay?: boolean; continuable?: boolean;
+  sourceContrast?: SourceContrast[];
   carries?: object[]; domain?: object[];
   groups?: { steps: unknown[] }[]; changes: { conflicts: unknown[]; pending: unknown[] };
   checks: object; delta: unknown[]; original?: object;
@@ -47,15 +49,19 @@ function keyItems(items: WriteItem[]) {
 }
 
 export function writeOutput<T extends WriteReport>(report: T, options: WriteOutputOptions, input: string) {
-  if (!options.summary && !options.section) return report;
+  if (!options.summary && !options.section) return report.sourceContrast
+    ? { ...report, sourceContrast: report.sourceContrast.map(row => sampleContrast(row, 8)) } : report;
   const { workspace, task, request, at, revision, result, replay, continuable, original, ...details } = report;
   const view = canonicalDigest(['kb.write-details/1', workspace, task, request, at, revision, result, continuable, input, details]);
   const envelope = { workspace, task, request, at, revision, result, replay,
     saved: report.groups?.some(group => group.steps.length > 0) ?? false,
     continuable: continuable ?? at === revision, hasGaps: report.gaps.length > 0, gapCount: report.gaps.length };
   if (options.section) {
+    if (/^\/sourceContrast(?:\/|$)/.test(options.section) && report.continuable === false) {
+      throw new Problem('stale_input', '旧回执的编写修订已变化。请用 write <任务> --draft --section /sourceContrast 查看当前对照');
+    }
     if (options.at && options.at !== view) throw new Problem('stale_input', '编写明细或范围已变化，请重新取摘要');
-    if (!/^\/(items|domain|gaps|groups|checks|changes|delta|original)(\/|$)/.test(options.section)) {
+    if (!/^\/(items|domain|gaps|groups|checks|changes|delta|original|sourceContrast)(\/|$)/.test(options.section)) {
       throw new Problem('invalid_arguments', '编写回执分段不存在');
     }
     const page = reviewPage({ ...report }, { ...options, section: options.section }, view);
@@ -66,5 +72,8 @@ export function writeOutput<T extends WriteReport>(report: T, options: WriteOutp
     describeReviewSection('/checks', report.checks), describeReviewSection('/changes', report.changes),
     describeReviewSection('/changes/conflicts', report.changes.conflicts), describeReviewSection('/changes/pending', report.changes.pending),
     describeReviewSection('/delta', report.delta), ...(original ? [describeReviewSection('/original', original)] : [])];
-  return { ...envelope, ...keyItems(report.items), ...(report.carries ? { carries: report.carries.slice(0, itemLimit) } : {}), ...(report.domain ? { domain: report.domain.slice(0, itemLimit) } : {}), writeDetails: { mode: 'summary' as const, revision: view, sections } };
+  const featured = report.sourceContrast?.find(contrast => contrast.paths.length) ?? report.sourceContrast?.[0];
+  if (report.sourceContrast) sections.push(describeReviewSection('/sourceContrast', report.sourceContrast));
+  const sourceContrast = featured && [sampleContrast(featured, 2)];
+  return { ...envelope, ...keyItems(report.items), ...(sourceContrast ? { sourceContrast } : {}), ...(report.carries ? { carries: report.carries.slice(0, itemLimit) } : {}), ...(report.domain ? { domain: report.domain.slice(0, itemLimit) } : {}), writeDetails: { mode: 'summary' as const, revision: view, sections } };
 }

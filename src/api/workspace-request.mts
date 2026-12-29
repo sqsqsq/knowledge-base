@@ -129,7 +129,7 @@ export function parseCommand(args: string[], entry: 'ordinary' | 'managed' = 'or
   } : undefined;
   if (command === 'write') {
     if (Number(!!requestFile) + Number(!!recover) + Number(!!writeDraft) !== 1 || requestFile && !readable ||
-        recover && !/^[\p{L}\p{N}_.-]+$/u.test(recover) || writeDraft && writeOutput ||
+        recover && !/^[\p{L}\p{N}_.-]+$/u.test(recover) || writeDraft && writeOutput && !writeOutput.section ||
         !writeDraft && (values.item || values.event || values.target)) {
       throw new Error('Expected a write request, exact receipt or draft scope');
     }

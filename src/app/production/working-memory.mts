@@ -79,8 +79,9 @@ export function workingView(context: AuthoringContext, visible: readonly Receipt
     const results = new Map(receipt.groups.flatMap(group => group.items).map(item => [item.id, item]));
     return intents.flatMap(intent => {
       const result = results.get(intent.id);
-      if (intent.op !== 'replace' && intent.op !== 'withdraw' || result?.status !== 'saved') return [];
-      if (intent.op === 'replace' && intent.target && result.ref) followed.set(intent.target, result.ref);
+      const prior = intent.op === 'replace' ? intent.target : intent.op === 'select' ? intent.prior : undefined;
+      if (!prior && intent.op !== 'withdraw' || result?.status !== 'saved') return [];
+      if (prior && result.ref) followed.set(prior, result.ref);
       return [{ request: receipt.request, ...(receipt.from ? { from: receipt.from } : {}), id: intent.id, op: intent.op, before: result.before, after: result.after, reason: intent.reason, ref: result.ref }];
     });
   });

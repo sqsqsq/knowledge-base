@@ -251,6 +251,7 @@ function authoringScope(context: Context, histories: History[], baseline: Page[]
     catalog: histories[0]?.task.scan?.items.map(work => work.item).sort(),
     identity: authoringIdentity(context), vocabulary: context.ports?.semantics,
     authority: context.io.authoringAuthority, access, conventions: context.io.conventions,
+    canInspectSource: ({ task }) => !access || context.io.authoringOriginals?.has(task.item) === true,
     evidenceText({ task }, reference) {
       const source = task.sources.find(source => source.id === reference.source);
       if (!source) return undefined;
